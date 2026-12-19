@@ -104,8 +104,9 @@ def check_gguf(path: str):
     if meta.get("general.architecture") != "deepseek41":
         return False, f"it is a {meta.get('general.architecture') or 'different'} model, not DeepSeek-V4.1-Flash"
     experts = meta.get("deepseek41.expert_count", meta.get("deepseek41.n_routed_experts"))
-    if experts is not None and experts != 384:
-        return False, f"it has {experts} experts per layer; this engine runs the full 384 (pruned models are not supported)"
+    # an expert-pruned file (ISTA-DASLab's GSQ-RCO Coder: 192 of 384) runs as it is; ds41_local maps the rank file to it
+    if experts is not None and not 6 <= experts <= 384:
+        return False, f"it has {experts} experts per layer; DeepSeek-V4.1-Flash has 384 (a pruned file keeps 6 to 384)"
     return True, ""
 
 

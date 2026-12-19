@@ -74,13 +74,15 @@ gguf(models + "/custom/split-00001-of-00003.gguf", {"general.architecture": "dee
 gguf(models + "/custom/split-00002-of-00003.gguf", {"general.architecture": "deepseek41"})
 gguf(models + "/custom/llama.gguf", {"general.architecture": "qwen3"})
 gguf(models + "/custom/pruned.gguf", {"general.architecture": "deepseek41", "deepseek41.expert_count": 192})
+gguf(models + "/custom/toomany.gguf", {"general.architecture": "deepseek41", "deepseek41.expert_count": 512})
 Path(models + "/custom/junk.gguf").write_bytes(b"not a model")
 c = {x["name"]: x for x in SP.custom_models(models)}
 check("a DeepSeek GGUF passes", c["mine.gguf"]["ok"] and c["mine.gguf"]["needs_default"], c.get("mine.gguf"))
 check("a split model's first file passes, on its own", c["split-00001-of-00003.gguf"]["ok"] and not c["split-00001-of-00003.gguf"]["needs_default"])
 check("later shards are not listed", "split-00002-of-00003.gguf" not in c)
 check("another architecture is refused", not c["llama.gguf"]["ok"] and "qwen3" in c["llama.gguf"]["why"], c["llama.gguf"])
-check("a pruned model is refused", not c["pruned.gguf"]["ok"] and "384" in c["pruned.gguf"]["why"])
+check("an expert-pruned model (a Coder) passes", c["pruned.gguf"]["ok"], c["pruned.gguf"])
+check("more than 384 experts is refused", not c["toomany.gguf"]["ok"] and "384" in c["toomany.gguf"]["why"], c["toomany.gguf"])
 check("a broken file is refused", not c["junk.gguf"]["ok"])
 
 # the list, without the default installed

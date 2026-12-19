@@ -77,6 +77,13 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
   tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
   Not measured here: no speed or agreement numbers yet.
+- **Expert-pruned Coder GGUFs** (for example
+  [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF):
+  192 of the 384 experts a layer, 72.1 GB of weights) run the same way from `models\custom\`.  The engine takes the
+  expert count from the file.  Put the release's `expert-selection/*.kept-experts.json` beside the shards (or in an
+  `expert-selection\` folder next to them, as `hf download` lays it out; `DS41_KEPT_EXPERTS` names another): the
+  launcher then writes the routing profile (`--rank`) in the Coder's own expert numbers.  Without it the experts are
+  ranked in file order, which costs speed, not correctness.  Not measured here: no speed or agreement numbers yet.
 - **Unsloth** ([unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)):
   UD-IQ1_S to UD-Q8_K_XL, downloaded as they are into `models\unsloth\` (every file SHA-256-checked).  They carry their
   own Engram tables (IQ4_NL or Q5_K - on UD-IQ1_S as good as DeepSeek's exact ones: 89.3 vs 89.0% -, DeepSeek's

@@ -229,7 +229,8 @@ def get(q):
 def custom_help(m):
     print(f"""
   Your own model: make the folder {os.path.join(m, "custom")} and copy it there, then start again.
-    - a GGUF of DeepSeek-V4.1-Flash-1017 with all 384 experts: one .gguf file, or a split model's files together
+    - a GGUF of DeepSeek-V4.1-Flash-1017 with all 384 experts, or an expert-pruned one (a GSQ-RCO Coder; put its
+      kept-experts.json beside it): one .gguf file, or a split model's files together
       (a split model carries its own Engram tables; one .gguf file needs the ds4 Q2 GGUF installed as well)
     - or a folder of EXL3 experts (with its config.json), which also needs the ds4 Q2 GGUF
   Start DeepSeek.bat then offers it here, and the Setup card on the chat page lists it.  A file this engine cannot

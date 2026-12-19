@@ -316,6 +316,95 @@ def arena_gib():
     return max(16.0, min(ARENA_CAP_GIB, int(total_ram_gib() - reserve)))
 
 
+FULL_EXPERTS = 384   # DeepSeek-V4.1-Flash's routed experts a layer
+
+
+def kept_experts_file(model, env=os.environ):
+    """An expert-pruned release's map of kept experts (ISTA-DASLab's expert-selection/*.kept-experts.json), or None:
+    DS41_KEPT_EXPERTS, else one beside the model, in its parent folder or an expert-selection/ folder there - the one
+    whose name starts like the model's when there are several."""
+    if env.get("DS41_KEPT_EXPERTS"):
+        return env["DS41_KEPT_EXPERTS"]
+    d = os.path.dirname(os.path.abspath(model))
+    found = []
+    for folder in (d, os.path.join(d, "expert-selection"), os.path.dirname(d), os.path.join(os.path.dirname(d), "expert-selection")):
+        try:
+            found += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.endswith("kept-experts.json")]
+        except OSError:
+            pass
+    stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$|\.gguf$", "", os.path.basename(model))
+    named = [f for f in found if stem.startswith(os.path.basename(f)[:-len(".kept-experts.json")])]
+    return named[0] if named else found[0] if len(set(found)) == 1 else None
+
+
+def pruned_rank(model, rank, env=os.environ):
+    """(rank file, line or None): for an expert-pruned model (fewer than 384 experts a layer: a GSQ-RCO Coder keeps 192)
+    the rank file - (layer, expert) int32 pairs, hottest first, in the full model's expert ids - written again in the
+    model's own ids through its kept-experts map (expert j of layer L is kept_experts[L][j] of the full model), dropping
+    the experts it does not have.  Without a usable map the file lists the model's experts in file order, as the engine
+    does without --rank: a full-model rank would name the wrong experts.  A full model: the rank file as it is."""
+    import array
+    import gguf_head
+    try:
+        meta, _ = gguf_head.read_header(model)
+    except (OSError, ValueError, KeyError, UnicodeError, MemoryError):
+        return rank, None   # unreadable here: the engine reports the file
+    arch = meta.get("general.architecture") or "deepseek41"
+    ne = meta.get(f"{arch}.expert_count", meta.get(f"{arch}.n_routed_experts"))
+    nl = meta.get(f"{arch}.block_count")
+    if not isinstance(ne, int) or not isinstance(nl, int) or ne >= FULL_EXPERTS or ne < 1 or nl < 1:
+        return rank, None
+    name = os.path.basename(model)
+    out = re.sub(r"-\d{5}-of-\d{5}\.gguf$|\.gguf$", "", os.path.join(os.path.dirname(os.path.abspath(model)), name)) + ".rank.bin"
+    pos, why = None, "no kept-experts.json beside it (DS41_KEPT_EXPERTS names one)"
+    kf = kept_experts_file(model, env)
+    if kf:
+        try:
+            with open(kf, encoding="utf-8") as f:
+                k = json.load(f)
+            k = k.get("kept_experts", k) if isinstance(k, dict) else k
+            rows = {int(l): v for l, v in (k.items() if isinstance(k, dict) else enumerate(k))}
+            if len(rows) == nl and all(0 <= l < nl and len(v) == ne and len(set(v)) == ne and
+                                       all(isinstance(x, int) and 0 <= x < FULL_EXPERTS for x in v) for l, v in rows.items()):
+                pos = {l: {x: j for j, x in enumerate(v)} for l, v in rows.items()}
+            else:
+                why = f"{os.path.basename(kf)} does not list {ne} experts for each of the {nl} layers"
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            why = f"{os.path.basename(kf)} is unreadable ({e})"
+    pairs = array.array("i")
+    if pos is not None and rank and os.path.exists(rank):
+        src = array.array("i")
+        with open(rank, "rb") as f:
+            src.frombytes(f.read())
+        if sys.byteorder != "little":
+            src.byteswap()
+        seen = set()
+        for i in range(0, len(src) - 1, 2):
+            l, e = src[i], src[i + 1]
+            j = pos.get(l, {}).get(e)
+            if j is not None and (l, j) not in seen:
+                seen.add((l, j))
+                pairs.extend((l, j))
+        line = (f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer: the rank file mapped to its experts with "
+                f"{os.path.basename(kf)} ({len(seen)} of {len(src) // 2} ranked experts kept)")
+    else:
+        for l in range(nl):
+            for e in range(ne):
+                pairs.extend((l, e))
+        line = (f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer, {why}: its experts are ranked in file "
+                f"order (the full model's rank file would name the wrong experts)" if pos is None else
+                f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer; no rank file: its experts are ranked in file order")
+    if sys.byteorder != "little":
+        pairs.byteswap()
+    try:
+        with open(out + ".tmp", "wb") as f:
+            f.write(pairs.tobytes())
+        os.replace(out + ".tmp", out)
+    except OSError as e:
+        return rank, f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer, but {out} cannot be written ({e})"
+    return out, line + f" -> {os.path.basename(out)}"
+
+
 def expand(cfg):
     """The config with this machine's paths and arena size (a new dict; IN is not changed)."""
     os.environ.setdefault("XO_ROOT", ROOT.replace("\\", "/"))
@@ -420,6 +509,11 @@ def expand(cfg):
         del a[i:i + 2]
         print(f"ds41_local: checkpoint {CK['id']} has no rank file yet (data/ds41/checkpoints.json): the engine starts "
               "without --rank")
+    if "--rank" in a[:-1] and "-m" in a[:-1]:   # an expert-pruned model (a Coder): the rank file in its own expert ids
+        i = a.index("--rank") + 1
+        a[i], line = pruned_rank(a[a.index("-m") + 1], a[i])
+        if line:
+            print(line)
     for i, x in enumerate(a[:-1]):
         if x == "--arena-gib" and a[i + 1] == "auto":
             a[i + 1] = f"{arena_gib():g}"

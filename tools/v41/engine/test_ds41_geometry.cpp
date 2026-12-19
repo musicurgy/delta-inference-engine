@@ -196,8 +196,10 @@ int main(int argc, char ** argv) {
     check("geometry", e.empty(), e);
     if (!e.empty()) return 1;
     print_geometry(G);
-    check("V4.1 shape", G.n_embd == 5120 && G.n_layer == 40 && G.n_expert == 384 && G.n_used == 6 && G.n_ff == 2304 &&
-                        G.r_q == 1280 && G.d_head == 512 && G.idx_heads == 32 && G.idx_dim == 128 && G.hc == 4);
+    // (an expert-pruned file - a GSQ-RCO Coder keeps 192 of the 384 - has fewer experts, the same everything else)
+    check("V4.1 shape", G.n_embd == 5120 && G.n_layer == 40 && G.n_expert >= G.n_used && G.n_expert <= 384 && G.n_used == 6 &&
+                        G.n_ff == 2304 && G.r_q == 1280 && G.d_head == 512 && G.idx_heads == 32 && G.idx_dim == 128 && G.hc == 4,
+          G.n_expert < 384 ? std::to_string(G.n_expert) + " of 384 experts a layer (expert-pruned)" : std::string());
     uint32_t mx = 0;
     for (uint32_t v : G.engram_token_map) mx = std::max(mx, v);
     check("engram token map within compressed vocab", (int64_t) mx < G.engram_cvocab && mx + 1 == (uint32_t) G.engram_cvocab);
