@@ -29,11 +29,12 @@ rem driver without the query): checked later by the driver version.
 set "CCMAJ="
 set "CCMIN="
 for /f "tokens=1,2 delims=. " %%a in ('nvidia-smi --query-gpu^=compute_cap --format^=csv^,noheader -i %DS41_GPU% 2^>nul') do if not defined CCMAJ (set "CCMAJ=%%a" & set "CCMIN=%%b")
-set "CC="
-echo %CCMAJ%.%CCMIN%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*$" >nul && set /a CC=CCMAJ*10+CCMIN
-rem (no "if defined CC if %CC% ..." on one line: %CC% expands before "defined" is tested, and empty it aborts the script)
-if not defined CC goto ccok
-if %CC% LSS 75 goto oldgpu
+rem (GPU_CC, never CC: build-ds41.bat runs inside this script, and CMake would take %CC% for the C compiler)
+set "GPU_CC="
+echo %CCMAJ%.%CCMIN%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*$" >nul && set /a GPU_CC=CCMAJ*10+CCMIN
+rem (no "if defined GPU_CC if %GPU_CC% ..." on one line: %GPU_CC% expands before "defined" is tested, and empty it aborts the script)
+if not defined GPU_CC goto ccok
+if %GPU_CC% LSS 75 goto oldgpu
 :ccok
 rem the engine is built with CUDA 13, which needs driver 580 or newer (an older one fails later with a CUDA error)
 set "DRV="
