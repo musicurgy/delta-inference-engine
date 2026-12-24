@@ -76,7 +76,15 @@ gguf(models + "/custom/llama.gguf", {"general.architecture": "qwen3"})
 gguf(models + "/custom/pruned.gguf", {"general.architecture": "deepseek41", "deepseek41.expert_count": 192})
 gguf(models + "/custom/toomany.gguf", {"general.architecture": "deepseek41", "deepseek41.expert_count": 512})
 Path(models + "/custom/junk.gguf").write_bytes(b"not a model")
+os.makedirs(models + "/custom/ISTA-1214", exist_ok=True)
+gguf(models + "/custom/ISTA-1214/x-1214-IQ1_S-00001-of-00002.gguf", {"general.architecture": "deepseek41", "deepseek41.expert_count": 384})
+gguf(models + "/custom/ISTA-1214/x-1214-IQ1_S-00002-of-00002.gguf", {"general.architecture": "deepseek41"})
+gguf(models + "/custom/ISTA-1214/x-1214-Engram-IQ4_NL.gguf", {"general.architecture": "deepseek41"})
 c = {x["name"]: x for x in SP.custom_models(models)}
+sub = [x for x in SP.custom_models(models) if x["id"].startswith("custom/ISTA-1214/")]
+check("a split model in its own folder is listed by its first shard, and nothing else there",
+      [x["id"] for x in sub] == ["custom/ISTA-1214/x-1214-IQ1_S-00001-of-00002.gguf"] and sub[0]["ok"] and
+      not sub[0]["needs_default"], sub)
 check("a DeepSeek GGUF passes", c["mine.gguf"]["ok"] and c["mine.gguf"]["needs_default"], c.get("mine.gguf"))
 check("a split model's first file passes, on its own", c["split-00001-of-00003.gguf"]["ok"] and not c["split-00001-of-00003.gguf"]["needs_default"])
 check("later shards are not listed", "split-00002-of-00003.gguf" not in c)
@@ -233,7 +241,7 @@ os.environ["DS41_MODELS"] = models
 P.subprocess.call, P.shutil.disk_usage = real_call, real_usage
 
 # the first start's picker, as a user answers it
-NONE = str(len(P.first_picks()) + 1)
+NONE = str(len(P.first_picks()) + 2)
 env = {**os.environ, "DS41_MODELS": os.path.join(tmp, "m2"), "DS41_RAM_GB": "115"}
 p = subprocess.run([sys.executable, str(HERE / "pick_model.py"), "--first"], input="1\n", capture_output=True, text=True, env=env)
 check("--first: the default exits 10", p.returncode == 10 and "recommended" in p.stdout, (p.returncode, p.stdout[-300:], p.stderr[-300:]))
@@ -241,6 +249,8 @@ p = subprocess.run([sys.executable, str(HERE / "pick_model.py"), "--first"], inp
 check("--first: the quality picks are offered", "UD-Q2_K_XL" in p.stdout and "UD-IQ3_XXS (most exact)" in p.stdout, p.stdout[-300:])
 check("--first: the GSQ-RCO builds are offered, the placeholder is not",
       "1017 GSQ-RCO Coder" in p.stdout and "PLACEHOLDER" not in p.stdout and "gsq-rco" in p.stdout, p.stdout[-600:])
+check("--first: a Hugging Face link and local files have separate choices",
+    "Download another model from a Hugging Face link" in p.stdout and "Use a model already on this PC" in p.stdout)
 check("--first: none explains and exits 11", p.returncode == 11 and "custom" in p.stdout, (p.returncode, p.stdout[-300:], p.stderr[-300:]))
 p = subprocess.run([sys.executable, str(HERE / "pick_model.py"), "--first"], input=f"x\n{int(NONE) + 1}\n1\n", capture_output=True,
                    text=True, env=env)

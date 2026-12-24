@@ -22,10 +22,13 @@ reads it.  Delete that file, or pick the default, to go back to the ds4 Q2 GGUF.
 import os
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")   # no usage reports to Hugging Face (downloads only)
 import hashlib
+import posixpath
+import re
 import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import unquote, urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 CHOICE = os.path.join(ROOT, "model-choice.txt")
@@ -319,7 +322,8 @@ def download_unsloth(m, q):
     """hf download unsloth/... --include q/* into <models>/unsloth, then every shard's SHA-256 (hf_verify.py)"""
     from huggingface_hub import HfApi
     rev = UNSLOTH_REV_OF.get(q, UNSLOTH_REV)
-    files = [f for f in HfApi().list_repo_files(UNSLOTH, revision=rev) if f.startswith(q + "/") and f.endswith(".gguf")]
+    files = [f for f in HfApi().list_repo_files(UNSLOTH, revision=rev)
+             if f.startswith(q + "/") and f.endswith(".gguf")]
     if not files:
         sys.exit(f"{UNSLOTH} has no {q} files")
     hf = os.path.join(ROOT, ".venv", "Scripts", "hf.exe")
@@ -389,6 +393,8 @@ def get_split(key):
                              "--repo", b["repo"], "--revision", b["revision"], "--dir", d] + ggufs)
         if r != 0:
             sys.exit("A file differs from its published SHA-256 (above): delete it and start again.")
+        if any(pub[x][0] and _ok_sha(os.path.join(d, x)) != pub[x][0] for x in ggufs):
+            sys.exit("The verified hashes do not match the model file list: nothing changed.")
         for link, src in b["links"].items():
             if not os.path.exists(os.path.join(d, link)):
                 print(f"  {_place(os.path.join(d, src), os.path.join(d, link))}: {link}  <- {src}")
@@ -424,6 +430,198 @@ def get(q):
     with open(CHOICE, "w", encoding="utf-8") as fo:
         fo.write(f + "\n")
     print(f"Saved: Start DeepSeek.bat loads {f} (model-choice.txt).")
+    return 0
+
+
+def hf_link(link):
+    """A Hugging Face model repo, folder, or GGUF file URL -> (repo, revision, path, is_file)."""
+    u = urlsplit(link.strip())
+    if u.scheme != "https" or u.netloc.lower() not in ("huggingface.co", "www.huggingface.co") or u.query or u.fragment:
+        raise ValueError("Use an https://huggingface.co model link without a query or fragment.")
+    parts = [unquote(x) for x in u.path.strip("/").split("/")]
+    if len(parts) < 2 or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x) for x in parts[:2]):
+        raise ValueError("The link must name a model repository: https://huggingface.co/owner/repository")
+    repo = "/".join(parts[:2])
+    if len(parts) == 2:
+        return repo, "main", "", False
+    if len(parts) < 4 or parts[2] not in ("tree", "blob", "resolve") or not re.fullmatch(r"[A-Za-z0-9._-]+", parts[3]):
+        raise ValueError("Use a repository, folder (tree), or GGUF file (blob/resolve) link; revisions cannot contain '/'.")
+    path = "/".join(parts[4:])
+    if any(not x or x in (".", "..") or "\\" in x or ":" in x or x.endswith((".", " ")) for x in parts[4:]):
+        raise ValueError("The link contains an unsafe file path.")
+    is_file = parts[2] != "tree"
+    if is_file and not path.lower().endswith(".gguf"):
+        raise ValueError("A file link must point to a .gguf model file.")
+    return repo, parts[3], path, is_file
+
+
+def hf_candidates(published, path="", is_file=False):
+    """Complete GGUF models in a selected repository or folder, grouped by standard shard names."""
+    files = set(published)
+    models = []
+    for f in sorted(files):
+        if not f.lower().endswith(".gguf") or (is_file and f != path):
+            continue
+        if not is_file and path and not f.startswith(path.rstrip("/") + "/"):
+            continue
+        if any(not p or p in (".", "..") or "\\" in p or ":" in p or p.endswith((".", " ")) for p in f.split("/")):
+            continue
+        match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", f, re.I)
+        if match:
+            count = int(match.group(2))
+            if not 1 <= count <= 999 or int(match.group(1)) != 1:
+                continue
+            shards = [f[:match.start(1)] + f"{i:05d}" + f[match.end(1):] for i in range(1, count + 1)]
+            if not all(s in files for s in shards):
+                continue
+        elif "-of-" in os.path.basename(f).lower():
+            continue
+        else:
+            shards = [f]
+        models.append((f, shards))
+    return models
+
+
+def get_hf_link():
+    """Ask for a Hugging Face link, then install the selected model."""
+    print("\n  Paste a Hugging Face model repository, folder, or GGUF file link.")
+    print("  It must contain a DeepSeek-V4.1-Flash 1017 or 1214 GGUF supported by this engine, not safetensors or EXL3.")
+    print("  For a split model, link its first -00001-of-...gguf file or its folder; all normally named shards must be there.")
+    print("  Split models must include supported Engram tables. A single GGUF also needs the matching ds4 Q2 model installed.")
+    print("  Some GGUF quantizations and special shard layouts are not supported.")
+    print("  Private or gated repositories require Hugging Face authentication.")
+    try:
+        link = input("  Model link (Enter = cancel): ").strip()
+        if not link:
+            return 11
+        repo, revision, path, is_file = hf_link(link)
+    except EOFError:
+        return 11
+    except ValueError as e:
+        print(f"  {e} Nothing changed.")
+        return 11
+    return _get_hf_model(repo, revision, path, is_file)
+
+
+def _get_hf_model(repo, revision, path, is_file):
+    """Install the model after verification and compatibility checks."""
+    import setup_panel as SP
+    import gguf_head
+    try:
+        from huggingface_hub import HfApi
+        info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+        rev = info.sha
+        if not rev or not re.fullmatch(r"[a-fA-F0-9]{40}", rev):
+            raise ValueError("Hugging Face did not return a commit for this revision")
+        pub = {s.rfilename: (s.lfs.sha256 if getattr(s, "lfs", None) else None, s.size or 0) for s in info.siblings}
+        candidates = hf_candidates(pub, path, is_file)
+    except Exception as e:
+        print(f"  Cannot read that link from Hugging Face ({e}). Nothing changed.")
+        return 11
+    if not candidates:
+        print("  No complete, normally named GGUF model found there. For a split model link its first shard;"
+              " special shard layouts are not supported by this option. Nothing changed.")
+        return 11
+    print(f"\n  {repo} at {rev[:12]}: choose a model (sizes include all GGUF shards):")
+    for i, (first_file, shards) in enumerate(candidates, 1):
+        print(f"   {i}. {first_file}  ({len(shards)} file(s), {sum(pub[x][1] for x in shards) / GB:.1f} GB)")
+    try:
+        answer = input("  Number (Enter = cancel): ").strip()
+    except EOFError:
+        return 11
+    if not answer:
+        return 11
+    if not answer.isdigit() or not 1 <= int(answer) <= len(candidates):
+        print("  Not on the list. Nothing changed.")
+        return 11
+    first_file, shards = candidates[int(answer) - 1]
+    # Keep only an unambiguous matching expert map. ds41_local finds it in the parent expert-selection/ folder.
+    stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$|\.gguf$", "", posixpath.basename(first_file), flags=re.I)
+    parent = posixpath.dirname(posixpath.dirname(first_file))
+    maps = [p for p in pub if posixpath.basename(p) == stem + ".kept-experts.json" and
+            posixpath.dirname(p) in (posixpath.dirname(first_file), parent, (parent + "/" if parent else "") + "expert-selection")
+            and pub[p][0] and pub[p][1]]
+    if not maps and any(posixpath.basename(p) == stem + ".kept-experts.json" for p in pub):
+        print("  Note: the matching kept-experts map has no usable published SHA-256 or is in another folder; it will not")
+        print("  be downloaded. The launcher will rank the pruned experts in file order unless a map is supplied separately.")
+    files = shards + maps
+    if any(not pub[x][0] or not pub[x][1] for x in files):
+        print("  Hugging Face did not publish a SHA-256 and size for every file. Nothing changed.")
+        return 11
+    m = models_dir()
+    dst = os.path.join(m, "custom", "huggingface", *repo.split("/"), rev)
+    os.makedirs(dst, exist_ok=True)
+    for f in files:
+        marker = os.path.join(dst, *f.split("/")) + ".ok"
+        if os.path.exists(marker) and (_ok_sha(marker[:-3]) != pub[f][0] or not os.path.isfile(marker[:-3]) or
+                                       os.path.getsize(marker[:-3]) != pub[f][1]):
+            os.remove(marker)
+    ready = os.path.join(dst, *first_file.split("/")) + ".strata-ready"
+    if os.path.exists(ready) and any(not os.path.exists(os.path.join(dst, *f.split("/")) + ".ok") for f in files):
+        os.remove(ready)
+    need = sum(pub[f][1] for f in files if not os.path.exists(os.path.join(dst, *f.split("/")) + ".ok"))
+    free = shutil.disk_usage(m).free
+    if free < need + 20 * GB:
+        print(f"  Not enough space: allow {need / GB + 20:.1f} GB free (including setup), {free / GB:.1f} GB available.")
+        return 11
+    print(f"  Download/check up to {need / GB:.1f} GB in {dst}; allow another 20 GB for setup.")
+    try:
+        if input("  Continue? [y/N]: ").strip().lower() not in ("y", "yes"):
+            print("  Nothing changed.")
+            return 11
+    except EOFError:
+        return 11
+    hf = os.path.join(ROOT, ".venv", "Scripts", "hf.exe")
+    py = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
+    if _download([hf if os.path.exists(hf) else "hf"], [repo, *files, "--revision", rev, "--local-dir", dst], first_file):
+        print("  Download stopped. Choose the same link again to resume; the selected model was not changed.")
+        return 11
+    if subprocess.call([py if os.path.exists(py) else sys.executable, os.path.join(ROOT, "tools", "v41", "hf_verify.py"),
+                        "--repo", repo, "--revision", rev, "--dir", dst] + files):
+        print("  Verification failed. The selected model was not changed.")
+        return 11
+    if any(_ok_sha(os.path.join(dst, *f.split("/"))) != pub[f][0] or
+           not os.path.isfile(os.path.join(dst, *f.split("/"))) or
+           os.path.getsize(os.path.join(dst, *f.split("/"))) != pub[f][1] for f in files):
+        print("  Verification did not produce matching markers for every file. The selected model was not changed.")
+        return 11
+    model = os.path.join(dst, *first_file.split("/"))
+    ok, why = SP.check_gguf(model)
+    cid = ckpt.which(model)[0] if ok else None
+    if not ok or cid not in ("1017", "1214"):
+        reason = why if not ok else f"checkpoint {cid} is not supported by this installer" if cid else "its 1017/1214 checkpoint could not be identified"
+        print(f"  Cannot select this model: {reason}. Nothing changed.")
+        return 11
+    override = os.environ.get("DS41_CHECKPOINT", "").strip()
+    if override and override != cid:
+        print(f"  This is checkpoint {cid}, but DS41_CHECKPOINT is set to {override}. Nothing changed.")
+        return 11
+    if len(shards) > 1:
+        try:
+            types = gguf_head.tensor_types(model)
+            engram = next(((n, t) for n, t in types.items() if n == "per_layer_token_embd.weight" or
+                           n.endswith(".engram_kv.weight")), None)
+            if not engram or engram[1] not in (10, 11, 13, 20, 43) or (engram[1] == 43 and
+                    gguf_head.type43_layout(model, engram[0]) != "mxfp8"):
+                raise ValueError("its Engram tables are missing or use an unsupported type")
+            unknown = sorted(set(types.values()) - gguf_head.KNOWN_TYPES)
+            if unknown:
+                raise ValueError(f"it contains unsupported tensor type IDs {unknown}")
+        except (OSError, ValueError, KeyError, UnicodeError) as e:
+            print(f"  Cannot select this model: {e}. Nothing changed.")
+            return 11
+    else:
+        row = ckpt.row(cid)
+        default = (row.get("models", {}).get("ds4_q2") or {}).get("file")
+        if not default or not os.path.isfile(os.path.join(m, default)):
+            print(f"  This single-file model needs checkpoint {cid}'s ds4 Q2 GGUF installed first. Nothing changed.")
+            return 11
+    choice = os.path.relpath(model, m).replace(os.sep, "/")
+    with open(model + ".strata-ready", "w", encoding="ascii") as fo:
+        fo.write(rev + "\n")
+    _save_choice(choice)
+    print(f"  Saved: {choice}. Checkpoint {cid}'s supporting files are set up at the next start.")
+    print("  The header checks cannot guarantee that every model will run; restart the server if it is running.")
     return 0
 
 
@@ -473,26 +671,41 @@ def first():
         is_rec = key == rec
         best = i if is_rec else best
         print(f"   {i}. {name:<39} {gb:>4} GB   {tps:<28} {agr:<8}{'  <- recommended for this PC' if is_rec else ''}")
-    print(f"   {len(picks) + 1}. None: I will use my own model\n")
+    print(f"   {len(picks) + 1}. Download another model from a Hugging Face link")
+    print(f"   {len(picks) + 2}. Use a model already on this PC\n")
     if any(k in SPLIT for k, *_ in picks):
         print("  GSQ-RCO rows: their own Engram tables, SHA-256 checked; * = the publisher's own number")
         print(f"  (not comparable with the rows above).  Already downloaded one?  Put its files under")
         print(f"  {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked and used, not downloaded again.\n")
     while True:
         try:
-            a = input(f"  Number (1-{len(picks) + 1}), Enter = {best}: ").strip() or str(best)
+            a = input(f"  Number (1-{len(picks) + 2}), Enter = {best}: ").strip() or str(best)
         except EOFError:
             a = str(best)
-        if a.isdigit() and 1 <= int(a) <= len(picks) + 1:
+        if a.isdigit() and 1 <= int(a) <= len(picks) + 2:
             break
         print("  Please type one of the numbers.")
     if int(a) == len(picks) + 1:
-        for c in SP.custom_models(m):
-            if c["ok"] and not c["needs_default"]:
-                with open(CHOICE, "w", encoding="utf-8") as f:
-                    f.write(c["id"] + "\n")
-                print(f"  Using your own model: {c['name']}")
-                return 0
+        return get_hf_link()
+    if int(a) == len(picks) + 2:
+        base = Q2 if Q2 and os.path.isfile(os.path.join(m, Q2)) else SLIM if SLIM and os.path.isfile(os.path.join(m, SLIM)) else None
+        local = [c for c in SP.custom_models(m) if c["ok"] and
+             (not c["needs_default"] or SP.custom_default_present(m, c["id"], base))]
+        if local:
+            print("  Models found on this PC:")
+            for i, c in enumerate(local, 1):
+                print(f"   {i}. {c['id']}")
+            try:
+                answer = input("  Number (Enter = cancel): ").strip()
+            except EOFError:
+                return 11
+            if not answer.isdigit() or not 1 <= int(answer) <= len(local):
+                print("  Nothing changed.")
+                return 11
+            c = local[int(answer) - 1]
+            _save_choice(c["id"])
+            print(f"  Using your own model: {c['name']}")
+            return 0
         custom_help(m)
         return 11
     key = picks[int(a) - 1][0]
@@ -546,6 +759,10 @@ def main():
         p = split_ready(m, k)
         if p:
             row("use", p, b["name"], round(b["gb"] or 0) or "-", "-", b["agreement"], f"  ({b['engram']} Engram{b['note']})")
+    import setup_panel as SP
+    for c in SP.custom_models(m):
+        if c["ok"] and (not c["needs_default"] or SP.custom_default_present(m, c["id"], base)):
+            row("use", c["id"], c["name"] + " (your own)", "-", "-", "-")
     free = shutil.disk_usage(m).free
 
     def room(gb):   # what a build / download says when it would not fit (picking it is refused below)
@@ -589,8 +806,11 @@ def main():
     print("  91.1% (94.5% on code + maths).  Below 110 GB Unsloth UD-IQ1_M is: there the 1-bit files run at route bias 0.10, and")
     print("  UD-IQ1_M agrees more than UD-IQ2_XXS (89.9 vs 87.8% at 64 GB) at its speed; UD-IQ1_S is faster (40 vs 35 tok/s).  Unsloth UD-Q2_K_XL is the quality pick (31 tok/s, 92.5% / 95.3%) - it agrees more than EXL3 2.5 bpw")
     print("  and writes ~25% faster; UD-IQ3_XXS is the most exact (28 tok/s, 92.7% / 95.9%).  (Measured on an RTX 3090.)\n")
-    if not menu:
-        sys.exit("No model yet - run Start DeepSeek.bat first: it sets up a model.")
+    print("\n  Other models:")
+    menu.append(("hf-link", ""))
+    print(f"  {len(menu):>2}. Download another model from a Hugging Face link")
+    menu.append(("local-help", ""))
+    print(f"  {len(menu):>2}. Use a model already on this PC (instructions)")
     pick = input(f"Number to use (1-{len(menu)}), Enter = keep the current one: ").strip()
     if not pick:
         print("Nothing changed.")
@@ -598,6 +818,11 @@ def main():
     if not pick.isdigit() or not 1 <= int(pick) <= len(menu):
         sys.exit(f"'{pick}' is not on the list - nothing changed.")
     kind, f = menu[int(pick) - 1]
+    if kind == "hf-link":
+        return get_hf_link()
+    if kind == "local-help":
+        custom_help(m)
+        return 0
     if kind == "split":
         return get_split(f)
     if kind == "build":

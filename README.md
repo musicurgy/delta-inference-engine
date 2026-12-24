@@ -23,8 +23,8 @@ text (two hosts of the full model agree with each other on 98.3-98.9%).  More in
 ## Quick start
 
 **Get Delta only from [github.com/musicurgy/delta-inference-engine](https://github.com/musicurgy/delta-inference-engine).**
-It is free and never asks for payment, a login or an account; it downloads models only from the Hugging Face
-repositories named in its own scripts, and its engine only from this repository's Releases page.
+It is free and never asks for payment, a login or an account; it downloads models from the Hugging Face
+repositories named in its scripts or a model link you provide, and its engine only from this repository's Releases page.
 
 1. Get this folder: **Code > Download ZIP**, or
    `git clone -c core.longpaths=true https://github.com/musicurgy/delta-inference-engine C:\AI\Delta`, somewhere with a
@@ -45,6 +45,14 @@ packages if the version needs them; your model files stay.
 
 **Coming from 0.94 with under 110 GB of RAM?**  0.95 recommends UD-IQ1_M there (closer to DeepSeek on small PCs);
 `Choose Model.bat` downloads it.  Your current model keeps working.
+
+**Another Hugging Face model:** on the first-start model menu, or in `Choose Model.bat`, choose **Download another
+model from a Hugging Face link**. Paste a model repository, a folder, or the first GGUF shard's link, then choose a
+file and confirm the download. It must be a supported DeepSeek-V4.1-Flash 1017 or 1214 GGUF, not safetensors or EXL3.
+Split GGUFs need every normally named shard and supported Engram tables; a single GGUF needs the matching ds4 Q2 GGUF
+already installed. Some quantizations or special shard layouts cannot be used this way. The installer checks the
+published SHA-256 and model headers, but those checks do not guarantee that a model will run. Private or gated
+repositories require Hugging Face authentication. For files already on your PC, use the separate local-model option.
 
 **Something wrong?** Double-click `Start DeepSeek (debug).bat`: it checks the PC and the install, and packs a log zip
 (no prompts or answers, your user name replaced) to attach to an issue.
