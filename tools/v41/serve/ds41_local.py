@@ -414,8 +414,17 @@ def expand(cfg):
     full = m + "/" + Q2_FILE if Q2_FILE else ""
     old = not os.path.exists(full) and bool(SLIM_FILE) and os.path.exists(m + "/" + SLIM_FILE) and \
         os.path.exists(m + "/" + _DE.get("engram_dir", "engram") + "/model-00048-of-00048.safetensors")
-    # the config's ${DS41_RANK}: the checkpoint's own rank file ("" when it has none)
-    os.environ.setdefault("DS41_RANK", (os.environ["XO_ROOT"] + "/" + _DE["rank"]) if _DE.get("rank") else "")
+    # the config's ${DS41_RANK}: the checkpoint's own rank file, else one built here from this PC's routing
+    # (tools/v41/rank_from_routes.py), else ""
+    if "DS41_RANK" not in os.environ:
+        built = f"{m}/rank-{CK['id']}-share.bin"
+        if _DE.get("rank"):
+            os.environ["DS41_RANK"] = os.environ["XO_ROOT"] + "/" + _DE["rank"]
+        elif os.path.exists(built):
+            os.environ["DS41_RANK"] = built
+            print(f"ds41_local: checkpoint {CK['id']}: the rank file built from this PC's routing ({os.path.basename(built)})")
+        else:
+            os.environ["DS41_RANK"] = ""
     # model-choice.txt (Choose Model.bat, pick_model.py): another model to load - a file in the model folder or a full
     # path.  DS41_GGUF in the environment wins over it.
     if "DS41_GGUF" not in os.environ:
@@ -520,7 +529,10 @@ def expand(cfg):
         i = a.index("--rank")
         del a[i:i + 2]
         print(f"ds41_local: checkpoint {CK['id']} has no rank file yet (data/ds41/checkpoints.json): the engine starts "
-              "without --rank")
+              "without --rank, its RAM arena and VRAM cache filled layer by layer - SLOW.\n"
+              "ds41_local: IMPORTANT - build a rank file from your own work (one PC: ~5 -> 22 tok/s on hard coding "
+              "tasks): set STRATA_ROUTE_COUNTS to a file, start, use the model, then run "
+              "tools/v41/rank_from_routes.py (docs/delta/MODELS.md)")
     for i, x in enumerate(a[:-1]):
         if x == "--arena-gib" and a[i + 1] == "auto":
             a[i + 1] = f"{arena_gib():g}"

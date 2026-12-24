@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
+#include <filesystem>
 #include <set>
 #include <fstream>
 #include <iterator>
@@ -8597,6 +8598,79 @@ bool ds41_moe_cpu_expert(const cpu::NativeFmt& f, int64_t n_embd, int64_t n_ff, 
 // Reads pause during prompt turns (they would compete with the prompt's own NVMe reads).  The prompt's routing is
 // exact, so its logits do not depend on where a blob is served from; decode's selection bias (route bias / file
 // penalty) does depend on residency, as it already does under arena_adapt.
+// STRATA_ROUTE_COUNTS=<file> (off by default): the tokens routed to each (layer, expert) over every pass - prompt,
+// decode, verify - added to the file's counts when it holds this model's, written back every 10 s.
+// tools/v41/rank_from_routes.py turns it into a --rank file.  Layout: int32 {'R','C', layers, experts}, then
+// layers x experts uint64 counts.
+struct RouteCounts {
+    std::mutex mu;
+    std::string path;
+    int64_t L = 0, X = 0;
+    std::vector<uint64_t> n;
+    std::chrono::steady_clock::time_point last;
+    bool dirty = false;
+};
+static RouteCounts* route_counts(int64_t L, int64_t X) {
+    static RouteCounts* const rc = [L, X]() -> RouteCounts* {
+        const char* p = std::getenv("STRATA_ROUTE_COUNTS");
+        if (!p || !*p || L <= 0 || X <= 0) return nullptr;
+        auto* r = new RouteCounts;
+        r->path = p;
+        r->L = L;
+        r->X = X;
+        r->n.assign((size_t) (L * X), 0);
+        r->last = std::chrono::steady_clock::now();
+        if (FILE* f = std::fopen(p, "rb")) {
+            int32_t h[4] = {};
+            const bool ok = std::fread(h, 4, 4, f) == 4 && h[0] == 'R' && h[1] == 'C' && h[2] == L && h[3] == X &&
+                            std::fread(r->n.data(), 8, r->n.size(), f) == r->n.size();
+            std::fclose(f);
+            if (!ok) {   // another model's counts (or a damaged file): left alone
+                std::fprintf(stderr, "ds4_moe: STRATA_ROUTE_COUNTS: %s is not a %lld x %lld count file - not counting\n",
+                             p, (long long) L, (long long) X);
+                delete r;
+                return nullptr;
+            }
+        }
+        std::fprintf(stderr, "ds4_moe: STRATA_ROUTE_COUNTS: counting routed experts into %s\n", p);
+        return r;
+    }();
+    return rc;
+}
+static void route_counts_write(RouteCounts& r) {
+    const std::string tmp = r.path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const int32_t h[4] = { 'R', 'C', (int32_t) r.L, (int32_t) r.X };
+    const bool ok = std::fwrite(h, 4, 4, f) == 4 && std::fwrite(r.n.data(), 8, r.n.size(), f) == r.n.size();
+    if (std::fclose(f) != 0 || !ok) return;
+    std::error_code ec;
+    std::filesystem::rename(tmp, r.path, ec);
+    if (!ec) r.dirty = false;
+}
+static void route_counts_add(int64_t L, int64_t X, int64_t layer, const int32_t* ids, int64_t n) {
+    RouteCounts* r = route_counts(L, X);
+    if (!r || r->L != L || r->X != X || layer < 0 || layer >= L) return;
+    std::lock_guard<std::mutex> lk(r->mu);
+    uint64_t* c = r->n.data() + (size_t) (layer * X);
+    for (int64_t i = 0; i < n; ++i)
+        if (ids[i] >= 0 && ids[i] < X) ++c[ids[i]];
+    r->dirty = true;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - r->last >= std::chrono::seconds(10)) {
+        r->last = now;
+        route_counts_write(*r);
+    }
+}
+static void route_counts_flush(int64_t L, int64_t X) {
+    RouteCounts* r = route_counts(L, X);
+    if (!r) return;
+    std::lock_guard<std::mutex> lk(r->mu);
+    if (!r->dirty) return;
+    r->last = std::chrono::steady_clock::now();
+    route_counts_write(*r);
+}
+
 struct Rebal {
     std::vector<float> score;   ///< (layer, expert) routed tokens (prompt + decode), decayed by `decay` per plan
     struct Pair { int32_t layer, cand, victim; float gain; };
@@ -8618,6 +8692,7 @@ struct Rebal {
 };
 
 void rebal_count(Ds41MoeImpl& im, int64_t layer, const int32_t* ids, int64_t n) {
+    route_counts_add(im.g.n_layers, im.g.n_experts, layer, ids, n);
     if (im.pseed_on && layer >= 0 && layer < im.g.n_layers &&
         im.pseed.size() == (size_t) (im.g.n_layers * im.g.n_experts)) {   // STRATA_PROMPT_SEED_VRAM
         const int64_t PX = im.g.n_experts;
@@ -8880,6 +8955,7 @@ void Ds41MoeTier::rebalance_plan() {
 
 void Ds41MoeTier::rebalance_tick(bool request_end) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+    if (request_end && im_) route_counts_flush(im_->g.n_layers, im_->g.n_experts);   // STRATA_ROUTE_COUNTS
 #if defined(DS4_MOE_CUDA)
     if (!im_ || !im_->rebal || !im_->gpu) return;
     Rebal& r = *im_->rebal;
