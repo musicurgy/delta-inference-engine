@@ -292,6 +292,19 @@ class ConfigPreservation(unittest.TestCase):
         existing = {"args": ["-m", "old.gguf", "--arena-gib", "67"]}
         self.assertEqual(L.preserve_existing_config(base, existing)["args"], ["-m", "base.gguf", "--arena-gib", "auto"])
 
+    def test_this_pcs_template_has_arena_and_mcp_settings(self):
+        import json
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ds41-windows.json"), encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--arena-gib") + 1], "48")
+        self.assertEqual(cfg["mcp"], {"timeout_s": 120.0, "max_result_chars": 50000,
+                                      "max_rounds": 30, "start_timeout_s": 120.0})
+
+    def test_launcher_passes_mcp_config(self):
+        with open(os.path.join(L.ROOT, "Start DeepSeek.bat"), "rb") as f:
+            self.assertIn(b"--mcp-config mcp.json", f.read())
+
     def test_stale_model_labels_are_not_preserved(self):
         base = {"args": ["-m", "base.gguf"], "model_name": L.DEFAULT_NAME, "display_name": "Base"}
         existing = {"args": ["-m", "old.gguf"], "model_name": "old-coder", "display_name": "Old Coder"}
