@@ -275,5 +275,23 @@ class PrunedRank(unittest.TestCase):   # an expert-pruned model (a GSQ-RCO Coder
         self.assertIn("mine.json", line)
 
 
+class ConfigPreservation(unittest.TestCase):
+    def test_existing_arena_and_mcp_settings_win(self):
+        base = {"args": ["-m", "base.gguf", "--arena-gib", "40", "--vram-margin", "0.6"],
+                "mcp": {"timeout_s": 60.0, "max_rounds": 8}}
+        existing = {"args": ["-m", "old.gguf", "--arena-gib", "48", "--vram-margin", "0.8"],
+                    "mcp": {"timeout_s": 120.0, "max_result_chars": 50000, "max_rounds": 30,
+                             "start_timeout_s": 120.0}}
+        out = L.preserve_existing_config(base, existing)
+        self.assertEqual(out["args"], ["-m", "base.gguf", "--arena-gib", "48", "--vram-margin", "0.8"])
+        self.assertEqual(out["mcp"], existing["mcp"])
+
+    def test_a_computed_value_stays_computed(self):
+        """the template's "auto" is computed at every start: the value an earlier start wrote is not kept"""
+        base = {"args": ["-m", "base.gguf", "--arena-gib", "auto"]}
+        existing = {"args": ["-m", "old.gguf", "--arena-gib", "67"]}
+        self.assertEqual(L.preserve_existing_config(base, existing)["args"], ["-m", "base.gguf", "--arena-gib", "auto"])
+
+
 if __name__ == "__main__":
     unittest.main()

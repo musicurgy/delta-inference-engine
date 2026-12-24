@@ -1101,6 +1101,50 @@ def model_state(cfg, out_path):
         pass
 
 
+def preserve_existing_config(base, existing):
+    """Merge an existing generated config over the source template.
+
+    Existing top-level settings and MCP blocks are user state.  Engine model files remain owned by
+    model-choice.txt/checkpoint resolution, so dynamic arguments are taken from the template.
+    """
+    if not isinstance(existing, dict):
+        return base
+
+    def deep(dst, src):
+        out = dict(dst)
+        for key, value in src.items():
+            if isinstance(value, dict) and isinstance(out.get(key), dict):
+                out[key] = deep(out[key], value)
+            else:
+                out[key] = value
+        return out
+
+    out = deep(base, existing)
+
+    # Preserve explicit engine options from an existing generated config, without replacing arguments
+    # that select a model or Engram supplied by the current model choice.
+    dynamic = {"-m", "--engram", "--rank", "--exl3"}
+    old = existing.get("args")
+    new = base.get("args")
+    if isinstance(old, list) and isinstance(new, list):
+        dynamic |= {new[i] for i in range(len(new) - 1) if str(new[i + 1]).strip().lower() == "auto"}   # computed each start
+        merged = list(new)
+        for i, option in enumerate(old[:-1]):
+            if option in dynamic or i + 1 >= len(old):
+                continue
+            if option.startswith("-"):
+                value = old[i + 1]
+                if option in new[:-1]:
+                    j = new.index(option)
+                    if j + 1 < len(new):
+                        k = merged.index(option)
+                        merged[k + 1] = value
+                elif option not in merged:
+                    merged.extend([option, value])
+        out["args"] = merged
+    return out
+
+
 def main():
     if sys.argv[1:] == ["--vision-setup"]:   # first-start.bat, setup-ds41-models.bat: "<plan> <torch>"
         print(vision_plan())
@@ -1112,6 +1156,23 @@ def main():
             raw = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f"ds41_local: cannot read {sys.argv[1]}: {e}")
+    try:
+        with open(sys.argv[2], encoding="utf-8-sig") as f:
+            existing = json.load(f)
+        old_args = existing.get("args") if isinstance(existing, dict) else None
+        tmpl = raw.get("args") if isinstance(raw.get("args"), list) else []
+        auto_arena = "--arena-gib" in tmpl[:-1] and str(tmpl[tmpl.index("--arena-gib") + 1]).strip().lower() == "auto"
+        if isinstance(old_args, list) and "--arena-gib" in old_args[:-1] and not auto_arena:
+            i = old_args.index("--arena-gib")
+            value = str(old_args[i + 1]).strip()
+            try:
+                if float(value) > 0:
+                    os.environ["DS41_ARENA_GIB"] = value
+            except (TypeError, ValueError):
+                pass
+        raw = preserve_existing_config(raw, existing)
+    except (OSError, ValueError):
+        pass
     cfg = expand(raw)
     page_access(cfg, page_settings())
     args = cfg.get("args", [])
