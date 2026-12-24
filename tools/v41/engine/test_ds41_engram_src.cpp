@@ -5,7 +5,7 @@
 //
 // --dump FILE: also write --b's dequantized batch rows for positions 0..63 as records (u32 slot, u64 row of the slot's
 // table, u64 row of the combined per_layer_token_embd tensor, then dim f32), for an outside decoder to compare bit for
-// bit (tools/v41/engram_q5k_check.py: gguf-py's reference Q5_K dequantizer on the same blocks).
+// bit (tools/v41/engram_q5k_check.py: gguf-py's reference Q5_K / Q3_K / Q2_K dequantizer on the same blocks).
 // --time K: then K decode-sized batches (3 tokens at random positions, no row cache, no hot set) through --a and --b,
 // interleaved, start + wait timed: the read + dequantize cost a pass waits on.  --unmap: drop the backbone GGUF's mappings
 // first (the engine keeps every shard mapped - a table inside a model shard is read while its file is mapped).

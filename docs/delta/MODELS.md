@@ -72,6 +72,11 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   They read their Engram tables from the ds4 Q2 GGUF, so keep it.  By hand:
   `.venv\Scripts\python tools\v41\gsq_stream_merge.py --ours models\DeepSeek-V4.1-Flash-1017-Q2.gguf --build IQ2_XS --out models\ds41-gsq-iq2_xs.gguf`
   (`--build IQ2_XXS` or `IQ1_M` for the others), then put the file's name in `model-choice.txt`.
+- **Split GSQ-RCO GGUFs that carry their own Engram tables** need no merge and no ds4 Q2 file: copy all shards of one
+  folder into `models\custom\`, then pick the
+  `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
+  tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
+  Not measured here: no speed or agreement numbers yet.
 - **Unsloth** ([unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)):
   UD-IQ1_S to UD-Q8_K_XL, downloaded as they are into `models\unsloth\` (every file SHA-256-checked).  They carry their
   own Engram tables (IQ4_NL or Q5_K - on UD-IQ1_S as good as DeepSeek's exact ones: 89.3 vs 89.0% -, DeepSeek's

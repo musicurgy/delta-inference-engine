@@ -357,9 +357,10 @@ def expand(cfg):
         own = "-00001-of-" in os.path.basename(g)
         t = None
         if own:
-            # the engine's Engram row reader handles Q5_K (13), IQ4_NL (20) and MXFP8 (43) tables - Unsloth's Dynamic
+            # the engine's Engram row reader handles Q2_K (10), Q3_K (11), Q5_K (13), IQ4_NL (20) and MXFP8 (43) tables - Unsloth's Dynamic
             # V3.1 UD-IQ2_XXS / UD-Q2_K_XL (rev 60ad3651) store theirs as Q5_K: their own tables, measured as good as the
-            # default's exact FP8 ones (93.14 vs 92.94% top-1, the same speed).  Any other type takes the default's FP8
+            # default's exact FP8 ones (93.14 vs 92.94% top-1, the same speed); 1214 "-Engram-Q3_K" /
+            # "-Engram-Q2_K" GSQ-RCO builds as Q3_K / Q2_K.  Any other type takes the default's FP8
             # tables - the default model must be installed then
             try:
                 import gguf_head
@@ -376,7 +377,7 @@ def expand(cfg):
                         t = "F8_E4M3 (type 43, one byte a value)"
                 except Exception:   # unreadable: as before, the engine decides
                     pass
-            if t is not None and t not in (13, 20, 43):
+            if t is not None and t not in (10, 11, 13, 20, 43):
                 alt = m + "/" + _DE.get("engram_dir", "engram") if old else full
                 if os.path.exists(alt):
                     print(f"ds41_local: {os.path.basename(g)} stores its Engram tables as "

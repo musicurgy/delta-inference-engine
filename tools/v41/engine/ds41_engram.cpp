@@ -1,5 +1,6 @@
 // tools/v41/engine/ds41_engram.cpp - see ds41_engram.hpp.
 #include "ds41_engram.hpp"
+#include "strata/artifact/dequant.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -94,6 +95,14 @@ constexpr int64_t kMxfp8Block = 33;
 // 256 values a block) - Unsloth's UD-IQ2_XXS / UD-Q2_K_XL per_layer_token_embd (upstream PR #84, NektoDron)
 constexpr int kQ5K = 13;
 constexpr int64_t kQ5KBlock = 176;
+// Q3_K (ggml block_q3_K: hmask[32], qs[64], 12 bytes of 6-bit scales, fp16 d; 256 values a block) - 1214 GSQ-RCO
+// "-Engram-Q3_K" builds (per_layer_token_embd in shard 3)
+constexpr int kQ3K = 11;
+constexpr int64_t kQ3KBlock = 110;
+// Q2_K (ggml block_q2_K: 16 bytes of 4-bit scale / min pairs, qs[64], fp16 d, fp16 dmin; 256 values a block) - 1214
+// GSQ-RCO "-Engram-Q2_K" builds
+constexpr int kQ2K = 10;
+constexpr int64_t kQ2KBlock = 84;
 const int8_t kIq4nlValues[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
 float fp16_to_f32(uint16_t h) {
@@ -343,6 +352,14 @@ void Ds41Engram::deq_row(const uint8_t * w, const uint8_t * s, float * o) const 
         }
         return;
     }
+    if (qtype_ == kQ3K) {   // ggml's dequantize_row_q3_K, transcribed in dequant.hpp (also the dense loader's)
+        for (int64_t b = 0; b < dim_ / 256; ++b) strata::dequantize_q3_K(w + b * kQ3KBlock, o + b * 256);
+        return;
+    }
+    if (qtype_ == kQ2K) {
+        for (int64_t b = 0; b < dim_ / 256; ++b) strata::dequantize_q2_K(w + b * kQ2KBlock, o + b * 256);
+        return;
+    }
     if (qtype_ == kIq4nl) {
         for (int64_t b = 0; b < dim_ / 32; ++b) {
             const uint8_t * blk = w + b * kIq4nlBlock;
@@ -425,14 +442,17 @@ bool Ds41Engram::load_hot(const std::string & path, std::string & err) {
 //     bytes (nazeshinjite's ds4 GGUF carries them inline: byte for byte the official shards') - one pread
 //     a row group;
 //   blk.{L}.engram_embd.weight, IQ4_NL [dim, rows]: ISTA-DASLab's Engram GGUF (upstream b2ad0ca), 144-byte rows;
-//   per_layer_token_embd.weight, IQ4_NL / MXFP8 / Q5_K [dim, rows(L1) + rows(L14)]: llama.cpp mainline's (Unsloth's) -
+//   blk.{L}.engram_embd.weight, Q3_K / Q2_K [dim, rows]: the same, 110- / 84-byte blocks;
+//   per_layer_token_embd.weight, IQ4_NL / MXFP8 / Q5_K / Q3_K / Q2_K [dim, rows(L1) + rows(L14)]: llama.cpp mainline's (Unsloth's) -
 //     both tables in one tensor, layer after layer (ds41_read_geometry checked that its head offsets run on that way).
-//     Unsloth's UD-IQ2_XXS and UD-Q2_K_XL store it as Q5_K in their last shard (upstream PR #84).
+//     Unsloth's UD-IQ2_XXS and UD-Q2_K_XL store it as Q5_K in their last shard (upstream PR #84); 1214
+//     "-Engram-Q3_K" / "-Engram-Q2_K" GSQ-RCO builds as Q3_K / Q2_K.
 bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
     const int64_t nel = (int64_t) g_->engram_layers.size();
     const uint64_t frow = (uint64_t) dim_ + (uint64_t) dim_ / 32, qrow = (uint64_t) (dim_ / 32 * kIq4nlBlock);
     const uint64_t mrow = (uint64_t) (dim_ / 32 * kMxfp8Block), krow = (uint64_t) (dim_ / 256 * kQ5KBlock);
-    auto row_of = [&](int ty) { return ty == kMxfp8 ? mrow : ty == kQ5K ? krow : qrow; };
+    const uint64_t k3row = (uint64_t) (dim_ / 256 * kQ3KBlock), k2row = (uint64_t) (dim_ / 256 * kQ2KBlock);
+    auto row_of = [&](int ty) { return ty == kMxfp8 ? mrow : ty == kQ5K ? krow : ty == kQ3K ? k3row : ty == kQ2K ? k2row : qrow; };
     std::vector<std::pair<std::string, uint64_t>> loc;   // per Engram slot: (the shard file, the table's offset)
     int qt = -1;
     try {
@@ -442,9 +462,11 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
             uint64_t total = 0;
             for (int64_t r : g_->engram_rows) total += (uint64_t) r;
             const bool q5k_ok = t->type == (uint32_t) kQ5K && dim_ % 256 == 0;   // whole Q5_K blocks a row
-            if ((t->type != (uint32_t) kIq4nl && t->type != (uint32_t) kMxfp8 && !q5k_ok) || t->shape.size() != 2 ||
+            const bool q3k_ok = t->type == (uint32_t) kQ3K && dim_ % 256 == 0;   // whole Q3_K blocks a row
+            const bool q2k_ok = t->type == (uint32_t) kQ2K && dim_ % 256 == 0;   // whole Q2_K blocks a row
+            if ((t->type != (uint32_t) kIq4nl && t->type != (uint32_t) kMxfp8 && !q5k_ok && !q3k_ok && !q2k_ok) || t->shape.size() != 2 ||
                 t->shape[0] != (uint64_t) dim_ || t->shape[1] != total) {
-                err = "engram: per_layer_token_embd.weight in " + path + " is not IQ4_NL / MXFP8 / Q5_K [" + std::to_string(dim_) + ", " +
+                err = "engram: per_layer_token_embd.weight in " + path + " is not IQ4_NL / MXFP8 / Q5_K / Q3_K / Q2_K [" + std::to_string(dim_) + ", " +
                       std::to_string(total) + "]";
                 return false;
             }
@@ -470,15 +492,17 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
                 int ty = -2;
                 if (ti->type == 24 /* I8 */ && ti->shape.size() == 2 && ti->shape[0] == frow && ti->shape[1] == rows) ty = -1;
                 else if (ti->type == (uint32_t) kIq4nl && ti->shape.size() == 2 && ti->shape[0] == (uint64_t) dim_ && ti->shape[1] == rows) ty = kIq4nl;
+                else if ((ti->type == (uint32_t) kQ3K || ti->type == (uint32_t) kQ2K) && dim_ % 256 == 0 && ti->shape.size() == 2 &&
+                         ti->shape[0] == (uint64_t) dim_ && ti->shape[1] == rows) ty = (int) ti->type;
                 if (ty == -2) {
-                    err = "engram: " + name + " in " + path + " is neither I8 [" + std::to_string(frow) + ", rows] (FP8 + scales) nor IQ4_NL [" +
+                    err = "engram: " + name + " in " + path + " is neither I8 [" + std::to_string(frow) + ", rows] (FP8 + scales) nor IQ4_NL / Q3_K / Q2_K [" +
                           std::to_string(dim_) + ", rows]";
                     return false;
                 }
                 if (e > 0 && ty != qt) { err = "engram: the Engram tables in " + path + " differ in type"; return false; }
                 qt = ty;
                 const uint64_t off = m.shard(si).data_start() + ti->offset;
-                if (off + rows * (ty < 0 ? frow : qrow) > m.shard(si).file_size()) { err = "engram: " + path + " is truncated"; return false; }
+                if (off + rows * (ty < 0 ? frow : row_of(ty)) > m.shard(si).file_size()) { err = "engram: " + path + " is truncated"; return false; }
                 loc.emplace_back(m.shard(si).path(), off);
             }
         }
@@ -511,7 +535,7 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
     }
     if (qt >= 0)
         std::fprintf(stderr, "engram: %zu %s tables from %s (%lld bytes a row)\n", tables_.size(),
-                     qt == kMxfp8 ? "MXFP8" : qt == kQ5K ? "Q5_K" : "IQ4_NL",
+                     qt == kMxfp8 ? "MXFP8" : qt == kQ5K ? "Q5_K" : qt == kQ3K ? "Q3_K" : qt == kQ2K ? "Q2_K" : "IQ4_NL",
                      loc[0].first.c_str(), (long long) wrow_);
     return true;
 }
