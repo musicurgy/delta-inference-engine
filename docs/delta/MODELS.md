@@ -84,6 +84,13 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   `expert-selection\` folder next to them, as `hf download` lays it out; `DS41_KEPT_EXPERTS` names another): the
   launcher then writes the routing profile (`--rank`) in the Coder's own expert numbers.  Without it the experts are
   ranked in file order, which costs speed, not correctness.  Not measured here: no speed or agreement numbers yet.
+- **1214 models use 1214's own files.**  When the chosen model (`model-choice.txt`, or `DS41_GGUF`) is a 1214 file,
+  setup and the launcher take the `1214` row of `data\ds41\checkpoints.json`: the drafter is built from 1214's own MTP
+  shards (`V41-1214-MTP-iq2xxs.gguf`), pictures use `DeepSeek-V4.1-Flash-1214-Vision.gguf`, and the tokenizer is
+  exported from 1214's repository into `tokenizer-1214\`.  1214's weights all differ from 1017's; its tokenizer,
+  `config.json` and model code are byte-identical (Hugging Face file hashes).  No routing profile (`--rank`), drafter
+  importance matrix or drafter expert counts are measured for 1214 yet, so it runs without them rather than with
+  1017's.  `DS41_CHECKPOINT=1017` (or `1214`) overrides the choice.
 - **Unsloth** ([unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)):
   UD-IQ1_S to UD-Q8_K_XL, downloaded as they are into `models\unsloth\` (every file SHA-256-checked).  They carry their
   own Engram tables (IQ4_NL or Q5_K - on UD-IQ1_S as good as DeepSeek's exact ones: 89.3 vs 89.0% -, DeepSeek's

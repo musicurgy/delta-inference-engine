@@ -504,16 +504,16 @@ def expand(cfg):
     if out.get("log"):   # the server opens it for appending; a fresh clone has no logs/ folder
         os.makedirs(os.path.dirname(os.path.abspath(out["log"])), exist_ok=True)
     a = out.get("args", [])
-    if "--rank" in a[:-1] and not a[a.index("--rank") + 1].strip():   # a checkpoint without a rank file yet
-        i = a.index("--rank")
-        del a[i:i + 2]
-        print(f"ds41_local: checkpoint {CK['id']} has no rank file yet (data/ds41/checkpoints.json): the engine starts "
-              "without --rank")
-    if "--rank" in a[:-1] and "-m" in a[:-1]:   # an expert-pruned model (a Coder): the rank file in its own expert ids
+    if "--rank" in a[:-1] and "-m" in a[:-1]:   # an expert-pruned model (a Coder): rank in its own expert ids
         i = a.index("--rank") + 1
         a[i], line = pruned_rank(a[a.index("-m") + 1], a[i])
         if line:
             print(line)
+    if "--rank" in a[:-1] and not a[a.index("--rank") + 1].strip():   # a checkpoint without a measured rank file
+        i = a.index("--rank")
+        del a[i:i + 2]
+        print(f"ds41_local: checkpoint {CK['id']} has no rank file yet (data/ds41/checkpoints.json): the engine starts "
+              "without --rank")
     for i, x in enumerate(a[:-1]):
         if x == "--arena-gib" and a[i + 1] == "auto":
             a[i + 1] = f"{arena_gib():g}"

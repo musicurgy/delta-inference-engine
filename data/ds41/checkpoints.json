@@ -3,7 +3,8 @@
     "One row per DeepSeek checkpoint this engine supports.  Read by tools/v41/ckpt.py, which every entry point uses:",
     "the launcher (Start DeepSeek.bat, ds41_local.py), the model menu (pick_model.py), setup (setup-ds41-models.bat,",
     "first-start.bat, setup_space.py) and the converters (v41_sidecar.py, extract_engram.py).  A new checkpoint is one",
-    "new row; DS41_CHECKPOINT=<id> selects a row, otherwise 'default'.",
+    "new row; DS41_CHECKPOINT=<id> selects a row, otherwise the chosen model's row (model-choice.txt / DS41_GGUF; the",
+    "model menu excepted), otherwise 'default'.",
     "fingerprint: the first 16 hex digits of sha256 over the lines 'model-NNNNN-of-NNNNN.safetensors <sha256>\\n' of",
     "every weight shard, sorted by name (ckpt.py fingerprint --repo R --revision REV computes it from Hugging Face's",
     "published hashes).  It names the weights, not the repository commit: a later README or template commit keeps it.",
@@ -18,7 +19,7 @@
   ],
   "schema": 1,
   "default": "1017",
-  "order": ["1017", "v41"],
+  "order": ["1017", "1214", "v41"],
   "checkpoints": {
     "1017": {
       "label": "DeepSeek V4.1 Flash 1017",
@@ -67,6 +68,52 @@
       "match": ["(?<![0-9])1017(?![0-9])", "^ds4-q2-slim\\.gguf$", "^ds41-gsq-[a-z0-9_]+\\.gguf$", "^engram-hot-2g\\.bin$",
                 "^drafter-imatrix\\.bin$"],
       "meta_match": ["DeepSeek-V4\\.1-Flash-1017(?![0-9])"]
+    },
+    "1214": {
+      "label": "DeepSeek V4.1 Flash 1214",
+      "arch": "deepseek41",
+      "status": "available",
+      "_note": "Selected automatically when the chosen model (model-choice.txt / DS41_GGUF) is a 1214 file; the model menu stays on the default row.  Hugging Face API, 2026-11-14: every weight shard differs from 1017's; config.json, tokenizer.json, tokenizer_config.json and inference/*.py are the same git blobs as 1017's.  encoding/encoding.py and chat_template.jinja changed: control-token text inside a message is tokenized as plain text (serve_ds41.py already does this) - the prompt text itself is unchanged.  No drafter importance matrix, rank file or drafter expert counts are measured for 1214 yet: setup makes the uniform drafter from 1214's own MTP shards, the launcher starts without --rank and the drafter keeps all its experts.  route_bias 0.28 is 1017's measurement.",
+      "fingerprint": "01d826e0c876224a",
+      "deepseek": {
+        "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "shards": 48,
+        "shard_pattern": "model-{n:05d}-of-{total:05d}.safetensors",
+        "index": "model.safetensors.index.json",
+        "index_git_blob": "7c538bca9818b46aadcfd97986417d1848ac1d7f",
+        "small_files": ["model.safetensors.index.json", "config.json", "tokenizer.json", "tokenizer_config.json"],
+        "small_dir": "deepseek-1214",
+        "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "mtp_prefix": "mtp.",
+        "mtp_shards_hint": ["model-00044-of-00048.safetensors", "model-00045-of-00048.safetensors",
+                            "model-00046-of-00048.safetensors"],
+        "engram_shards_hint": ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]
+      },
+      "models": {
+        "ds4_q2": {"repo": "nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF", "file": "DeepSeek-V4.1-Flash-1214-Q2.gguf",
+                   "slim": null, "gib_on_disk": 366},
+        "unsloth": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef"},
+        "gsq": null,
+        "exl3": {}
+      },
+      "derived": {
+        "drafter_source": "V41-1214-MTP.gguf",
+        "drafter_uniform": "V41-1214-MTP-iq2xxs.gguf",
+        "drafter": "V41-1214-MTP-iq2xxs-imx.gguf",
+        "drafter_imatrix": null,
+        "rank": null,
+        "keep": null,
+        "vision": "DeepSeek-V4.1-Flash-1214-Vision.gguf",
+        "vision_repo": "nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF",
+        "engram_hot": "engram-hot-2g-1214.bin",
+        "engram_dir": "engram-1214",
+        "tokenizer_dir": "tokenizer-1214"
+      },
+      "model_id_prefix": "deepseek-v4.1-flash-1214",
+      "route_bias": 0.28,
+      "match": ["(?<![0-9])1214(?![0-9])"],
+      "meta_match": ["DeepSeek-V4\\.1-Flash-1214(?![0-9])"]
     },
     "v41": {
       "label": "DeepSeek V4.1 Flash base 0910",

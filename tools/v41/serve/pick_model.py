@@ -28,9 +28,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import ckpt  # noqa: E402  (tools/v41/ckpt.py: the checkpoint table, data/ds41/checkpoints.json)
 
 # the checkpoint's files and repositories come from its row in data/ds41/checkpoints.json (DS41_CHECKPOINT picks
-# another row than the default, 1017)
+# another row than the default, 1017; the menu's numbers are 1017's measurements, so it does not follow the chosen model)
 try:
-    CK = ckpt.row()
+    CK = ckpt.row(ckpt.active_id(follow_model=False))
 except ckpt.TableError as _e:
     sys.exit(f"pick_model: {_e}")
 _MO = CK.get("models") or {}
