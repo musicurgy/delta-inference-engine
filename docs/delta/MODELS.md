@@ -84,6 +84,15 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
   tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
   Not measured here: no speed or agreement numbers yet.
+- **Split GGUFs with a separate Engram file** (ISTA-DASLab's
+  [DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+  IQ1_S: 5 shards plus `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, llama.cpp's `--ple`).  Choose Model.bat's
+  Hugging Face link option downloads the Engram file with the shards when the shards hold no tables; by hand, put it
+  in the shards' folder or the folder above.  The launcher passes it as `--engram`.  Some of these builds store
+  expert layers as Q1_0 (ggml type 41, 1 bit a weight, 128 to a block): the engine reads them on the GPU and the CPU,
+  and a prompt runs those layers through the per-token kernels rather than the batched MMQ path.  A layer's gate and
+  up experts must share one type.  Not measured here: no speed or agreement numbers yet, and the Q1_0 GPU kernels are
+  not yet built or run on CUDA or HIP by the maintainers.
 - **Expert-pruned Coder GGUFs** (for example
   [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF):
   192 of the 384 experts a layer, 72.1 GB of weights) run the same way from `models\custom\`.  The engine takes the

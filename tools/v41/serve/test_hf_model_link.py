@@ -17,13 +17,14 @@ import pick_model as P
 import setup_panel as SP
 
 
-def gguf(arch="deepseek41", engram=False):
+def gguf(arch="deepseek41", engram=False, tensors=()):
     def string(s):
         data = s.encode()
         return struct.pack("<Q", len(data)) + data
     meta = string("general.architecture") + struct.pack("<I", 8) + string(arch)
-    tensor = string("per_layer_token_embd.weight") + struct.pack("<IQIQ", 1, 32, 11, 0) if engram else b""
-    return b"GGUF" + struct.pack("<IQQ", 3, int(engram), 1) + meta + tensor
+    tensors = list(tensors) + ([("per_layer_token_embd.weight", 11)] if engram else [])
+    body = b"".join(string(n) + struct.pack("<IQIQ", 1, 128, t, 0) for n, t in tensors)
+    return b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1) + meta + body
 
 
 class ModelLinkTests(unittest.TestCase):
@@ -113,6 +114,26 @@ class ModelLinkTests(unittest.TestCase):
             self.assertEqual(rc, 11)
             self.assertEqual(self.choice.read_text(), "old.gguf\n")
             self.assertEqual(SP.custom_models(str(self.models)), [])
+
+    def test_separate_engram_gguf_is_downloaded(self):
+        # ISTA-DASLab's 1214 GSQ-RCO IQ1_S: Q1_0 experts, the Engram tables in their own GGUF beside the shards
+        first = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00002.gguf"
+        engram = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+        self.files = {first: gguf(tensors=[("blk.0.ffn_gate_exps.weight", 41)]),
+                      first.replace("00001-of-", "00002-of-"): gguf(),
+                      engram: gguf(tensors=[("per_layer_token_embd.weight", 20)])}
+        rc, output = self.install(["https://huggingface.co/org/repo", "2", "y", "y"])   # 1 = the Engram file itself
+        self.assertEqual(rc, 0, output)
+        self.assertIn(engram, output)
+        dst = self.models / "custom" / "huggingface" / "org" / "repo" / self.rev
+        self.assertTrue((dst / (engram + ".ok")).is_file())
+        self.assertTrue(self.choice.read_text().strip().endswith(first))
+        # declined: nothing selected
+        self.choice.write_text("old.gguf\n")
+        (dst / (engram + ".ok")).unlink()
+        rc, _ = self.install(["https://huggingface.co/org/repo", "2", "y", "n"])
+        self.assertEqual(rc, 11)
+        self.assertEqual(self.choice.read_text(), "old.gguf\n")
 
     def test_single_file_needs_matching_default(self):
         self.files = {"DeepSeek-V4.1-Flash-1214.gguf": gguf()}

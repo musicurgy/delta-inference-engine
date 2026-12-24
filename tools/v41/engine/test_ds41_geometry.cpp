@@ -134,9 +134,9 @@ static int selftest() {
         fails += !ok;
     };
     bool known = true, unknown = true;
-    for (uint32_t t : { 0u, 1u, 2u, 8u, 12u, 13u, 14u, 16u, 20u, 24u, 26u, 27u, 29u, 30u, 39u, 40u, 42u, 43u, 143u })
+    for (uint32_t t : { 0u, 1u, 2u, 8u, 12u, 13u, 14u, 16u, 20u, 24u, 26u, 27u, 29u, 30u, 39u, 40u, 41u, 42u, 43u, 143u })
         known = known && ds41_type_known(t);
-    for (uint32_t t : { 4u, 15u, 28u, 34u, 35u, 41u, 44u, 100u, 142u, 144u, 145u, 149u, 168u, 1000u })
+    for (uint32_t t : { 4u, 15u, 28u, 34u, 35u, 44u, 100u, 142u, 144u, 145u, 149u, 168u, 1000u })
         unknown = unknown && !ds41_type_known(t);
     check("type table: ggml types up to 42, 43 and PTQ1_0 143 known", known);
     check("type table: 44..142, ik_llama's 144+ and unlaid ggml ids unknown", unknown);

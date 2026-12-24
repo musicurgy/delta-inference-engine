@@ -61,10 +61,32 @@ __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq
 template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
 
+// Q1_0 (41): w = +d when bit j of qs is set, else -d (ggml's dequantize_row_q1_0; bit j % 8 of byte j / 8).  ISTA-DASLab's
+// 1214 GSQ-RCO IQ1_S build keeps about half its routed role tensors in it.  One call = one q8_1 sub-block of 32
+// weights; the signs are folded in as 2 * sum(bit * a) - sum(a).  No Split (per-entry kernels): correct first.
+__device__ __forceinline__ float vec_dot_q1_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q1_0* bq = (const block_q1_0*) vbq + kbx;
+    const uint32_t bits = (uint32_t) get_int_b2(bq->qs, iqs);
+    const block_q8_1* y = bq8_1 + iqs;
+    int on = 0, all = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint32_t nib = (bits >> (4 * g)) & 0xFu;
+        const int b = (int) ((nib & 1u) | ((nib & 2u) << 7) | ((nib & 4u) << 14) | ((nib & 8u) << 21));
+        const int u = get_int_b4(y->qs, g);
+        on = ggml_cuda_dp4a(b, u, on);
+        all = ggml_cuda_dp4a(0x01010101, u, all);
+    }
+    return __half2float(bq->d) * __low2float(y->ds) * (float) (2 * on - all);
+}
+template<> struct Fmt<41> { static constexpr int qk = 128, ipb = 4, step = 1;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q1_0_q8_1(v, y, kbx, iqs); } };
+
 // MXFP4 (39) on gate/up too (upstream 4bbd8da: Fmt<39> and the plain per-column kernel were there for the MiMo down
 // outliers): Unsloth's DeepSeek-V4.1 UD-Q2_K_XL and larger keep DeepSeek's own MXFP4 experts.  IQ3_S (21) as a DOWN
 // type: Unsloth's UD-Q2_K_XL / UD-IQ3_XXS pick it for some layers' ffn_down_exps (FF 2304 = 9 whole 256-blocks; its
 // Fmt<> is upstream's, on the gate/up list).
-#define STRATA_GU_FMTS_FORK(X) X(10) X(11) X(19) X(39) X(143)
-#define STRATA_D_FMTS_FORK(X) X(10) X(11) X(12) X(16) X(17) X(18) X(19) X(21) X(22) X(29) X(39) X(143)
-#define STRATA_MMVQ_FMTS_FORK(X) X(10) X(19) X(143)
+#define STRATA_GU_FMTS_FORK(X) X(10) X(11) X(19) X(39) X(41) X(143)
+#define STRATA_D_FMTS_FORK(X) X(10) X(11) X(12) X(16) X(17) X(18) X(19) X(21) X(22) X(29) X(39) X(41) X(143)
+#define STRATA_MMVQ_FMTS_FORK(X) X(10) X(19) X(41) X(143)

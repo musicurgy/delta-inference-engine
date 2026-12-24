@@ -456,7 +456,9 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
     std::vector<std::pair<std::string, uint64_t>> loc;   // per Engram slot: (the shard file, the table's offset)
     int qt = -1;
     try {
-        GgufModel m = GgufModel::open(path);   // the headers; the mappings are dropped at the end of the block
+        // a file not named as a shard is read alone: ISTA-DASLab's 1214 Engram GGUF keeps split keys that name no siblings
+        const bool alone = gguf_split_paths(path).size() == 1;
+        GgufModel m = alone ? GgufModel::open_alone(path) : GgufModel::open(path);   // the mappings are dropped at the end of the block
         size_t si = 0;
         if (const TensorInfo * t = m.find("per_layer_token_embd.weight", &si)) {
             uint64_t total = 0;

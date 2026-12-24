@@ -444,6 +444,7 @@ def expand(cfg):
         # on another drive).  A GSQ build has none: the ds4 Q2 GGUF's (or an old install's shards).
         g = os.environ["DS41_GGUF"]
         own = "-00001-of-" in os.path.basename(g)
+        src = g   # the GGUF that holds the tables: the model, or a separate Engram file beside it
         t = None
         if own:
             # the engine's Engram row reader handles Q2_K (10), Q3_K (11), Q5_K (13), IQ4_NL (20) and MXFP8 (43) tables - Unsloth's Dynamic
@@ -451,22 +452,28 @@ def expand(cfg):
             # default's exact FP8 ones (93.14 vs 92.94% top-1, the same speed); 1214 "-Engram-Q3_K" /
             # "-Engram-Q2_K" GSQ-RCO builds as Q3_K / Q2_K.  Any other type takes the default's FP8
             # tables - the default model must be installed then
+            import gguf_head
             try:
-                import gguf_head
-                tt = gguf_head.tensor_types(g)   # the tables: per_layer_token_embd (Xolotl's name) or blk.N.engram_kv (llama.cpp's)
-                t = tt.get("per_layer_token_embd.weight")
-                if t is None:
-                    t = next((v for k, v in tt.items() if k.endswith(".engram_kv.weight")), None)
+                t = gguf_head.engram_table_type(gguf_head.tensor_types(g))
+                if t is None:   # ISTA-DASLab's 1214 builds: the tables in a separate Engram GGUF (llama.cpp's --ple)
+                    found = gguf_head.engram_file_for(g)
+                    if found:
+                        src, t = found[0].replace("\\", "/"), found[1]
+                        print(f"ds41_local: {os.path.basename(g)} has no Engram tables in its shards: reading them from "
+                              f"{os.path.basename(src)}")
+                    else:
+                        print(f"ds41_local: {os.path.basename(g)} has no Engram tables in its shards and no *Engram*.gguf "
+                              "beside it: put the release's Engram GGUF in the model's folder")
             except Exception as e:   # unreadable header: let the engine decide
                 print(f"ds41_local: could not read {os.path.basename(g)}'s header ({e}); trying its own Engram tables")
                 t = 20
             if t == 43:   # id 43 is also mainline ggml's F8_E4M3 (one byte a value): the engine reads only MXFP8 under it
                 try:
-                    if gguf_head.type43_layout(g, "per_layer_token_embd.weight") == "f8_e4m3":
+                    if gguf_head.type43_layout(src, "per_layer_token_embd.weight") == "f8_e4m3":
                         t = "F8_E4M3 (type 43, one byte a value)"
                 except Exception:   # unreadable: as before, the engine decides
                     pass
-            if t is not None and t not in (10, 11, 13, 20, 43):
+            if t is not None and t not in gguf_head.ENGRAM_TABLE_TYPES:
                 alt = m + "/" + _DE.get("engram_dir", "engram") if old else full
                 if os.path.exists(alt):
                     print(f"ds41_local: {os.path.basename(g)} stores its Engram tables as "
@@ -476,7 +483,7 @@ def expand(cfg):
                     sys.exit(f"ds41_local: {os.path.basename(g)} stores its Engram tables as "
                              f"{gguf_head.GGML_TYPE_NAMES.get(t, t)}, which this build cannot read, and the default model "
                              f"(its Engram tables) is not in {m}.  Install the default with Start DeepSeek.bat first.")
-        os.environ["DS41_ENGRAM"] = g if own else m + "/" + _DE.get("engram_dir", "engram") if old else full
+        os.environ["DS41_ENGRAM"] = src if own else m + "/" + _DE.get("engram_dir", "engram") if old else full
         if own and t != 43:   # the Engram hot set holds FP8 rows: a file with other tables would only log "SKIPPED"
             ENGINE_ENV["STRATA_ENGRAM_HOT"] = "0"   # "0" = no hot set (ds41_engram.cpp)
     # ${DS41_BUILD}: the first build this CPU can run - this PC's own (build-ds41.bat), the portable one (AVX2), the one

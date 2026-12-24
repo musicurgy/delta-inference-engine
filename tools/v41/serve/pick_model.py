@@ -487,7 +487,8 @@ def get_hf_link():
     print("\n  Paste a Hugging Face model repository, folder, or GGUF file link.")
     print("  It must contain a DeepSeek-V4.1-Flash 1017 or 1214 GGUF supported by this engine, not safetensors or EXL3.")
     print("  For a split model, link its first -00001-of-...gguf file or its folder; all normally named shards must be there.")
-    print("  Split models must include supported Engram tables. A single GGUF also needs the matching ds4 Q2 model installed.")
+    print("  Split models must include supported Engram tables, in their shards or in an Engram GGUF beside them (that file")
+    print("  is downloaded too). A single GGUF also needs the matching ds4 Q2 model installed.")
     print("  Some GGUF quantizations and special shard layouts are not supported.")
     print("  Private or gated repositories require Hugging Face authentication.")
     try:
@@ -501,6 +502,62 @@ def get_hf_link():
         print(f"  {e} Nothing changed.")
         return 11
     return _get_hf_model(repo, revision, path, is_file)
+
+
+def _drop_stale_markers(dst, files, pub):
+    """Remove .ok markers that no longer match the published SHA-256 and size."""
+    for f in files:
+        marker = os.path.join(dst, *f.split("/")) + ".ok"
+        if os.path.exists(marker) and (_ok_sha(marker[:-3]) != pub[f][0] or not os.path.isfile(marker[:-3]) or
+                                       os.path.getsize(marker[:-3]) != pub[f][1]):
+            os.remove(marker)
+
+
+def _fetch_hf(repo, rev, dst, files, pub, m, name):
+    """Ask, download and verify files into dst; True when every file has a matching marker."""
+    need = sum(pub[f][1] for f in files if not os.path.exists(os.path.join(dst, *f.split("/")) + ".ok"))
+    free = shutil.disk_usage(m).free
+    if free < need + 20 * GB:
+        print(f"  Not enough space: allow {need / GB + 20:.1f} GB free (including setup), {free / GB:.1f} GB available.")
+        return False
+    print(f"  Download/check up to {need / GB:.1f} GB in {dst}; allow another 20 GB for setup.")
+    try:
+        if input("  Continue? [y/N]: ").strip().lower() not in ("y", "yes"):
+            print("  Nothing changed.")
+            return False
+    except EOFError:
+        return False
+    hf = os.path.join(ROOT, ".venv", "Scripts", "hf.exe")
+    py = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
+    if _download([hf if os.path.exists(hf) else "hf"], [repo, *files, "--revision", rev, "--local-dir", dst], name):
+        print("  Download stopped. Choose the same link again to resume; the selected model was not changed.")
+        return False
+    if subprocess.call([py if os.path.exists(py) else sys.executable, os.path.join(ROOT, "tools", "v41", "hf_verify.py"),
+                        "--repo", repo, "--revision", rev, "--dir", dst] + files):
+        print("  Verification failed. The selected model was not changed.")
+        return False
+    if any(_ok_sha(os.path.join(dst, *f.split("/"))) != pub[f][0] or
+           not os.path.isfile(os.path.join(dst, *f.split("/"))) or
+           os.path.getsize(os.path.join(dst, *f.split("/"))) != pub[f][1] for f in files):
+        print("  Verification did not produce matching markers for every file. The selected model was not changed.")
+        return False
+    return True
+
+
+def _hf_engram_file(pub, first_file, cid):
+    """The published Engram GGUF for a split model whose shards hold no tables (ISTA-DASLab's 1214 releases), found in
+    the model's folder or its parent, where ds41_local looks; None if there is none or it has no SHA-256 and size."""
+    here = posixpath.dirname(first_file)
+    for p in sorted(pub):
+        base = posixpath.basename(p).lower()
+        if (not base.endswith(".gguf") or "engram" not in base or re.search(r"-\d{5}-of-\d{5}\.gguf$", base) or
+                posixpath.dirname(p) not in (here, posixpath.dirname(here)) or not pub[p][0] or not pub[p][1]):
+            continue
+        other = re.search(r"-(1017|1214)-", base)
+        if other and other.group(1) != cid:
+            continue
+        return p
+    return None
 
 
 def _get_hf_model(repo, revision, path, is_file):
@@ -551,39 +608,11 @@ def _get_hf_model(repo, revision, path, is_file):
     m = models_dir()
     dst = os.path.join(m, "custom", "huggingface", *repo.split("/"), rev)
     os.makedirs(dst, exist_ok=True)
-    for f in files:
-        marker = os.path.join(dst, *f.split("/")) + ".ok"
-        if os.path.exists(marker) and (_ok_sha(marker[:-3]) != pub[f][0] or not os.path.isfile(marker[:-3]) or
-                                       os.path.getsize(marker[:-3]) != pub[f][1]):
-            os.remove(marker)
+    _drop_stale_markers(dst, files, pub)
     ready = os.path.join(dst, *first_file.split("/")) + ".strata-ready"
     if os.path.exists(ready) and any(not os.path.exists(os.path.join(dst, *f.split("/")) + ".ok") for f in files):
         os.remove(ready)
-    need = sum(pub[f][1] for f in files if not os.path.exists(os.path.join(dst, *f.split("/")) + ".ok"))
-    free = shutil.disk_usage(m).free
-    if free < need + 20 * GB:
-        print(f"  Not enough space: allow {need / GB + 20:.1f} GB free (including setup), {free / GB:.1f} GB available.")
-        return 11
-    print(f"  Download/check up to {need / GB:.1f} GB in {dst}; allow another 20 GB for setup.")
-    try:
-        if input("  Continue? [y/N]: ").strip().lower() not in ("y", "yes"):
-            print("  Nothing changed.")
-            return 11
-    except EOFError:
-        return 11
-    hf = os.path.join(ROOT, ".venv", "Scripts", "hf.exe")
-    py = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
-    if _download([hf if os.path.exists(hf) else "hf"], [repo, *files, "--revision", rev, "--local-dir", dst], first_file):
-        print("  Download stopped. Choose the same link again to resume; the selected model was not changed.")
-        return 11
-    if subprocess.call([py if os.path.exists(py) else sys.executable, os.path.join(ROOT, "tools", "v41", "hf_verify.py"),
-                        "--repo", repo, "--revision", rev, "--dir", dst] + files):
-        print("  Verification failed. The selected model was not changed.")
-        return 11
-    if any(_ok_sha(os.path.join(dst, *f.split("/"))) != pub[f][0] or
-           not os.path.isfile(os.path.join(dst, *f.split("/"))) or
-           os.path.getsize(os.path.join(dst, *f.split("/"))) != pub[f][1] for f in files):
-        print("  Verification did not produce matching markers for every file. The selected model was not changed.")
+    if not _fetch_hf(repo, rev, dst, files, pub, m, first_file):
         return 11
     model = os.path.join(dst, *first_file.split("/"))
     ok, why = SP.check_gguf(model)
@@ -599,10 +628,21 @@ def _get_hf_model(repo, revision, path, is_file):
     if len(shards) > 1:
         try:
             types = gguf_head.tensor_types(model)
-            engram = next(((n, t) for n, t in types.items() if n == "per_layer_token_embd.weight" or
-                           n.endswith(".engram_kv.weight")), None)
-            if not engram or engram[1] not in (10, 11, 13, 20, 43) or (engram[1] == 43 and
-                    gguf_head.type43_layout(model, engram[0]) != "mxfp8"):
+            table, src = gguf_head.engram_table_type(types), model
+            if table is None:   # ISTA-DASLab's 1214 builds: the tables in a separate Engram GGUF (llama.cpp's --ple)
+                extra = _hf_engram_file(pub, first_file, cid)
+                if extra is None:
+                    raise ValueError("its Engram tables are missing (not in its shards, and no Engram GGUF beside it)")
+                print(f"\n  {posixpath.basename(first_file)} keeps its Engram tables in {extra}, which it needs to run.")
+                _drop_stale_markers(dst, [extra], pub)
+                if not _fetch_hf(repo, rev, dst, [extra], pub, m, extra):
+                    return 11
+                src = os.path.join(dst, *extra.split("/"))
+                extra_types = gguf_head.tensor_types(src)
+                table = gguf_head.engram_table_type(extra_types)
+                types = {**types, **extra_types}
+            if table not in gguf_head.ENGRAM_TABLE_TYPES or (table == 43 and
+                    gguf_head.type43_layout(src, "per_layer_token_embd.weight") != "mxfp8"):
                 raise ValueError("its Engram tables are missing or use an unsupported type")
             unknown = sorted(set(types.values()) - gguf_head.KNOWN_TYPES)
             if unknown:
