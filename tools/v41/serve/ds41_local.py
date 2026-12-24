@@ -953,18 +953,30 @@ def model_names(path):
     """(model id, display name) for the model file the engine loads"""
     b = os.path.basename(path)
     low = b.lower()
+    checkpoint = "1214" if "1214" in low else "1017"
     if low and low in (Q2_FILE.lower(), SLIM_FILE.lower()):
         tag, label = "ds4-q2", "ds4 Q2"
-    elif low.startswith("ds41-gsq-") and low.endswith(".gguf"):          # a GSQ build: ds41-gsq-iq2_xs.gguf
-        tag = "gsq-" + low[len("ds41-gsq-"):-len(".gguf")]
+    elif re.search(r"coder", low):
+        checkpoint = "1214" if "1214" in low else "1017"
+        quant = re.search(r"IQ[0-9]+_[A-Z0-9]+|IQ[0-9]+_[A-Z0-9]+[A-Z0-9_-]*", b, re.I)
+        quant_label = quant.group(0).upper() if quant else "pruned"
+        tag = f"{checkpoint}-gsq-rco-coder-{quant_label.lower()}"
+        label = f"{checkpoint} GSQ-RCO Coder {quant_label}"
+    elif low.startswith("ds41-gsq-") and low.endswith(".gguf"):
+        tag = "gsq-" + low[len("ds41-gsq-"): -len(".gguf")]
         label = "GSQ " + tag[4:].upper()
-    elif re.search(r"UD-[A-Z0-9_]+", b):                                  # Unsloth: ...-UD-IQ1_S-00001-of-00005.gguf
+    elif re.search(r"UD-[A-Z0-9_]+", b):
         q = re.search(r"UD-[A-Z0-9_]+", b).group(0)
         tag, label = q.lower(), "Unsloth " + q
-    else:                                                                 # any other GGUF: its own name
+    else:
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", b[:-5] if low.endswith(".gguf") else b)
-        tag, label = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-"), stem
-    return f"{ID_PREFIX}-{tag}", f"DeepSeek V4.1 Flash · {label}"
+        tag = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-")
+        label = stem
+        if "1214" in low:
+            tag = "1214-" + tag
+            label = "1214 " + stem
+    prefix = "deepseek-v4.1-flash-1214" if checkpoint == "1214" else ID_PREFIX
+    return f"{prefix}-{tag}", f"DeepSeek V4.1 Flash · {label}"
 
 
 def derived_in_use(cfg):
@@ -1110,6 +1122,17 @@ def preserve_existing_config(base, existing):
     if not isinstance(existing, dict):
         return base
 
+    existing = dict(existing)
+    # model_name/display_name describe the loaded model and are regenerated from model-choice.txt.
+    # Preserving them here makes the GUI keep reporting the previous model.
+    existing.pop("model_name", None)
+    existing.pop("display_name", None)
+
+    base = dict(base)
+    if base.get("model_name") == DEFAULT_NAME:
+        base.pop("model_name", None)
+    base.pop("display_name", None)
+
     def deep(dst, src):
         out = dict(dst)
         for key, value in src.items():
@@ -1156,6 +1179,8 @@ def main():
             raw = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f"ds41_local: cannot read {sys.argv[1]}: {e}")
+    own_model_name = raw.get("model_name") if isinstance(raw.get("model_name"), str) else ""
+    own_model_name = own_model_name if own_model_name and own_model_name != DEFAULT_NAME else ""
     try:
         with open(sys.argv[2], encoding="utf-8-sig") as f:
             existing = json.load(f)
@@ -1183,9 +1208,8 @@ def main():
             bpw = b.group(1) if b else ""
             mid = f"{ID_PREFIX}-exl3-{bpw}bpw" if bpw else f"{ID_PREFIX}-exl3"
             shown = f"DeepSeek V4.1 Flash · EXL3 {bpw} bpw".replace("  ", " ")
-        if cfg.get("model_name", DEFAULT_NAME) == DEFAULT_NAME:
-            cfg["model_name"] = mid
-        cfg.setdefault("display_name", shown)
+        cfg["model_name"] = mid
+        cfg["display_name"] = shown
     checkpoint_report(cfg)
     os.makedirs(os.path.dirname(os.path.abspath(sys.argv[2])), exist_ok=True)
     model_state(cfg, sys.argv[2])

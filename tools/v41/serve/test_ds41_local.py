@@ -292,6 +292,28 @@ class ConfigPreservation(unittest.TestCase):
         existing = {"args": ["-m", "old.gguf", "--arena-gib", "67"]}
         self.assertEqual(L.preserve_existing_config(base, existing)["args"], ["-m", "base.gguf", "--arena-gib", "auto"])
 
+    def test_stale_model_labels_are_not_preserved(self):
+        base = {"args": ["-m", "base.gguf"], "model_name": L.DEFAULT_NAME, "display_name": "Base"}
+        existing = {"args": ["-m", "old.gguf"], "model_name": "old-coder", "display_name": "Old Coder"}
+        out = L.preserve_existing_config(base, existing)
+        self.assertEqual(out["args"], ["-m", "base.gguf"])
+        self.assertNotIn("model_name", out)
+        self.assertNotIn("display_name", out)
+
+
+class ModelNames(unittest.TestCase):
+    def test_1214_coder_name_is_not_1017_coder(self):
+        mid, shown = L.model_names("C:/models/1214-coder/IQ2_XXS-Engram-Q3_K-pruned192/DeepSeek-V4.1-Flash-1214-GSQ-RCO-Coder-IQ2_XXS-Engram-Q3_K-00001-of-00006.gguf")
+        self.assertIn("1214", mid)
+        self.assertNotIn("1017", mid)
+        self.assertIn("Coder", shown)
+        self.assertIn("1214", shown)
+
+    def test_1017_coder_name_remains_distinct(self):
+        mid, shown = L.model_names("C:/models/1017-coder/IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf")
+        self.assertIn("1017", mid)
+        self.assertIn("Coder", shown)
+
 
 if __name__ == "__main__":
     unittest.main()
