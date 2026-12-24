@@ -73,7 +73,7 @@
       "label": "DeepSeek V4.1 Flash 1214",
       "arch": "deepseek41",
       "status": "available",
-      "_note": "Selected automatically when the chosen model (model-choice.txt / DS41_GGUF) is a 1214 file; the model menu stays on the default row.  Hugging Face API, 2026-11-14: every weight shard differs from 1017's; config.json, tokenizer.json, tokenizer_config.json and inference/*.py are the same git blobs as 1017's.  encoding/encoding.py and chat_template.jinja changed: control-token text inside a message is tokenized as plain text (serve_ds41.py already does this) - the prompt text itself is unchanged.  No drafter importance matrix, rank file or drafter expert counts are measured for 1214 yet: setup makes the uniform drafter from 1214's own MTP shards, the launcher starts without --rank and the drafter keeps all its experts.  route_bias 0.28 is 1017's measurement.",
+      "_note": "Selected automatically when the chosen model (model-choice.txt / DS41_GGUF) is a 1214 file; the model menu stays on the default row.  Hugging Face API, 2026-11-14: every weight shard differs from 1017's; config.json, tokenizer.json, tokenizer_config.json and inference/*.py are the same git blobs as 1017's.  encoding/encoding.py and chat_template.jinja changed: control-token text inside a message is tokenized as plain text (serve_ds41.py already does this) - the prompt text itself is unchanged.  No drafter importance matrix or drafter expert counts are measured for 1214 yet: setup makes the uniform drafter from 1214's own MTP shards and the drafter keeps all its experts.  rank: from one user's Python coding sessions on ISTA-DASLab's 1214 GSQ-RCO IQ1_S (2026-12-24, STRATA_ROUTE_COUNTS + rank_from_routes.py; the counts are routes-1214.bin) - a rank file built on the PC from its own work takes precedence.  route_bias 0.28 is 1017's measurement.",
       "fingerprint": "01d826e0c876224a",
       "deepseek": {
         "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -102,7 +102,8 @@
         "drafter_uniform": "V41-1214-MTP-iq2xxs.gguf",
         "drafter": "V41-1214-MTP-iq2xxs-imx.gguf",
         "drafter_imatrix": null,
-        "rank": null,
+        "rank": "data/ds41/rank-1214-share.bin",
+        "rank_note": "calibrated on Python coding work: for other work, build your own rank file (docs/delta/MODELS.md)",
         "keep": null,
         "vision": "DeepSeek-V4.1-Flash-1214-Vision.gguf",
         "vision_repo": "nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF",

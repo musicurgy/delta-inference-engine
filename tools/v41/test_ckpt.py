@@ -132,8 +132,8 @@ class Table(unittest.TestCase):
             ckpt.active_id(env={"DS41_CHECKPOINT": "1125"})
 
     def test_1214_has_its_own_files(self):
-        """1214: its own repository, drafter, vision file, tokenizer folder and Engram files - none of 1017's - and no
-        rank, drafter expert counts or importance matrix until they are measured for it"""
+        """1214: its own repository, drafter, vision file, tokenizer folder, Engram files and rank file - none of 1017's -
+        and no drafter expert counts or importance matrix until they are measured for it"""
         v, v17 = ckpt.bat_vars("1214"), ckpt.bat_vars("1017")
         self.assertEqual(v["CK_DS"], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
         for k in ("CK_FP", "CK_DS", "CK_SMALL_DIR", "CK_Q2", "CK_Q2_REPO", "CK_DRAFT_SRC", "CK_DRAFT_UNI", "CK_DRAFT_IMX",
@@ -143,7 +143,8 @@ class Table(unittest.TestCase):
                 self.assertNotEqual(v[k], v17[k])
         for k in ("CK_KEEP", "CK_IMATRIX"):
             self.assertEqual(v[k], "", k)
-        self.assertIsNone(ckpt.derived("rank", "1214"))
+        self.assertEqual(ckpt.derived("rank", "1214"), "data/ds41/rank-1214-share.bin")
+        self.assertTrue((ROOT / "data/ds41/rank-1214-share.bin").is_file())
         self.assertNotEqual(ckpt.derived("engram_dir", "1214"), ckpt.derived("engram_dir", "1017"))
         for name in ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
                      "DeepSeek-V4.1-Flash-1214-GSQ-RCO-Coder-IQ2_XXS-Engram-Q3_K-00001-of-00006.gguf",

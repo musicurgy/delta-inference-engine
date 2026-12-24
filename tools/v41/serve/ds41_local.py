@@ -414,15 +414,17 @@ def expand(cfg):
     full = m + "/" + Q2_FILE if Q2_FILE else ""
     old = not os.path.exists(full) and bool(SLIM_FILE) and os.path.exists(m + "/" + SLIM_FILE) and \
         os.path.exists(m + "/" + _DE.get("engram_dir", "engram") + "/model-00048-of-00048.safetensors")
-    # the config's ${DS41_RANK}: the checkpoint's own rank file, else one built here from this PC's routing
-    # (tools/v41/rank_from_routes.py), else ""
+    # the config's ${DS41_RANK}: one built on this PC from its own work (tools/v41/rank_from_routes.py) first, else the
+    # checkpoint's shipped rank file, else ""
     if "DS41_RANK" not in os.environ:
         built = f"{m}/rank-{CK['id']}-share.bin"
-        if _DE.get("rank"):
-            os.environ["DS41_RANK"] = os.environ["XO_ROOT"] + "/" + _DE["rank"]
-        elif os.path.exists(built):
+        if os.path.exists(built):
             os.environ["DS41_RANK"] = built
             print(f"ds41_local: checkpoint {CK['id']}: the rank file built from this PC's routing ({os.path.basename(built)})")
+        elif _DE.get("rank"):
+            os.environ["DS41_RANK"] = os.environ["XO_ROOT"] + "/" + _DE["rank"]
+            if _DE.get("rank_note"):
+                print(f"ds41_local: checkpoint {CK['id']}: the shipped rank file, {_DE['rank_note']}")
         else:
             os.environ["DS41_RANK"] = ""
     # model-choice.txt (Choose Model.bat, pick_model.py): another model to load - a file in the model folder or a full

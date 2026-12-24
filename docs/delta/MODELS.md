@@ -106,23 +106,25 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   setup and the launcher take the `1214` row of `data\ds41\checkpoints.json`: the drafter is built from 1214's own MTP
   shards (`V41-1214-MTP-iq2xxs.gguf`), pictures use `DeepSeek-V4.1-Flash-1214-Vision.gguf`, and the tokenizer is
   exported from 1214's repository into `tokenizer-1214\`.  1214's weights all differ from 1017's; its tokenizer,
-  `config.json` and model code are byte-identical (Hugging Face file hashes).  No routing profile (`--rank`), drafter
-  importance matrix or drafter expert counts are measured for 1214 yet, so it runs without them rather than with
-  1017's.  Without a routing profile the RAM arena and the VRAM expert cache are filled layer by layer (the later
-  layers come from the SSD) until the arena's rebalancing catches up.
+  `config.json` and model code are byte-identical (Hugging Face file hashes).  No drafter importance matrix or drafter
+  expert counts are measured for 1214 yet, so it runs without them rather than with 1017's.
 
-  **The most important step for a 1214 model: build its rank file from your own work.**  Measured on one user's PC
-  (2026-12-24: ISTA-DASLab's 1214 GSQ-RCO IQ1_S, 96 GB of RAM, `--arena-gib 48`), a rank file built from that user's
-  own Python coding sessions took writing from ~5 tok/s to an average of 22 tok/s on hard coding tasks, and the VRAM
-  expert-cache hit rate from ~10% to ~75%.  The rank file decides which experts start in VRAM and in RAM, so build it
-  from the kind of work you will run (CUDA builds after 2026-12-24):
+  **The most important step for a 1214 model: a rank file (`--rank`) for your work.**  It decides which experts start
+  in VRAM and in RAM; without one both are filled layer by layer (the later layers come from the SSD).  Measured on
+  one user's PC (2026-12-24: ISTA-DASLab's 1214 GSQ-RCO IQ1_S, 96 GB of RAM, `--arena-gib 48`), a rank file built
+  from that user's own Python coding sessions took writing from ~5 tok/s to an average of 22 tok/s on hard coding
+  tasks, and the VRAM expert-cache hit rate from ~10% to ~75%.  That file ships as 1214's default
+  (`data\ds41\rank-1214-share.bin`, its counts in `routes-1214.bin`): it is calibrated on coding, so for other work
+  - or another quant, whose experts differ in size - build your own (CUDA builds after 2026-12-24); it takes
+  precedence over the shipped one:
   1. Start with counting on, from one Command Prompt in the repository folder:
      `set STRATA_ROUTE_COUNTS=C:\models\routes-1214.bin` then `"Start DeepSeek.bat"`.  The engine adds every routed
      token to that file after each reply, across restarts (the log says `STRATA_ROUTE_COUNTS: counting ...`).
   2. Use the model for your usual work for a while, then close the server.
   3. `.venv\Scripts\python tools\v41\rank_from_routes.py --model <the model's first shard> C:\models\routes-1214.bin`
      writes `rank-1214-share.bin` in the model folder (`--out` names another place).
-  4. Start as usual: the launcher prints `the rank file built from this PC's routing` and passes it as `--rank`.
+  4. Start as usual: the launcher prints `the rank file built from this PC's routing` and passes it as `--rank`
+     (with the shipped one it prints `the shipped rank file, calibrated on Python coding work`).
   Count again during other kinds of work and run step 3 again to cover them too.  Not measured: other PCs, other kinds
   of work, and how many tokens of counting are enough.  `DS41_CHECKPOINT=1017` (or `1214`) overrides the choice.
 - **Unsloth** ([unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)):
