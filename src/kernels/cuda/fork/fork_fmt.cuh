@@ -63,22 +63,22 @@ template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;
 
 // Q1_0 (41): w = +d when bit j of qs is set, else -d (ggml's dequantize_row_q1_0; bit j % 8 of byte j / 8).  ISTA-DASLab's
 // 1214 GSQ-RCO IQ1_S build keeps about half its routed role tensors in it.  One call = one q8_1 sub-block of 32
-// weights; the signs are folded in as 2 * sum(bit * a) - sum(a).  No Split (per-entry kernels): correct first.
+// weights: each 4 bits become 4 bytes of -1 / +1 (prmt), one dp4a each.
+__device__ __forceinline__ int q1_0_pm1(uint32_t nib) {
+    uint32_t s = nib & 0xFu;
+    s = (s | (s << 6)) & 0x0303u;   // bit k -> nibble k: bits 0,1,8,9 ...
+    s = (s | (s << 3)) & 0x1111u;   // ... then 0,4,8,12
+    return (int) __byte_perm(0x000001FFu, 0u, s);   // selector 0 -> 0xFF (-1), 1 -> 0x01 (+1)
+}
 __device__ __forceinline__ float vec_dot_q1_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q1_0* bq = (const block_q1_0*) vbq + kbx;
     const uint32_t bits = (uint32_t) get_int_b2(bq->qs, iqs);
     const block_q8_1* y = bq8_1 + iqs;
-    int on = 0, all = 0;
+    int sumi = 0;
 #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        const uint32_t nib = (bits >> (4 * g)) & 0xFu;
-        const int b = (int) ((nib & 1u) | ((nib & 2u) << 7) | ((nib & 4u) << 14) | ((nib & 8u) << 21));
-        const int u = get_int_b4(y->qs, g);
-        on = ggml_cuda_dp4a(b, u, on);
-        all = ggml_cuda_dp4a(0x01010101, u, all);
-    }
-    return __half2float(bq->d) * __low2float(y->ds) * (float) (2 * on - all);
+    for (int g = 0; g < 8; ++g) sumi = ggml_cuda_dp4a(q1_0_pm1(bits >> (4 * g)), get_int_b4(y->qs, g), sumi);
+    return __half2float(bq->d) * __low2float(y->ds) * (float) sumi;
 }
 template<> struct Fmt<41> { static constexpr int qk = 128, ipb = 4, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q1_0_q8_1(v, y, kbx, iqs); } };
