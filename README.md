@@ -73,6 +73,29 @@ More: [installing, updating and setting up by hand](docs/delta/SETUP.md).
 
 Smaller cards, older CPUs and why the SSD matters: [docs/delta/SPEED.md](docs/delta/SPEED.md).
 
+## What's new in 0.96
+
+- **DeepSeek-V4.1 checkpoint 1214:** `Choose Model.bat` and the first start offer ISTA-DASLab's 1214 GSQ-RCO IQ1_S,
+  IQ1_M and IQ2_XXS builds (98.9 / 100.2 / 99.7% benchmark recovery on ISTA's card, not measured here), with their
+  shared Engram file.  A 1214 model gets its own drafter, vision file and tokenizer.  The engine reads IQ1_S's Q1_0
+  experts, with CUDA prompt and decode kernels.  IQ1_S runs on one CUDA PC; IQ1_M and IQ2_XXS are not run yet.
+- **A rank file from your own work - the biggest speed step for 1214:** `set STRATA_ROUTE_COUNTS=<file>` counts which
+  experts your work routes to, and `tools\v41\rank_from_routes.py` turns the counts into a rank file the launcher
+  uses.  On one PC (1214 IQ1_S, 96 GB of RAM, `--arena-gib 48`) it took writing from about 5 to 22 tok/s on average on
+  hard coding tasks, with VRAM expert-cache hits from about 10% to 75%.  A 1214 rank file built that way from Python
+  coding ships as the default; for other work, build your own ([docs/delta/MODELS.md](docs/delta/MODELS.md)).
+- **Expert-pruned Coder models:** GSQ-RCO Coder builds with 192 of 384 experts run, with their rank mapped through the
+  release's kept-experts list.  The menu offers ISTA-DASLab's 1017 Coder IQ2_XXS; the 1214 Coder is listed until it is
+  released.
+- **Install a model from a Hugging Face link** (see above), and split models copied into a folder of their own under
+  `models\custom\` are listed by their first shard.
+- **Engram tables stored as Q3_K or Q2_K** are read (split GSQ-RCO `-Engram-Q3_K` / `-Engram-Q2_K` builds).
+- **Your settings stay:** options changed in `ds41-windows.json` (`--arena-gib`, the MCP limits) are kept when setup
+  runs again; options the template sets to `auto` are still computed at every start.
+- **Fixes:** the chat page names 1214 and Coder models correctly and follows a model switch; a GPU compute capability
+  left in `CC` no longer breaks the CMake build.
+- An update from 0.95.1 replaces the engine.
+
 ## What's new in 0.95
 
 - **Up to 72% faster on 64 GB PCs** (UD-IQ2_XXS, against 0.93): 36.2 tok/s at 64 GB (21 before), 41.6 at 96 GB (29),
