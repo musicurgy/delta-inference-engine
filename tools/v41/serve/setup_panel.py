@@ -187,6 +187,10 @@ def catalog(m=None) -> dict:
         p = P.exl3_ready(m, d)
         if p:
             add(p, name, gb, tps, agr, True, False, True)
+    for k, b in P.SPLIT.items():   # downloaded with Choose Model.bat or the first start; they carry their own Engram
+        p = P.split_ready(m, k)
+        if p:
+            add(p, b["name"], round(b["gb"]) if b["gb"] else None, "-", b["agreement"], True)
     custom = custom_models(m)
     for c in custom:
         if c["ok"]:

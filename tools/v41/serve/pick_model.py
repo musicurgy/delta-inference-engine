@@ -12,11 +12,16 @@ Lists the models in the model folder (DS41_MODELS, ds41-paths.bat) and the ones 
   * the quality mode: bertholomus' EXL3 2.5 bpw routed experts (exllamav3's trellis format) on the default's dense layers
     and Engram, downloaded as they are into exl3/<repo name>/ (every shard SHA-256 checked); the launcher gives the
     engine --exl3 <that folder>.  It agrees more with DeepSeek's model than the default and writes slower.
+  * split GSQ-RCO builds that carry their own Engram tables (ISTA-DASLab's 1017 Coder),
+    downloaded as they are into gsq-rco/<1214 | 1017-coder>/ in the repository's layout (every .gguf SHA-256 checked).
+    Files already on this PC - there, in custom/ or in another build's folder - are checked and linked, not downloaded
+    again.  The launcher picks the checkpoint's own drafter, vision file and tokenizer from the model (ckpt.py).
 The choice goes into model-choice.txt in this folder (one line: a path in the model folder, or a full path); the launcher
 reads it.  Delete that file, or pick the default, to go back to the ds4 Q2 GGUF.
 """
 import os
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")   # no usage reports to Hugging Face (downloads only)
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -89,6 +94,33 @@ if not (_MO.get("gsq") or {}).get("repo"):
     GSQ = {}
 EXL3_MIN_RAM_GB = 180   # its experts are 159 GiB: below ~192 GB of RAM most of them would come from the SSD (not measured)
 
+# Split GSQ-RCO builds with their own Engram tables, pinned to the commit checked here (2026-12-19).  Agreement: the
+# publisher's own number ("*": not measured here, not comparable with the other rows).
+CODER_1017 = ("ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "54229d38d588a66d1c6cff08af7b281b9326c656")
+
+
+_CODER = "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-{:05d}-of-00006.gguf"
+_ENGRAM_1017 = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
+SPLIT = {   # key -> the build (gb: download size; a file two builds share is fetched once)
+    "1017-Coder-IQ2_XXS": {
+        "name": "1017 GSQ-RCO Coder IQ2_XXS", "repo": CODER_1017[0], "revision": CODER_1017[1],
+        "folder": "1017-coder", "first": _CODER.format(1),
+        "files": [_CODER.format(i) for i in range(1, 6)] + [
+            _ENGRAM_1017, "expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json"],
+        # the Engram file is the Coder's shard 6: the engine opens a split model's shards by their names
+        "links": {_CODER.format(6): _ENGRAM_1017},
+        "aliases": {_ENGRAM_1017: [os.path.basename(_CODER.format(6)),
+                                   "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf"]},
+        "gb": 182.72, "agreement": "-", "engram": "IQ4_NL", "note": "; for code: half the experts removed"},
+    # PLACEHOLDER: not public yet (Hugging Face answers 401, 2026-12-19) - no file list, nothing to download.  Its files
+    # put in gsq-rco/1214-coder/ by hand are offered as they are (not SHA-256 checked).
+    "1214-Coder": {
+        "name": "1214 GSQ-RCO Coder (PLACEHOLDER)", "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-Coder-GGUF",
+        "revision": None, "folder": "1214-coder", "first": None, "files": [], "links": {}, "aliases": {},
+        "gb": None, "agreement": "-", "engram": "-", "note": "", "placeholder": True},
+}
+SPLIT_ROOT = "gsq-rco"
+
 
 def ram_gb():
     """this PC's RAM in GB (DS41_RAM_GB overrides: tests), or None"""
@@ -144,6 +176,109 @@ def exl3_ready(m, d):
     if not all(os.path.exists(os.path.join(p, f + ".ok")) for f in shards):
         return None
     return f"exl3/{d}"
+
+
+def split_dir(m, key):
+    return os.path.join(m, SPLIT_ROOT, SPLIT[key]["folder"])
+
+
+def split_ready(m, key):
+    """the first shard (relative path) of a split GSQ-RCO build whose every .gguf is in place and checked (.ok), or None.
+    The placeholder (no file list yet): a first shard put in its folder by hand."""
+    b, d = SPLIT[key], split_dir(m, key)
+    if b.get("placeholder"):
+        for dp, dn, fn in os.walk(d):
+            dn[:] = sorted(x for x in dn if x != ".cache")
+            for f in sorted(fn):
+                if f.endswith(".gguf") and "-00001-of-" in f:
+                    return os.path.relpath(os.path.join(dp, f), m).replace(os.sep, "/")
+        return None
+    if not all(os.path.exists(os.path.join(d, f) + ".ok") for f in b["files"] if f.endswith(".gguf")):
+        return None
+    if not all(os.path.exists(os.path.join(d, f)) for f in list(b["files"]) + list(b["links"])):
+        return None
+    return f"{SPLIT_ROOT}/{b['folder']}/{b['first']}"
+
+
+def where_note(m, key):
+    """where files of this build that are already on the PC go, so they are used instead of downloaded"""
+    b, d = SPLIT[key], split_dir(m, key)
+    sub = sorted({os.path.dirname(f) for f in b["files"] if os.path.dirname(f)})
+    return (f"Already downloaded?  Put the files in {d}" + (f" (keep the folders: {', '.join(sub)})" if sub else "")
+            + f", or anywhere under {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked "
+            "(SHA-256) and used instead of downloaded.  A shard that another build already has is reused too.")
+
+
+def _ok_sha(path):
+    try:
+        with open(path + ".ok", encoding="ascii") as f:
+            return f.read().split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def local_copies(m):
+    """the .gguf files already under the model folder's gsq-rco/ and custom/"""
+    out = []
+    for top in (os.path.join(m, SPLIT_ROOT), os.path.join(m, "custom")):
+        for dp, dn, fn in os.walk(top):
+            dn[:] = [x for x in dn if x != ".cache"]
+            out += [os.path.join(dp, f) for f in fn if f.endswith(".gguf")]
+    return out
+
+
+def reuse_plan(m, key, published):
+    """[(file in the build, local file to link, its SHA-256 or None)] for the build's .gguf files not in place yet: a file
+    whose .ok records the published SHA-256 (another build's identical shard), else one of the same name - or another
+    name the publisher gave it - and size (checked by hf_verify once it is in place)."""
+    b, d = SPLIT[key], split_dir(m, key)
+    have = local_copies(m)
+    plan = []
+    for f in b["files"]:
+        if not f.endswith(".gguf") or os.path.exists(os.path.join(d, f)):
+            continue
+        sha, size = published.get(f, (None, None))
+        names = {os.path.basename(f), *b["aliases"].get(f, [])}
+        dst = os.path.normcase(os.path.abspath(os.path.join(d, f)))
+        by_name = None
+        for p in have:
+            if os.path.normcase(os.path.abspath(p)) == dst:
+                continue
+            s = _ok_sha(p)
+            if sha and s == sha:
+                plan.append((f, p, s))
+                break
+            if by_name is None and not (s and sha and s != sha) and os.path.basename(p) in names and size \
+                    and os.path.getsize(p) == size:
+                by_name = p
+        else:
+            if by_name:
+                plan.append((f, by_name, None))
+    return plan
+
+
+def _place(src, dst):
+    """dst as a hard link to src (no copy, no space), or a copy where a link cannot be made (another drive)"""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.link(src, dst)
+        return "linked"
+    except OSError:
+        shutil.copyfile(src, dst + ".part")
+        os.replace(dst + ".part", dst)
+        return "copied"
+
+
+def published_files(repo, revision):
+    """{path in the repository: (SHA-256 or None, bytes)}, from Hugging Face"""
+    from huggingface_hub import HfApi
+    info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+    return {s.rfilename: (s.lfs.sha256 if getattr(s, "lfs", None) else None, s.size or 0) for s in info.siblings}
+
+
+def _save_choice(f):
+    with open(CHOICE, "w", encoding="utf-8") as fo:
+        fo.write(f + "\n")
 
 
 def _download(hf, args, name):
@@ -203,10 +338,76 @@ def download_unsloth(m, q):
     _done_note(t0, "Unsloth " + q)
 
 
+def get_split(key):
+    """install a split GSQ-RCO build into gsq-rco/<folder>/: reuse what is on this PC, download the rest, SHA-256 check
+    every .gguf, make the links the engine opens it by, then make it the choice"""
+    b = SPLIT[key]
+    m = models_dir()
+    os.makedirs(m, exist_ok=True)
+    d = split_dir(m, key)
+    f = split_ready(m, key)
+    if b.get("placeholder") and not f:
+        sys.exit(f"{b['name']}: {b['repo']} is not released yet - nothing to download.  When it is, copy its files "
+                 f"(its folders as in the repository) into {d}; this menu then offers it.")
+    if not f:
+        print(where_note(m, key))
+        try:
+            pub = published_files(b["repo"], b["revision"])
+        except Exception as e:   # offline, or Hugging Face unreachable
+            sys.exit(f"Cannot read {b['repo']}'s file list from Hugging Face ({e}) - nothing changed.")
+        gone = [x for x in b["files"] if x not in pub]
+        if gone:
+            sys.exit(f"{b['repo']} no longer has {', '.join(gone)} - nothing changed.")
+        plan = reuse_plan(m, key, pub)
+        os.makedirs(d, exist_ok=True)
+        dev = os.stat(d).st_dev
+        copies = sum(pub[x][1] for x, src, _ in plan if os.stat(src).st_dev != dev)
+        reused = {x for x, _, _ in plan}
+        todo = [x for x in b["files"] if x not in reused and not os.path.exists(os.path.join(d, x))]
+        need = sum(pub[x][1] for x in todo) + copies
+        free = shutil.disk_usage(m).free
+        if free < need + 20 * GB:   # + the drafter, which the next start sets up (~16 GB at its peak)
+            sys.exit(f"Not enough space for {b['name']}: it needs ~{need / GB + 20:.0f} GB free in {m}, "
+                     f"there are {free / GB:.0f} GB.")
+        for x, src, sha in plan:
+            print(f"  {_place(src, os.path.join(d, x))}: {x}  <- {src}")
+            if sha:
+                with open(os.path.join(d, x) + ".ok", "w", encoding="ascii") as fo:
+                    fo.write(sha + "\n")
+        hf = os.path.join(ROOT, ".venv", "Scripts", "hf.exe")
+        py = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
+        t0 = time.time()
+        if todo:
+            print(f"Downloading {len(todo)} file(s), {sum(pub[x][1] for x in todo) / GB:.1f} GB, into {d} - if it stops, "
+                  "start again: it resumes.")
+            r = _download([hf if os.path.exists(hf) else "hf"],
+                          [b["repo"], *todo, "--revision", b["revision"], "--local-dir", d], b["name"])
+            if r != 0:
+                sys.exit("The download stopped (above) - start again to go on where it was.")
+        ggufs = [x for x in b["files"] if x.endswith(".gguf")]
+        r = subprocess.call([py if os.path.exists(py) else sys.executable, os.path.join(ROOT, "tools", "v41", "hf_verify.py"),
+                             "--repo", b["repo"], "--revision", b["revision"], "--dir", d] + ggufs)
+        if r != 0:
+            sys.exit("A file differs from its published SHA-256 (above): delete it and start again.")
+        for link, src in b["links"].items():
+            if not os.path.exists(os.path.join(d, link)):
+                print(f"  {_place(os.path.join(d, src), os.path.join(d, link))}: {link}  <- {src}")
+        if todo:
+            _done_note(t0, b["name"])
+        f = split_ready(m, key)
+        if not f:
+            sys.exit("The files are there but the build is not complete - nothing changed.")
+    _save_choice(f)
+    print(f"Saved: Start DeepSeek.bat loads {f} (model-choice.txt).  Restart the server if it is running.")
+    return 0
+
+
 def get(q):
     """--get QUANT (first-start's low-RAM offer): download an Unsloth quant, SHA-256 check it, make it the choice"""
+    if q in SPLIT:
+        return get_split(q)
     if q not in UNSLOTH_Q:
-        sys.exit(f"pick_model.py --get: {q} is not one of {', '.join(UNSLOTH_Q)}")
+        sys.exit(f"pick_model.py --get: {q} is not one of {', '.join(list(UNSLOTH_Q) + list(SPLIT))}")
     m = models_dir()
     os.makedirs(m, exist_ok=True)
     f = unsloth_first(m, q)
@@ -229,13 +430,29 @@ def get(q):
 def custom_help(m):
     print(f"""
   Your own model: make the folder {os.path.join(m, "custom")} and copy it there, then start again.
-    - a GGUF of DeepSeek-V4.1-Flash-1017 with all 384 experts, or an expert-pruned one (a GSQ-RCO Coder; put its
+    - a GGUF of DeepSeek-V4.1-Flash-1017 or -1214 with all 384 experts, or an expert-pruned one (a GSQ-RCO Coder; put its
       kept-experts.json beside it): one .gguf file, or a split model's files together
       (a split model carries its own Engram tables; one .gguf file needs the ds4 Q2 GGUF installed as well)
     - or a folder of EXL3 experts (with its config.json), which also needs the ds4 Q2 GGUF
+  A GSQ-RCO build this menu offers (ISTA-DASLab's 1017 Coder) that you already downloaded:
+  put its files in {os.path.join(m, SPLIT_ROOT)} or the custom folder and pick it in Choose Model.bat - it is
+  checked and set up without downloading it again.
   Start DeepSeek.bat then offers it here, and the Setup card on the chat page lists it.  A file this engine cannot
   run is refused with the reason.
 """)
+
+
+def first_picks():
+    """the first start's rows: (key, menu name, GB on disk, tok/s, agreement)"""
+    picks = [("default", DEFAULT[0], DEFAULT[1], DEFAULT[2], DEFAULT[3])]
+    for q in [q for q in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS") if q in UNSLOTH_Q]:
+        gb, tps, agr, eng = UNSLOTH_Q[q]
+        # a model that reads the default's Engram tables needs the default as well: the disk column counts both
+        picks.append((q, "Unsloth " + q + TAG.get(q, ""), gb + (DEFAULT[1] if eng == "the default's" else 0), tps, agr))
+    for k, b in SPLIT.items():
+        if not b.get("placeholder"):
+            picks.append((k, b["name"], round(b["gb"]), "- (not measured here)", b["agreement"]))
+    return picks
 
 
 def first():
@@ -246,21 +463,21 @@ def first():
     os.makedirs(m, exist_ok=True)
     ram = ram_gb()
     rec = SP.recommended(ram)
-    picks = [("default", DEFAULT[0], DEFAULT[1], DEFAULT[2], DEFAULT[3], "")]
-    for q in [q for q in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS") if q in UNSLOTH_Q]:
-        gb, tps, agr, eng = UNSLOTH_Q[q]
-        # a model that reads the default's Engram tables needs the default as well: the disk column counts both
-        picks.append((q, "Unsloth " + q + TAG.get(q, ""), gb + (DEFAULT[1] if eng == "the default's" else 0), tps, agr, ""))
+    picks = first_picks()
     print("\n  Which model should this PC use?" + (f"  ({ram} GB of RAM)" if ram else ""))
     print("  Speeds are from an RTX 3090.  You can change this at any time with Choose Model.bat or the chat page.\n")
     print("       model                                     disk     writing tok/s at             agreement with")
     print("                                                          192 / 128 / 96 / 64 GB RAM   DeepSeek's API")
     best = 1
-    for i, (key, name, gb, tps, agr, _) in enumerate(picks, 1):
+    for i, (key, name, gb, tps, agr) in enumerate(picks, 1):
         is_rec = key == rec
         best = i if is_rec else best
         print(f"   {i}. {name:<39} {gb:>4} GB   {tps:<28} {agr:<8}{'  <- recommended for this PC' if is_rec else ''}")
     print(f"   {len(picks) + 1}. None: I will use my own model\n")
+    if any(k in SPLIT for k, *_ in picks):
+        print("  GSQ-RCO rows: their own Engram tables, SHA-256 checked; * = the publisher's own number")
+        print(f"  (not comparable with the rows above).  Already downloaded one?  Put its files under")
+        print(f"  {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked and used, not downloaded again.\n")
     while True:
         try:
             a = input(f"  Number (1-{len(picks) + 1}), Enter = {best}: ").strip() or str(best)
@@ -281,6 +498,8 @@ def first():
     key = picks[int(a) - 1][0]
     if key == "default":
         return 10
+    if key in SPLIT:
+        return get_split(key)
     rc = get(key)
     # exit 10 keeps first-start's default download going: this model reads the default's Engram tables
     return 10 if rc == 0 and UNSLOTH_Q[key][3] == "the default's" else rc
@@ -323,6 +542,10 @@ def main():
         p = exl3_ready(m, d)
         if p and base:
             row("use", p, name, gb, tps, agr, "  (+ the ds4 Q2 file)")
+    for k, b in SPLIT.items():
+        p = split_ready(m, k)
+        if p:
+            row("use", p, b["name"], round(b["gb"] or 0) or "-", "-", b["agreement"], f"  ({b['engram']} Engram{b['note']})")
     free = shutil.disk_usage(m).free
 
     def room(gb):   # what a build / download says when it would not fit (picking it is refused below)
@@ -348,6 +571,19 @@ def main():
             small = ram is not None and ram < EXL3_MIN_RAM_GB
             row("download", d, "download " + name.split(" (")[0], gb, tps, agr,
                 ("  - needs ~192 GB of RAM" if small else "") + room(gb))
+    split_todo = [k for k in SPLIT if not split_ready(m, k)]
+    if split_todo:
+        print("\n  Download GSQ-RCO builds with their own Engram tables (no ds4 Q2 file needed; SHA-256 checked; not measured")
+        print("  here - * = the publisher's own number).  The 1214 builds set up 1214's own drafter,")
+        print(f"  vision file and tokenizer at the next start.  Already downloaded?  Put the files under")
+        print(f"  {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked and used, not downloaded again:")
+        for k in split_todo:
+            b = SPLIT[k]
+            if b.get("placeholder"):
+                print(f"      {b['name']}: not released yet ({b['repo']}) - put its files in {split_dir(m, k)}")
+                continue
+            row("split", k, "download " + b["name"], round(b["gb"]), "-", b["agreement"],
+                f"  ({b['engram']} Engram{b['note']}){room(b['gb'])}")
     print("\n  Agreement: teacher-forced top-1 with DeepSeek's own model, general text, as shipped; exact routing for GSQ and")
     print("  EXL3 (code + maths in the README).  Unsloth UD-IQ2_XXS is the pick from 110 GB of RAM: 44 tok/s at 192 and 128 GB,")
     print("  91.1% (94.5% on code + maths).  Below 110 GB Unsloth UD-IQ1_M is: there the 1-bit files run at route bias 0.10, and")
@@ -362,6 +598,8 @@ def main():
     if not pick.isdigit() or not 1 <= int(pick) <= len(menu):
         sys.exit(f"'{pick}' is not on the list - nothing changed.")
     kind, f = menu[int(pick) - 1]
+    if kind == "split":
+        return get_split(f)
     if kind == "build":
         name, gb, _, _, build = GSQ[f]
         free = shutil.disk_usage(m).free

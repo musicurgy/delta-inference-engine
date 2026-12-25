@@ -72,7 +72,14 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   They read their Engram tables from the ds4 Q2 GGUF, so keep it.  By hand:
   `.venv\Scripts\python tools\v41\gsq_stream_merge.py --ours models\DeepSeek-V4.1-Flash-1017-Q2.gguf --build IQ2_XS --out models\ds41-gsq-iq2_xs.gguf`
   (`--build IQ2_XXS` or `IQ1_M` for the others), then put the file's name in `model-choice.txt`.
-- **Split GSQ-RCO GGUFs that carry their own Engram tables** need no merge and no ds4 Q2 file: copy all shards of one
+- **Split GSQ-RCO GGUFs** need no merge and no ds4 Q2 file.  Choose Model.bat and the first start offer ISTA-DASLab's
+  1017 Coder: it downloads into `models\gsq-rco\1017-coder\` in the repository's own folders, pinned to the commit
+  checked here, every .gguf SHA-256-checked.  Files already on the PC - in that folder, anywhere under
+  `models\gsq-rco\` or in `models\custom\` - are checked and linked instead of downloaded, and a file two builds share
+  is fetched once.  The Coder's Engram file is linked as its shard 6 and its kept-experts list is downloaded with it.
+  The menu's agreement column for these rows is the publisher's own number, marked `*`: not measured here and not
+  comparable with the other rows.  ISTA-DASLab's 1214 Coder is listed as a placeholder until it is released; its files
+  copied into `models\gsq-rco\1214-coder\` are offered as they are.  Any other split model: copy all shards of one
   folder into `models\custom\`, then pick the
   `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
   tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
