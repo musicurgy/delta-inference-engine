@@ -185,6 +185,29 @@ P.subprocess.call = fake_verify
 P.shutil.disk_usage = lambda path: type("U", (), {"free": 10**15})()
 
 import ckpt  # noqa: E402
+P.get_split("1214-IQ1_S")
+ista = "gsq-rco/1214/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf"
+check("split: ISTA's 1214 IQ1_S - five shards and the shared Engram file - goes into gsq-rco/1214/ and is chosen",
+      len(DOWNLOADED) == 6 and "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf" in DOWNLOADED and
+      Path(P.CHOICE).read_text().strip() == ista and P.split_ready(m3, "1214-IQ1_S") == ista, (DOWNLOADED, Path(P.CHOICE).read_text()))
+check("split: it is checkpoint 1214's model", ckpt.which(os.path.join(m3, ista), meta=False)[0] == "1214")
+DOWNLOADED.clear()
+P.get_split("1214-IQ1_M")
+check("split: ISTA's IQ1_M downloads its five shards only (the Engram file is already there)",
+      len(DOWNLOADED) == 5 and all("-IQ1_M-" in f for f in DOWNLOADED), DOWNLOADED)
+first_keys = [k for k, *_ in P.first_picks()]
+check("split: the first start offers ISTA's 1214 builds", {"1214-IQ1_S", "1214-IQ1_M", "1214-IQ2_XXS"} <= set(first_keys),
+      first_keys)
+# ISTA's IQ2_XXS already downloaded by hand into a folder of its own under custom/: linked, nothing downloaded
+own = os.path.join(m3, "custom", "ISTA-1214-GSQ-RCO-IQ2_XXS")
+os.makedirs(own)
+for f in P.SPLIT["1214-IQ2_XXS"]["files"]:
+    Path(own, f).write_bytes(content(f))
+DOWNLOADED.clear()
+P.get_split("1214-IQ2_XXS")
+check("split: ISTA files already in custom/<folder>/ are used, nothing downloaded",
+      DOWNLOADED == [] and P.split_ready(m3, "1214-IQ2_XXS") is not None, DOWNLOADED)
+__import__("shutil").rmtree(os.path.join(m3, "custom"))
 # files the user downloaded before, put in custom/ flat: checked and linked, not downloaded
 coder_src = [f for f in P.SPLIT["1017-Coder-IQ2_XXS"]["files"] if f.endswith(".gguf")]
 os.makedirs(os.path.join(m3, "custom"), exist_ok=True)
@@ -248,7 +271,8 @@ check("--first: the default exits 10", p.returncode == 10 and "recommended" in p
 p = subprocess.run([sys.executable, str(HERE / "pick_model.py"), "--first"], input=NONE + "\n", capture_output=True, text=True, env=env)
 check("--first: the quality picks are offered", "UD-Q2_K_XL" in p.stdout and "UD-IQ3_XXS (most exact)" in p.stdout, p.stdout[-300:])
 check("--first: the GSQ-RCO builds are offered, the placeholder is not",
-      "1017 GSQ-RCO Coder" in p.stdout and "PLACEHOLDER" not in p.stdout and "gsq-rco" in p.stdout, p.stdout[-600:])
+      "1214 GSQ-RCO IQ1_S" in p.stdout and "1017 GSQ-RCO Coder" in p.stdout and "PLACEHOLDER" not in p.stdout
+      and "gsq-rco" in p.stdout, p.stdout[-600:])
 check("--first: a Hugging Face link and local files have separate choices",
     "Download another model from a Hugging Face link" in p.stdout and "Use a model already on this PC" in p.stdout)
 check("--first: none explains and exits 11", p.returncode == 11 and "custom" in p.stdout, (p.returncode, p.stdout[-300:], p.stderr[-300:]))

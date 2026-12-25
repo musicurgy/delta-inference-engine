@@ -73,14 +73,18 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   `.venv\Scripts\python tools\v41\gsq_stream_merge.py --ours models\DeepSeek-V4.1-Flash-1017-Q2.gguf --build IQ2_XS --out models\ds41-gsq-iq2_xs.gguf`
   (`--build IQ2_XXS` or `IQ1_M` for the others), then put the file's name in `model-choice.txt`.
 - **Split GSQ-RCO GGUFs** need no merge and no ds4 Q2 file.  Choose Model.bat and the first start offer ISTA-DASLab's
-  1017 Coder: it downloads into `models\gsq-rco\1017-coder\` in the repository's own folders, pinned to the commit
-  checked here, every .gguf SHA-256-checked.  Files already on the PC - in that folder, anywhere under
-  `models\gsq-rco\` or in `models\custom\` - are checked and linked instead of downloaded, and a file two builds share
-  is fetched once.  The Coder's Engram file is linked as its shard 6 and its kept-experts list is downloaded with it.
-  The menu's agreement column for these rows is the publisher's own number, marked `*`: not measured here and not
-  comparable with the other rows.  ISTA-DASLab's 1214 Coder is listed as a placeholder until it is released; its files
-  copied into `models\gsq-rco\1214-coder\` are offered as they are.  Any other split model: copy all shards of one
-  folder into `models\custom\`, then pick the
+  three 1214 builds ([DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF):
+  IQ1_S 214 GB, IQ1_M 232 GB, IQ2_XXS 249 GB, each 5 shards plus the one Engram file they share) and ISTA-DASLab's
+  1017 Coder: they download into `models\gsq-rco\1214\` / `models\gsq-rco\1017-coder\` in the repository's own
+  folders, pinned to the commit checked here, every .gguf SHA-256-checked.  Files already on the PC - in that folder,
+  anywhere under `models\gsq-rco\` or in `models\custom\` (also in a folder of their own there) - are checked and
+  linked instead of downloaded, and a file two builds share (ISTA's Engram file) is fetched once.  The Coder's Engram
+  file is linked as its shard 6 and its kept-experts list is downloaded with it.  The menu's agreement column for
+  these rows is the publisher's own number, marked `*`: for ISTA's 1214 builds the benchmark recovery against the base
+  model on its card (AIME25, GPQA-Diamond, LiveCodeBench v6: IQ1_S 98.9%, IQ1_M 100.2%, IQ2_XXS 99.7%) - not measured
+  here and not comparable with the other rows.  ISTA-DASLab's 1214 Coder is listed as a placeholder until it is
+  released; its files copied into `models\gsq-rco\1214-coder\` are offered as they are.  Any other split model:
+  copy all shards of one folder into `models\custom\` (or a folder of its own there), then pick the
   `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
   tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
   Not measured here: no speed or agreement numbers yet.
@@ -92,9 +96,10 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   expert layers as Q1_0 (ggml type 41, 1 bit a weight, 128 to a block): the engine reads them on the GPU and the CPU.
   On CUDA a prompt multiplies them with llama.cpp's MMQ kernels like the other expert types, and decode takes the
   decode-once kernels (`iq_multi_parity` checks them against the per-entry ones); HIP prompts still run those layers
-  through the per-token kernels.  A layer's gate and up experts must share one type.  It loads and answers sensibly
-  on one user's CUDA PC (2026-12-24, before the MMQ and decode-once kernels); no speed or agreement numbers yet, and
-  the MMQ and decode-once Q1_0 kernels are not yet built or run.
+  through the per-token kernels.  A layer's gate and up experts must share one type: they do in all three ISTA builds
+  (checked against their published `tensor-allocation/*.rco-allocation.txt`; IQ1_M and IQ2_XXS also use IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS and IQ2_S experts, and IQ2_XXS a Q8_0 token embedding - all types this engine reads).  IQ1_S runs on
+  one user's CUDA PC (2026-12-24); IQ1_M and IQ2_XXS are not run yet.
 - **Expert-pruned Coder GGUFs** (for example
   [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF):
   192 of the 384 experts a layer, 72.1 GB of weights) run the same way from `models\custom\`.  The engine takes the

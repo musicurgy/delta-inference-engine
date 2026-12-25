@@ -12,8 +12,9 @@ Lists the models in the model folder (DS41_MODELS, ds41-paths.bat) and the ones 
   * the quality mode: bertholomus' EXL3 2.5 bpw routed experts (exllamav3's trellis format) on the default's dense layers
     and Engram, downloaded as they are into exl3/<repo name>/ (every shard SHA-256 checked); the launcher gives the
     engine --exl3 <that folder>.  It agrees more with DeepSeek's model than the default and writes slower.
-  * split GSQ-RCO builds that carry their own Engram tables (ISTA-DASLab's 1017 Coder),
-    downloaded as they are into gsq-rco/<1214 | 1017-coder>/ in the repository's layout (every .gguf SHA-256 checked).
+  * split GSQ-RCO builds that carry their own Engram tables (ISTA-DASLab's 1214 builds with their shared Engram file,
+    and 1017 Coder), downloaded as they are into gsq-rco/<1214 | 1017-coder>/ in the repository's layout (every .gguf
+    SHA-256 checked).
     Files already on this PC - there, in custom/ or in another build's folder - are checked and linked, not downloaded
     again.  The launcher picks the checkpoint's own drafter, vision file and tokenizer from the model (ckpt.py).
 The choice goes into model-choice.txt in this folder (one line: a path in the model folder, or a full path); the launcher
@@ -97,14 +98,28 @@ if not (_MO.get("gsq") or {}).get("repo"):
     GSQ = {}
 EXL3_MIN_RAM_GB = 180   # its experts are 159 GiB: below ~192 GB of RAM most of them would come from the SSD (not measured)
 
-# Split GSQ-RCO builds with their own Engram tables, pinned to the commit checked here (2026-12-19).  Agreement: the
-# publisher's own number ("*": not measured here, not comparable with the other rows).
+# Split GSQ-RCO builds with their own Engram tables, pinned to the commit checked here.  Agreement column: the publisher's
+# own number ("*": not measured here, not comparable with the other rows) - ISTA-DASLab's 1214 card: benchmark recovery
+# against the base model (AIME25 / GPQA-Diamond / LiveCodeBench v6).
+ISTA_1214 = ("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "02631ea947c2548e52b520d72a8fe63d43804bf5")   # 2026-12-24
 CODER_1017 = ("ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "54229d38d588a66d1c6cff08af7b281b9326c656")
+_ENGRAM_1214 = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"   # one file for all three builds (llama.cpp's --ple)
+
+
+def _ista(build, gb, recovery, note=""):
+    files = [f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-{build}-{i:05d}-of-00005.gguf" for i in range(1, 6)] + [_ENGRAM_1214]
+    return {"name": "1214 GSQ-RCO " + build, "repo": ISTA_1214[0], "revision": ISTA_1214[1], "folder": "1214",
+            "files": files, "first": files[0], "links": {}, "aliases": {}, "gb": gb, "agreement": f"{recovery}%*",
+            "engram": "IQ4_NL", "note": note}
 
 
 _CODER = "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-{:05d}-of-00006.gguf"
 _ENGRAM_1017 = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
-SPLIT = {   # key -> the build (gb: download size; a file two builds share is fetched once)
+SPLIT = {   # key -> the build (gb: download size; a file two builds share - ISTA's Engram file - is fetched once)
+    # ISTA-DASLab's 1214 builds: their routed experts per layer in Q1_0 ... IQ2_S (IQ1_S: 52 of 120 tensors Q1_0)
+    "1214-IQ1_S": _ista("IQ1_S", 214.44, 98.9, "; one 96 GB PC: ~22 tok/s on coding with the shipped rank file"),
+    "1214-IQ1_M": _ista("IQ1_M", 231.64, 100.2),
+    "1214-IQ2_XXS": _ista("IQ2_XXS", 249.40, 99.7),
     "1017-Coder-IQ2_XXS": {
         "name": "1017 GSQ-RCO Coder IQ2_XXS", "repo": CODER_1017[0], "revision": CODER_1017[1],
         "folder": "1017-coder", "first": _CODER.format(1),
@@ -672,7 +687,7 @@ def custom_help(m):
       kept-experts.json beside it): one .gguf file, or a split model's files together
       (a split model carries its own Engram tables; one .gguf file needs the ds4 Q2 GGUF installed as well)
     - or a folder of EXL3 experts (with its config.json), which also needs the ds4 Q2 GGUF
-  A GSQ-RCO build this menu offers (ISTA-DASLab's 1017 Coder) that you already downloaded:
+  A GSQ-RCO build this menu offers (ISTA-DASLab's 1214 builds and 1017 Coder) that you already downloaded:
   put its files in {os.path.join(m, SPLIT_ROOT)} or the custom folder and pick it in Choose Model.bat - it is
   checked and set up without downloading it again.
   Start DeepSeek.bat then offers it here, and the Setup card on the chat page lists it.  A file this engine cannot
@@ -714,8 +729,8 @@ def first():
     print(f"   {len(picks) + 1}. Download another model from a Hugging Face link")
     print(f"   {len(picks) + 2}. Use a model already on this PC\n")
     if any(k in SPLIT for k, *_ in picks):
-        print("  GSQ-RCO rows: their own Engram tables, SHA-256 checked; * = the publisher's own number")
-        print(f"  (not comparable with the rows above).  Already downloaded one?  Put its files under")
+        print("  GSQ-RCO rows: their own Engram tables, SHA-256 checked; * = the publisher's own number (ISTA-DASLab: benchmark")
+        print(f"  recovery vs the base model), not comparable with the rows above.  Already downloaded one?  Put its files under")
         print(f"  {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked and used, not downloaded again.\n")
     while True:
         try:
@@ -831,8 +846,9 @@ def main():
     split_todo = [k for k in SPLIT if not split_ready(m, k)]
     if split_todo:
         print("\n  Download GSQ-RCO builds with their own Engram tables (no ds4 Q2 file needed; SHA-256 checked; not measured")
-        print("  here - * = the publisher's own number).  The 1214 builds set up 1214's own drafter,")
-        print(f"  vision file and tokenizer at the next start.  Already downloaded?  Put the files under")
+        print("  here - * = the publisher's own number: ISTA-DASLab's benchmark recovery vs the base model).  The 1214 builds")
+        print("  set up 1214's own drafter, vision file and tokenizer at the next start and share one Engram file (fetched once).")
+        print(f"  Already downloaded?  Put the files under")
         print(f"  {os.path.join(m, SPLIT_ROOT)} or {os.path.join(m, 'custom')}: they are checked and used, not downloaded again:")
         for k in split_todo:
             b = SPLIT[k]
