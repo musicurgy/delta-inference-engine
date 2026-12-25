@@ -23,8 +23,8 @@ text (two hosts of the full model agree with each other on 98.3-98.9%).  More in
 ## Quick start
 
 **Get Delta only from [github.com/musicurgy/delta-inference-engine](https://github.com/musicurgy/delta-inference-engine).**
-It is free and never asks for payment, a login or an account; it downloads models only from the Hugging Face
-repositories named in its own scripts, and its engine only from this repository's Releases page.
+It is free and never asks for payment, a login or an account; it downloads models from the Hugging Face
+repositories named in its scripts or a model link you provide, and its engine only from this repository's Releases page.
 
 1. Get this folder: **Code > Download ZIP**, or
    `git clone -c core.longpaths=true https://github.com/musicurgy/delta-inference-engine C:\AI\Delta`, somewhere with a
@@ -46,6 +46,14 @@ packages if the version needs them; your model files stay.
 **Coming from 0.94 with under 110 GB of RAM?**  0.95 recommends UD-IQ1_M there (closer to DeepSeek on small PCs);
 `Choose Model.bat` downloads it.  Your current model keeps working.
 
+**Another Hugging Face model:** on the first-start model menu, or in `Choose Model.bat`, choose **Download another
+model from a Hugging Face link**. Paste a model repository, a folder, or the first GGUF shard's link, then choose a
+file and confirm the download. It must be a supported DeepSeek-V4.1-Flash 1017 or 1214 GGUF, not safetensors or EXL3.
+Split GGUFs need every normally named shard and supported Engram tables; a single GGUF needs the matching ds4 Q2 GGUF
+already installed. Some quantizations or special shard layouts cannot be used this way. The installer checks the
+published SHA-256 and model headers, but those checks do not guarantee that a model will run. Private or gated
+repositories require Hugging Face authentication. For files already on your PC, use the separate local-model option.
+
 **Something wrong?** Double-click `Start DeepSeek (debug).bat`: it checks the PC and the install, and packs a log zip
 (no prompts or answers, your user name replaced) to attach to an issue.
 
@@ -64,6 +72,29 @@ More: [installing, updating and setting up by hand](docs/delta/SETUP.md).
 - Python 3.10 to 3.14 - `Start DeepSeek.bat` offers to install it.
 
 Smaller cards, older CPUs and why the SSD matters: [docs/delta/SPEED.md](docs/delta/SPEED.md).
+
+## What's new in 0.96
+
+- **DeepSeek-V4.1 checkpoint 1214:** `Choose Model.bat` and the first start offer ISTA-DASLab's 1214 GSQ-RCO IQ1_S,
+  IQ1_M and IQ2_XXS builds (98.9 / 100.2 / 99.7% benchmark recovery on ISTA's card, not measured here), with their
+  shared Engram file.  A 1214 model gets its own drafter, vision file and tokenizer.  The engine reads IQ1_S's Q1_0
+  experts, with CUDA prompt and decode kernels.  IQ1_S runs on one CUDA PC; IQ1_M and IQ2_XXS are not run yet.
+- **A rank file from your own work - the biggest speed step for 1214:** `set STRATA_ROUTE_COUNTS=<file>` counts which
+  experts your work routes to, and `tools\v41\rank_from_routes.py` turns the counts into a rank file the launcher
+  uses.  On one PC (1214 IQ1_S, 96 GB of RAM, `--arena-gib 48`) it took writing from about 5 to 22 tok/s on average on
+  hard coding tasks, with VRAM expert-cache hits from about 10% to 75%.  A 1214 rank file built that way from Python
+  coding ships as the default; for other work, build your own ([docs/delta/MODELS.md](docs/delta/MODELS.md)).
+- **Expert-pruned Coder models:** GSQ-RCO Coder builds with 192 of 384 experts run, with their rank mapped through the
+  release's kept-experts list.  The menu offers ISTA-DASLab's 1017 Coder IQ2_XXS; the 1214 Coder is listed until it is
+  released.
+- **Install a model from a Hugging Face link** (see above), and split models copied into a folder of their own under
+  `models\custom\` are listed by their first shard.
+- **Engram tables stored as Q3_K or Q2_K** are read (split GSQ-RCO `-Engram-Q3_K` / `-Engram-Q2_K` builds).
+- **Your settings stay:** options changed in `ds41-windows.json` (`--arena-gib`, the MCP limits) are kept when setup
+  runs again; options the template sets to `auto` are still computed at every start.
+- **Fixes:** the chat page names 1214 and Coder models correctly and follows a model switch; a GPU compute capability
+  left in `CC` no longer breaks the CMake build.
+- An update from 0.95.1 replaces the engine.
 
 ## What's new in 0.95
 

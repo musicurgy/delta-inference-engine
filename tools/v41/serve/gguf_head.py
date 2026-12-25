@@ -12,7 +12,7 @@ STRING, ARRAY = 8, 9
 GGML_TYPE_NAMES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1", 10: "Q2_K",
                    11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
                    19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32",
-                   27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16", 39: "MXFP4", 43: "MXFP8"}
+                   27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16", 39: "MXFP4", 41: "Q1_0", 42: "Q2_0", 43: "MXFP8"}
 
 
 class _R:
@@ -78,10 +78,10 @@ def _read_header(path):
 
 
 # GGUF type ids the engine has a block layout for (block_geometry in include/strata/artifact/gguf_reader.hpp; checked by
-# test_gguf_head.py).  Any other id - ik_llama's 144+ (IQK / trellis types), Q8_K, F64, TQ1_0 / TQ2_0, Q1_0 - the engine
+# test_gguf_head.py).  Any other id - ik_llama's 144+ (IQK / trellis types), Q8_K, F64, TQ1_0 / TQ2_0 - the engine
 # refuses by name (ds41_geometry.hpp ds41_type_known).
 KNOWN_TYPES = frozenset({0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-                         29, 30, 39, 40, 42, 43, 143})
+                         29, 30, 39, 40, 41, 42, 43, 143})
 
 
 def layout43(dims, room):
@@ -136,6 +136,49 @@ def tensor_types(path):
     return out
 
 
+# the Engram table types Ds41Engram reads: Q2_K, Q3_K, Q5_K, IQ4_NL, I8 (DeepSeek's FP8 rows), MXFP8
+ENGRAM_TABLE_TYPES = (10, 11, 13, 20, 24, 43)
+
+
+def engram_table_type(types):
+    """the ggml type of the Engram tables in a {tensor name: type} map (per_layer_token_embd, or blk.N.engram_embd), or
+    None when it holds none - blk.N.engram_kv is the Engram projection, not a table"""
+    if "per_layer_token_embd.weight" in types:
+        return types["per_layer_token_embd.weight"]
+    return next((t for n, t in types.items() if n.endswith(".engram_embd.weight")), None)
+
+
+def engram_file_for(model):
+    """(path, table type) of a separate Engram GGUF beside a split model whose shards hold no tables (ISTA-DASLab's 1214
+    GSQ-RCO releases ship one, llama.cpp's --ple), searched in the model's folder then its parent, or None.  A file
+    named for another checkpoint (1017 / 1214) than the model's is passed over: their tables differ."""
+    import os
+    import re
+    own = {os.path.normcase(os.path.abspath(p)) for p in split_paths(model)}
+    here = os.path.dirname(os.path.abspath(model))
+    ck = re.search(r"-(1017|1214)-", os.path.basename(model))
+    for folder in (here, os.path.dirname(here)):
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(folder, n)
+            low = n.lower()
+            if not low.endswith(".gguf") or "engram" not in low or os.path.normcase(os.path.abspath(p)) in own:
+                continue
+            other = re.search(r"-(1017|1214)-", n)
+            if ck and other and other.group(1) != ck.group(1):
+                continue
+            try:
+                t = engram_table_type(tensor_types(p))
+            except (OSError, ValueError, KeyError, UnicodeError, struct.error):
+                continue
+            if t is not None:
+                return p, t
+    return None
+
+
 if __name__ == "__main__":
     import sys
     for p in sys.argv[1:]:
@@ -149,7 +192,7 @@ if __name__ == "__main__":
 # bytes a block / elements a block of the ggml types a routed-expert tensor can have (for expert_gib below)
 _BLOCK = {0: (4, 1), 1: (2, 1), 30: (2, 1), 2: (18, 32), 8: (34, 32), 10: (84, 256), 11: (110, 256), 12: (144, 256),
           13: (176, 256), 14: (210, 256), 16: (66, 256), 17: (74, 256), 18: (98, 256), 19: (50, 256), 20: (18, 32),
-          21: (110, 256), 22: (82, 256), 23: (136, 256), 39: (17, 32)}
+          21: (110, 256), 22: (82, 256), 23: (136, 256), 39: (17, 32), 41: (18, 128)}
 
 
 def expert_gib(path):

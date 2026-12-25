@@ -72,6 +72,66 @@ pick and saves your choice (`model-choice.txt`); the next start loads it.
   They read their Engram tables from the ds4 Q2 GGUF, so keep it.  By hand:
   `.venv\Scripts\python tools\v41\gsq_stream_merge.py --ours models\DeepSeek-V4.1-Flash-1017-Q2.gguf --build IQ2_XS --out models\ds41-gsq-iq2_xs.gguf`
   (`--build IQ2_XXS` or `IQ1_M` for the others), then put the file's name in `model-choice.txt`.
+- **Split GSQ-RCO GGUFs** need no merge and no ds4 Q2 file.  Choose Model.bat and the first start offer ISTA-DASLab's
+  three 1214 builds ([DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF):
+  IQ1_S 214 GB, IQ1_M 232 GB, IQ2_XXS 249 GB, each 5 shards plus the one Engram file they share) and ISTA-DASLab's
+  1017 Coder: they download into `models\gsq-rco\1214\` / `models\gsq-rco\1017-coder\` in the repository's own
+  folders, pinned to the commit checked here, every .gguf SHA-256-checked.  Files already on the PC - in that folder,
+  anywhere under `models\gsq-rco\` or in `models\custom\` (also in a folder of their own there) - are checked and
+  linked instead of downloaded, and a file two builds share (ISTA's Engram file) is fetched once.  The Coder's Engram
+  file is linked as its shard 6 and its kept-experts list is downloaded with it.  The menu's agreement column for
+  these rows is the publisher's own number, marked `*`: for ISTA's 1214 builds the benchmark recovery against the base
+  model on its card (AIME25, GPQA-Diamond, LiveCodeBench v6: IQ1_S 98.9%, IQ1_M 100.2%, IQ2_XXS 99.7%) - not measured
+  here and not comparable with the other rows.  ISTA-DASLab's 1214 Coder is listed as a placeholder until it is
+  released; its files copied into `models\gsq-rco\1214-coder\` are offered as they are.  Any other split model:
+  copy all shards of one folder into `models\custom\` (or a folder of its own there), then pick the
+  `-00001-of-` file on the chat page's Setup card (or put `custom/<that file name>` in `model-choice.txt`).  Their Engram
+  tables are read when they are IQ4_NL, MXFP8, Q5_K, Q3_K or Q2_K (the `-Engram-Q3_K` and `-Engram-Q2_K` builds).
+  Not measured here: no speed or agreement numbers yet.
+- **Split GGUFs with a separate Engram file** (ISTA-DASLab's
+  [DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+  IQ1_S: 5 shards plus `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, llama.cpp's `--ple`).  Choose Model.bat's
+  Hugging Face link option downloads the Engram file with the shards when the shards hold no tables; by hand, put it
+  in the shards' folder or the folder above.  The launcher passes it as `--engram`.  Some of these builds store
+  expert layers as Q1_0 (ggml type 41, 1 bit a weight, 128 to a block): the engine reads them on the GPU and the CPU.
+  On CUDA a prompt multiplies them with llama.cpp's MMQ kernels like the other expert types, and decode takes the
+  decode-once kernels (`iq_multi_parity` checks them against the per-entry ones); HIP prompts still run those layers
+  through the per-token kernels.  A layer's gate and up experts must share one type: they do in all three ISTA builds
+  (checked against their published `tensor-allocation/*.rco-allocation.txt`; IQ1_M and IQ2_XXS also use IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS and IQ2_S experts, and IQ2_XXS a Q8_0 token embedding - all types this engine reads).  IQ1_S runs on
+  one user's CUDA PC (2026-12-24); IQ1_M and IQ2_XXS are not run yet.
+- **Expert-pruned Coder GGUFs** (for example
+  [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF):
+  192 of the 384 experts a layer, 72.1 GB of weights) run the same way from `models\custom\`.  The engine takes the
+  expert count from the file.  Put the release's `expert-selection/*.kept-experts.json` beside the shards (or in an
+  `expert-selection\` folder next to them, as `hf download` lays it out; `DS41_KEPT_EXPERTS` names another): the
+  launcher then writes the routing profile (`--rank`) in the Coder's own expert numbers.  Without it the experts are
+  ranked in file order, which costs speed, not correctness.  Not measured here: no speed or agreement numbers yet.
+- **1214 models use 1214's own files.**  When the chosen model (`model-choice.txt`, or `DS41_GGUF`) is a 1214 file,
+  setup and the launcher take the `1214` row of `data\ds41\checkpoints.json`: the drafter is built from 1214's own MTP
+  shards (`V41-1214-MTP-iq2xxs.gguf`), pictures use `DeepSeek-V4.1-Flash-1214-Vision.gguf`, and the tokenizer is
+  exported from 1214's repository into `tokenizer-1214\`.  1214's weights all differ from 1017's; its tokenizer,
+  `config.json` and model code are byte-identical (Hugging Face file hashes).  No drafter importance matrix or drafter
+  expert counts are measured for 1214 yet, so it runs without them rather than with 1017's.
+
+  **The most important step for a 1214 model: a rank file (`--rank`) for your work.**  It decides which experts start
+  in VRAM and in RAM; without one both are filled layer by layer (the later layers come from the SSD).  Measured on
+  one user's PC (2026-12-24: ISTA-DASLab's 1214 GSQ-RCO IQ1_S, 96 GB of RAM, `--arena-gib 48`), a rank file built
+  from that user's own Python coding sessions took writing from ~5 tok/s to an average of 22 tok/s on hard coding
+  tasks, and the VRAM expert-cache hit rate from ~10% to ~75%.  That file ships as 1214's default
+  (`data\ds41\rank-1214-share.bin`, its counts in `routes-1214.bin`): it is calibrated on coding, so for other work
+  - or another quant, whose experts differ in size - build your own (CUDA builds after 2026-12-24); it takes
+  precedence over the shipped one:
+  1. Start with counting on, from one Command Prompt in the repository folder:
+     `set STRATA_ROUTE_COUNTS=C:\models\routes-1214.bin` then `"Start DeepSeek.bat"`.  The engine adds every routed
+     token to that file after each reply, across restarts (the log says `STRATA_ROUTE_COUNTS: counting ...`).
+  2. Use the model for your usual work for a while, then close the server.
+  3. `.venv\Scripts\python tools\v41\rank_from_routes.py --model <the model's first shard> C:\models\routes-1214.bin`
+     writes `rank-1214-share.bin` in the model folder (`--out` names another place).
+  4. Start as usual: the launcher prints `the rank file built from this PC's routing` and passes it as `--rank`
+     (with the shipped one it prints `the shipped rank file, calibrated on Python coding work`).
+  Count again during other kinds of work and run step 3 again to cover them too.  Not measured: other PCs, other kinds
+  of work, and how many tokens of counting are enough.  `DS41_CHECKPOINT=1017` (or `1214`) overrides the choice.
 - **Unsloth** ([unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)):
   UD-IQ1_S to UD-Q8_K_XL, downloaded as they are into `models\unsloth\` (every file SHA-256-checked).  They carry their
   own Engram tables (IQ4_NL or Q5_K - on UD-IQ1_S as good as DeepSeek's exact ones: 89.3 vs 89.0% -, DeepSeek's

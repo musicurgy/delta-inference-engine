@@ -120,16 +120,25 @@ class OldEngine(unittest.TestCase):
     def test_an_engine_without_the_prompt_margin_is_out_of_date(self):
         # an engine from before --prompt-margin (it has the earlier 0.95 builds' mark) would refuse the option the launcher
         # passes for files with bigger experts: it is replaced like any older engine
-        self.assertEqual(cpu_level.ENGINE_MARK, b"experts in VRAM at start")
+        self.assertEqual(cpu_level.ENGINE_MARK, b"counting routed experts into")
         self.engine(b"dense graph launches/pass " + cpu_level.UTF8_MARK)
         folder, why = cpu_level.pick_build()
         self.assertIsNone(folder)
         self.assertIn("build-ds41-portable is older than this version of the scripts (an update)", why)
 
     def test_the_mark_is_in_the_engine_this_tree_builds(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine", "ds41_generate.cpp"), encoding="utf-8").read()
-        self.assertIn(cpu_level.ENGINE_MARK.decode(), src)   # a string the engine prints, so the compiled exe holds it
+        engine = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine")
+        moe = open(os.path.join(engine, "ds41_moe.cpp"), encoding="utf-8").read()   # linked into ds41_generate
+        self.assertIn(cpu_level.ENGINE_MARK.decode(), moe)   # a string the engine prints, so the compiled exe holds it
+        src = open(os.path.join(engine, "ds41_generate.cpp"), encoding="utf-8").read()
         self.assertIn('"--prompt-margin"', src)
+
+    def test_a_0951_engine_is_replaced_by_the_096_one(self):
+        # 0.95.1's engine cannot read Q1_0 experts (ISTA-DASLab's 1214 IQ1_S): an update replaces it
+        self.engine(b"experts in VRAM at start " + cpu_level.UTF8_MARK)
+        folder, why = cpu_level.pick_build()
+        self.assertIsNone(folder)
+        self.assertIn("older than this version of the scripts (an update)", why)
 
     def test_a_095_engine_is_replaced_by_the_0951_one(self):
         # 0.95's engine has the --prompt-margin line but not the seeded-at-start line: an update replaces it

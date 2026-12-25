@@ -104,8 +104,9 @@ def check_gguf(path: str):
     if meta.get("general.architecture") != "deepseek41":
         return False, f"it is a {meta.get('general.architecture') or 'different'} model, not DeepSeek-V4.1-Flash"
     experts = meta.get("deepseek41.expert_count", meta.get("deepseek41.n_routed_experts"))
-    if experts is not None and experts != 384:
-        return False, f"it has {experts} experts per layer; this engine runs the full 384 (pruned models are not supported)"
+    # an expert-pruned file (ISTA-DASLab's GSQ-RCO Coder: 192 of 384) runs as it is; ds41_local maps the rank file to it
+    if experts is not None and not 6 <= experts <= 384:
+        return False, f"it has {experts} experts per layer; DeepSeek-V4.1-Flash has 384 (a pruned file keeps 6 to 384)"
     return True, ""
 
 
@@ -131,8 +132,29 @@ def custom_models(m: str) -> list:
         return out
     for n in names:
         p = os.path.join(d, n)
+        if n == "huggingface" and os.path.isdir(p):
+            for dp, dn, fn in os.walk(p):
+                dn[:] = sorted(x for x in dn if x != ".cache")
+                for f in sorted(fn):
+                    if not f.lower().endswith(".gguf") or ("-of-" in f and "-00001-of-" not in f):
+                        continue
+                    model = os.path.join(dp, f)
+                    if not os.path.isfile(model + ".strata-ready"):
+                        continue
+                    ok, why = check_gguf(model)
+                    out.append({"id": os.path.relpath(model, m).replace(os.sep, "/"), "name": f, "ok": ok,
+                                "why": why, "needs_default": "-00001-of-" not in f})
+            continue
         if os.path.isdir(p):
             if not os.path.exists(os.path.join(p, "config.json")):
+                # a split model in a folder of its own: its first shard (an Engram file beside it is not a model)
+                try:
+                    inner = sorted(f for f in os.listdir(p) if f.lower().endswith(".gguf") and "-00001-of-" in f)
+                except OSError:
+                    inner = []
+                for f in inner:
+                    ok, why = check_gguf(os.path.join(p, f))
+                    out.append({"id": f"{CUSTOM}/{n}/{f}", "name": f, "ok": ok, "why": why, "needs_default": False})
                 continue
             ok, why = check_exl3(p)
             out.append({"id": f"{CUSTOM}/{n}", "name": n, "ok": ok, "why": why, "needs_default": True})
@@ -140,6 +162,20 @@ def custom_models(m: str) -> list:
             ok, why = check_gguf(p)
             out.append({"id": f"{CUSTOM}/{n}", "name": n, "ok": ok, "why": why, "needs_default": "-00001-of-" not in n})
     return out
+
+
+def custom_default_present(m, model_id, fallback=None):
+    """Whether the chosen custom model's checkpoint has its ds4 Q2 GGUF installed."""
+    cid = P.ckpt.which(os.path.join(m, model_id))[0]
+    if not cid:
+        return bool(fallback)
+    if cid == P.CK.get("id") and fallback:
+        return True
+    try:
+        name = (P.ckpt.row(cid).get("models", {}).get("ds4_q2") or {}).get("file")
+    except P.ckpt.TableError:
+        return False
+    return bool(name and os.path.isfile(os.path.join(m, name)))
 
 
 def _speed(tps: str, ram) -> str:
@@ -186,13 +222,18 @@ def catalog(m=None) -> dict:
         p = P.exl3_ready(m, d)
         if p:
             add(p, name, gb, tps, agr, True, False, True)
+    for k, b in P.SPLIT.items():   # downloaded with Choose Model.bat or the first start; they carry their own Engram
+        p = P.split_ready(m, k)
+        if p:
+            add(p, b["name"], round(b["gb"]) if b["gb"] else None, "-", b["agreement"], True)
     custom = custom_models(m)
     for c in custom:
         if c["ok"]:
             rows.append({"id": c["id"], "name": c["name"] + " (your own)", "gb": None, "speed": "", "agreement": "", "installed": True,
                          "current": c["id"] == now, "recommended": False,
                          "modes": {k: "" for k in MODES}, "default_mode": default_mode(c["id"], ram),
-                         "blocked": "needs the ds4 Q2 GGUF installed" if c["needs_default"] and not base else ""})
+                         "blocked": "needs the ds4 Q2 GGUF installed" if c["needs_default"] and
+                                    not custom_default_present(m, c["id"], base) else ""})
     s = load_settings()
     gpus = list_gpus()
     return {"ram_gb": ram, "models": rows, "refused": [c for c in custom if not c["ok"]], "custom_folder": os.path.join(m, CUSTOM),

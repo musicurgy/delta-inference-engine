@@ -316,6 +316,95 @@ def arena_gib():
     return max(16.0, min(ARENA_CAP_GIB, int(total_ram_gib() - reserve)))
 
 
+FULL_EXPERTS = 384   # DeepSeek-V4.1-Flash's routed experts a layer
+
+
+def kept_experts_file(model, env=os.environ):
+    """An expert-pruned release's map of kept experts (ISTA-DASLab's expert-selection/*.kept-experts.json), or None:
+    DS41_KEPT_EXPERTS, else one beside the model, in its parent folder or an expert-selection/ folder there - the one
+    whose name starts like the model's when there are several."""
+    if env.get("DS41_KEPT_EXPERTS"):
+        return env["DS41_KEPT_EXPERTS"]
+    d = os.path.dirname(os.path.abspath(model))
+    found = []
+    for folder in (d, os.path.join(d, "expert-selection"), os.path.dirname(d), os.path.join(os.path.dirname(d), "expert-selection")):
+        try:
+            found += [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.endswith("kept-experts.json")]
+        except OSError:
+            pass
+    stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$|\.gguf$", "", os.path.basename(model))
+    named = [f for f in found if stem.startswith(os.path.basename(f)[:-len(".kept-experts.json")])]
+    return named[0] if named else found[0] if len(set(found)) == 1 else None
+
+
+def pruned_rank(model, rank, env=os.environ):
+    """(rank file, line or None): for an expert-pruned model (fewer than 384 experts a layer: a GSQ-RCO Coder keeps 192)
+    the rank file - (layer, expert) int32 pairs, hottest first, in the full model's expert ids - written again in the
+    model's own ids through its kept-experts map (expert j of layer L is kept_experts[L][j] of the full model), dropping
+    the experts it does not have.  Without a usable map the file lists the model's experts in file order, as the engine
+    does without --rank: a full-model rank would name the wrong experts.  A full model: the rank file as it is."""
+    import array
+    import gguf_head
+    try:
+        meta, _ = gguf_head.read_header(model)
+    except (OSError, ValueError, KeyError, UnicodeError, MemoryError):
+        return rank, None   # unreadable here: the engine reports the file
+    arch = meta.get("general.architecture") or "deepseek41"
+    ne = meta.get(f"{arch}.expert_count", meta.get(f"{arch}.n_routed_experts"))
+    nl = meta.get(f"{arch}.block_count")
+    if not isinstance(ne, int) or not isinstance(nl, int) or ne >= FULL_EXPERTS or ne < 1 or nl < 1:
+        return rank, None
+    name = os.path.basename(model)
+    out = re.sub(r"-\d{5}-of-\d{5}\.gguf$|\.gguf$", "", os.path.join(os.path.dirname(os.path.abspath(model)), name)) + ".rank.bin"
+    pos, why = None, "no kept-experts.json beside it (DS41_KEPT_EXPERTS names one)"
+    kf = kept_experts_file(model, env)
+    if kf:
+        try:
+            with open(kf, encoding="utf-8") as f:
+                k = json.load(f)
+            k = k.get("kept_experts", k) if isinstance(k, dict) else k
+            rows = {int(l): v for l, v in (k.items() if isinstance(k, dict) else enumerate(k))}
+            if len(rows) == nl and all(0 <= l < nl and len(v) == ne and len(set(v)) == ne and
+                                       all(isinstance(x, int) and 0 <= x < FULL_EXPERTS for x in v) for l, v in rows.items()):
+                pos = {l: {x: j for j, x in enumerate(v)} for l, v in rows.items()}
+            else:
+                why = f"{os.path.basename(kf)} does not list {ne} experts for each of the {nl} layers"
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            why = f"{os.path.basename(kf)} is unreadable ({e})"
+    pairs = array.array("i")
+    if pos is not None and rank and os.path.exists(rank):
+        src = array.array("i")
+        with open(rank, "rb") as f:
+            src.frombytes(f.read())
+        if sys.byteorder != "little":
+            src.byteswap()
+        seen = set()
+        for i in range(0, len(src) - 1, 2):
+            l, e = src[i], src[i + 1]
+            j = pos.get(l, {}).get(e)
+            if j is not None and (l, j) not in seen:
+                seen.add((l, j))
+                pairs.extend((l, j))
+        line = (f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer: the rank file mapped to its experts with "
+                f"{os.path.basename(kf)} ({len(seen)} of {len(src) // 2} ranked experts kept)")
+    else:
+        for l in range(nl):
+            for e in range(ne):
+                pairs.extend((l, e))
+        line = (f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer, {why}: its experts are ranked in file "
+                f"order (the full model's rank file would name the wrong experts)" if pos is None else
+                f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer; no rank file: its experts are ranked in file order")
+    if sys.byteorder != "little":
+        pairs.byteswap()
+    try:
+        with open(out + ".tmp", "wb") as f:
+            f.write(pairs.tobytes())
+        os.replace(out + ".tmp", out)
+    except OSError as e:
+        return rank, f"ds41_local: {name} keeps {ne} of {FULL_EXPERTS} experts a layer, but {out} cannot be written ({e})"
+    return out, line + f" -> {os.path.basename(out)}"
+
+
 def expand(cfg):
     """The config with this machine's paths and arena size (a new dict; IN is not changed)."""
     os.environ.setdefault("XO_ROOT", ROOT.replace("\\", "/"))
@@ -325,8 +414,19 @@ def expand(cfg):
     full = m + "/" + Q2_FILE if Q2_FILE else ""
     old = not os.path.exists(full) and bool(SLIM_FILE) and os.path.exists(m + "/" + SLIM_FILE) and \
         os.path.exists(m + "/" + _DE.get("engram_dir", "engram") + "/model-00048-of-00048.safetensors")
-    # the config's ${DS41_RANK}: the checkpoint's own rank file ("" when it has none)
-    os.environ.setdefault("DS41_RANK", (os.environ["XO_ROOT"] + "/" + _DE["rank"]) if _DE.get("rank") else "")
+    # the config's ${DS41_RANK}: one built on this PC from its own work (tools/v41/rank_from_routes.py) first, else the
+    # checkpoint's shipped rank file, else ""
+    if "DS41_RANK" not in os.environ:
+        built = f"{m}/rank-{CK['id']}-share.bin"
+        if os.path.exists(built):
+            os.environ["DS41_RANK"] = built
+            print(f"ds41_local: checkpoint {CK['id']}: the rank file built from this PC's routing ({os.path.basename(built)})")
+        elif _DE.get("rank"):
+            os.environ["DS41_RANK"] = os.environ["XO_ROOT"] + "/" + _DE["rank"]
+            if _DE.get("rank_note"):
+                print(f"ds41_local: checkpoint {CK['id']}: the shipped rank file, {_DE['rank_note']}")
+        else:
+            os.environ["DS41_RANK"] = ""
     # model-choice.txt (Choose Model.bat, pick_model.py): another model to load - a file in the model folder or a full
     # path.  DS41_GGUF in the environment wins over it.
     if "DS41_GGUF" not in os.environ:
@@ -355,28 +455,36 @@ def expand(cfg):
         # on another drive).  A GSQ build has none: the ds4 Q2 GGUF's (or an old install's shards).
         g = os.environ["DS41_GGUF"]
         own = "-00001-of-" in os.path.basename(g)
+        src = g   # the GGUF that holds the tables: the model, or a separate Engram file beside it
         t = None
         if own:
-            # the engine's Engram row reader handles Q5_K (13), IQ4_NL (20) and MXFP8 (43) tables - Unsloth's Dynamic
+            # the engine's Engram row reader handles Q2_K (10), Q3_K (11), Q5_K (13), IQ4_NL (20) and MXFP8 (43) tables - Unsloth's Dynamic
             # V3.1 UD-IQ2_XXS / UD-Q2_K_XL (rev 60ad3651) store theirs as Q5_K: their own tables, measured as good as the
-            # default's exact FP8 ones (93.14 vs 92.94% top-1, the same speed).  Any other type takes the default's FP8
+            # default's exact FP8 ones (93.14 vs 92.94% top-1, the same speed); 1214 "-Engram-Q3_K" /
+            # "-Engram-Q2_K" GSQ-RCO builds as Q3_K / Q2_K.  Any other type takes the default's FP8
             # tables - the default model must be installed then
+            import gguf_head
             try:
-                import gguf_head
-                tt = gguf_head.tensor_types(g)   # the tables: per_layer_token_embd (Xolotl's name) or blk.N.engram_kv (llama.cpp's)
-                t = tt.get("per_layer_token_embd.weight")
-                if t is None:
-                    t = next((v for k, v in tt.items() if k.endswith(".engram_kv.weight")), None)
+                t = gguf_head.engram_table_type(gguf_head.tensor_types(g))
+                if t is None:   # ISTA-DASLab's 1214 builds: the tables in a separate Engram GGUF (llama.cpp's --ple)
+                    found = gguf_head.engram_file_for(g)
+                    if found:
+                        src, t = found[0].replace("\\", "/"), found[1]
+                        print(f"ds41_local: {os.path.basename(g)} has no Engram tables in its shards: reading them from "
+                              f"{os.path.basename(src)}")
+                    else:
+                        print(f"ds41_local: {os.path.basename(g)} has no Engram tables in its shards and no *Engram*.gguf "
+                              "beside it: put the release's Engram GGUF in the model's folder")
             except Exception as e:   # unreadable header: let the engine decide
                 print(f"ds41_local: could not read {os.path.basename(g)}'s header ({e}); trying its own Engram tables")
                 t = 20
             if t == 43:   # id 43 is also mainline ggml's F8_E4M3 (one byte a value): the engine reads only MXFP8 under it
                 try:
-                    if gguf_head.type43_layout(g, "per_layer_token_embd.weight") == "f8_e4m3":
+                    if gguf_head.type43_layout(src, "per_layer_token_embd.weight") == "f8_e4m3":
                         t = "F8_E4M3 (type 43, one byte a value)"
                 except Exception:   # unreadable: as before, the engine decides
                     pass
-            if t is not None and t not in (13, 20, 43):
+            if t is not None and t not in gguf_head.ENGRAM_TABLE_TYPES:
                 alt = m + "/" + _DE.get("engram_dir", "engram") if old else full
                 if os.path.exists(alt):
                     print(f"ds41_local: {os.path.basename(g)} stores its Engram tables as "
@@ -386,7 +494,7 @@ def expand(cfg):
                     sys.exit(f"ds41_local: {os.path.basename(g)} stores its Engram tables as "
                              f"{gguf_head.GGML_TYPE_NAMES.get(t, t)}, which this build cannot read, and the default model "
                              f"(its Engram tables) is not in {m}.  Install the default with Start DeepSeek.bat first.")
-        os.environ["DS41_ENGRAM"] = g if own else m + "/" + _DE.get("engram_dir", "engram") if old else full
+        os.environ["DS41_ENGRAM"] = src if own else m + "/" + _DE.get("engram_dir", "engram") if old else full
         if own and t != 43:   # the Engram hot set holds FP8 rows: a file with other tables would only log "SKIPPED"
             ENGINE_ENV["STRATA_ENGRAM_HOT"] = "0"   # "0" = no hot set (ds41_engram.cpp)
     # ${DS41_BUILD}: the first build this CPU can run - this PC's own (build-ds41.bat), the portable one (AVX2), the one
@@ -414,11 +522,19 @@ def expand(cfg):
     if out.get("log"):   # the server opens it for appending; a fresh clone has no logs/ folder
         os.makedirs(os.path.dirname(os.path.abspath(out["log"])), exist_ok=True)
     a = out.get("args", [])
-    if "--rank" in a[:-1] and not a[a.index("--rank") + 1].strip():   # a checkpoint without a rank file yet
+    if "--rank" in a[:-1] and "-m" in a[:-1]:   # an expert-pruned model (a Coder): rank in its own expert ids
+        i = a.index("--rank") + 1
+        a[i], line = pruned_rank(a[a.index("-m") + 1], a[i])
+        if line:
+            print(line)
+    if "--rank" in a[:-1] and not a[a.index("--rank") + 1].strip():   # a checkpoint without a measured rank file
         i = a.index("--rank")
         del a[i:i + 2]
         print(f"ds41_local: checkpoint {CK['id']} has no rank file yet (data/ds41/checkpoints.json): the engine starts "
-              "without --rank")
+              "without --rank, its RAM arena and VRAM cache filled layer by layer - SLOW.\n"
+              "ds41_local: IMPORTANT - build a rank file from your own work (one PC: ~5 -> 22 tok/s on hard coding "
+              "tasks): set STRATA_ROUTE_COUNTS to a file, start, use the model, then run "
+              "tools/v41/rank_from_routes.py (docs/delta/MODELS.md)")
     for i, x in enumerate(a[:-1]):
         if x == "--arena-gib" and a[i + 1] == "auto":
             a[i + 1] = f"{arena_gib():g}"
@@ -858,18 +974,30 @@ def model_names(path):
     """(model id, display name) for the model file the engine loads"""
     b = os.path.basename(path)
     low = b.lower()
+    checkpoint = "1214" if "1214" in low else "1017"
     if low and low in (Q2_FILE.lower(), SLIM_FILE.lower()):
         tag, label = "ds4-q2", "ds4 Q2"
-    elif low.startswith("ds41-gsq-") and low.endswith(".gguf"):          # a GSQ build: ds41-gsq-iq2_xs.gguf
-        tag = "gsq-" + low[len("ds41-gsq-"):-len(".gguf")]
+    elif re.search(r"coder", low):
+        checkpoint = "1214" if "1214" in low else "1017"
+        quant = re.search(r"IQ[0-9]+_[A-Z0-9]+|IQ[0-9]+_[A-Z0-9]+[A-Z0-9_-]*", b, re.I)
+        quant_label = quant.group(0).upper() if quant else "pruned"
+        tag = f"{checkpoint}-gsq-rco-coder-{quant_label.lower()}"
+        label = f"{checkpoint} GSQ-RCO Coder {quant_label}"
+    elif low.startswith("ds41-gsq-") and low.endswith(".gguf"):
+        tag = "gsq-" + low[len("ds41-gsq-"): -len(".gguf")]
         label = "GSQ " + tag[4:].upper()
-    elif re.search(r"UD-[A-Z0-9_]+", b):                                  # Unsloth: ...-UD-IQ1_S-00001-of-00005.gguf
+    elif re.search(r"UD-[A-Z0-9_]+", b):
         q = re.search(r"UD-[A-Z0-9_]+", b).group(0)
         tag, label = q.lower(), "Unsloth " + q
-    else:                                                                 # any other GGUF: its own name
+    else:
         stem = re.sub(r"-\d{5}-of-\d{5}$", "", b[:-5] if low.endswith(".gguf") else b)
-        tag, label = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-"), stem
-    return f"{ID_PREFIX}-{tag}", f"DeepSeek V4.1 Flash · {label}"
+        tag = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-")
+        label = stem
+        if "1214" in low:
+            tag = "1214-" + tag
+            label = "1214 " + stem
+    prefix = "deepseek-v4.1-flash-1214" if checkpoint == "1214" else ID_PREFIX
+    return f"{prefix}-{tag}", f"DeepSeek V4.1 Flash · {label}"
 
 
 def derived_in_use(cfg):
@@ -1006,6 +1134,61 @@ def model_state(cfg, out_path):
         pass
 
 
+def preserve_existing_config(base, existing):
+    """Merge an existing generated config over the source template.
+
+    Existing top-level settings and MCP blocks are user state.  Engine model files remain owned by
+    model-choice.txt/checkpoint resolution, so dynamic arguments are taken from the template.
+    """
+    if not isinstance(existing, dict):
+        return base
+
+    existing = dict(existing)
+    # model_name/display_name describe the loaded model and are regenerated from model-choice.txt.
+    # Preserving them here makes the GUI keep reporting the previous model.
+    existing.pop("model_name", None)
+    existing.pop("display_name", None)
+
+    base = dict(base)
+    if base.get("model_name") == DEFAULT_NAME:
+        base.pop("model_name", None)
+    base.pop("display_name", None)
+
+    def deep(dst, src):
+        out = dict(dst)
+        for key, value in src.items():
+            if isinstance(value, dict) and isinstance(out.get(key), dict):
+                out[key] = deep(out[key], value)
+            else:
+                out[key] = value
+        return out
+
+    out = deep(base, existing)
+
+    # Preserve explicit engine options from an existing generated config, without replacing arguments
+    # that select a model or Engram supplied by the current model choice.
+    dynamic = {"-m", "--engram", "--rank", "--exl3"}
+    old = existing.get("args")
+    new = base.get("args")
+    if isinstance(old, list) and isinstance(new, list):
+        dynamic |= {new[i] for i in range(len(new) - 1) if str(new[i + 1]).strip().lower() == "auto"}   # computed each start
+        merged = list(new)
+        for i, option in enumerate(old[:-1]):
+            if option in dynamic or i + 1 >= len(old):
+                continue
+            if option.startswith("-"):
+                value = old[i + 1]
+                if option in new[:-1]:
+                    j = new.index(option)
+                    if j + 1 < len(new):
+                        k = merged.index(option)
+                        merged[k + 1] = value
+                elif option not in merged:
+                    merged.extend([option, value])
+        out["args"] = merged
+    return out
+
+
 def main():
     if sys.argv[1:] == ["--vision-setup"]:   # first-start.bat, setup-ds41-models.bat: "<plan> <torch>"
         print(vision_plan())
@@ -1017,6 +1200,25 @@ def main():
             raw = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f"ds41_local: cannot read {sys.argv[1]}: {e}")
+    own_model_name = raw.get("model_name") if isinstance(raw.get("model_name"), str) else ""
+    own_model_name = own_model_name if own_model_name and own_model_name != DEFAULT_NAME else ""
+    try:
+        with open(sys.argv[2], encoding="utf-8-sig") as f:
+            existing = json.load(f)
+        old_args = existing.get("args") if isinstance(existing, dict) else None
+        tmpl = raw.get("args") if isinstance(raw.get("args"), list) else []
+        auto_arena = "--arena-gib" in tmpl[:-1] and str(tmpl[tmpl.index("--arena-gib") + 1]).strip().lower() == "auto"
+        if isinstance(old_args, list) and "--arena-gib" in old_args[:-1] and not auto_arena:
+            i = old_args.index("--arena-gib")
+            value = str(old_args[i + 1]).strip()
+            try:
+                if float(value) > 0:
+                    os.environ["DS41_ARENA_GIB"] = value
+            except (TypeError, ValueError):
+                pass
+        raw = preserve_existing_config(raw, existing)
+    except (OSError, ValueError):
+        pass
     cfg = expand(raw)
     page_access(cfg, page_settings())
     args = cfg.get("args", [])
@@ -1027,9 +1229,8 @@ def main():
             bpw = b.group(1) if b else ""
             mid = f"{ID_PREFIX}-exl3-{bpw}bpw" if bpw else f"{ID_PREFIX}-exl3"
             shown = f"DeepSeek V4.1 Flash · EXL3 {bpw} bpw".replace("  ", " ")
-        if cfg.get("model_name", DEFAULT_NAME) == DEFAULT_NAME:
-            cfg["model_name"] = mid
-        cfg.setdefault("display_name", shown)
+        cfg["model_name"] = mid
+        cfg["display_name"] = shown
     checkpoint_report(cfg)
     os.makedirs(os.path.dirname(os.path.abspath(sys.argv[2])), exist_ok=True)
     model_state(cfg, sys.argv[2])

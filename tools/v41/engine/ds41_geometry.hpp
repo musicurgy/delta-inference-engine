@@ -235,7 +235,7 @@ constexpr uint32_t FP8_43 = 43;
 }
 
 /// Whether this engine knows GGUF type id `t` (has its block layout): ggml's types up to Q2_0 (42) that have one here,
-/// type 43 (above) and PTQ1_0 (143).  Not known: Q8_K / F64 / TQ1_0 / TQ2_0 / Q1_0 and every id past 143 - ik_llama's
+/// type 43 (above) and PTQ1_0 (143).  Not known: Q8_K / F64 / TQ1_0 / TQ2_0 and every id past 143 - ik_llama's
 /// IQK and trellis types sit at 144+ (an Agention file stores its trellis rows as ik's 144-149), so such a file is
 /// refused by name instead of read with a wrong block size.
 inline bool ds41_type_known(uint32_t t) {
@@ -731,7 +731,9 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
         add(b + "attn_q_a_norm.weight", { RQ }, ty::F32);
         add(b + "attn_kv.weight", { D, DH }, ty::Q8_0);
         add(b + "attn_kv_a_norm.weight", { DH }, ty::F32);
-        if (lc && !ml) add(b + "attn_output_a.weight", { NH * DH / OG, OL, OG }, ANY);   // the same bytes, 3-D (#30817)
+        const TensorInfo * oa3 = ml ? m.find(b + "attn_output_a.weight") : nullptr;   // (ISTA's 1214: mainline, 3-D)
+        if (lc && (!ml || (oa3 && oa3->shape.size() == 3)))
+            add(b + "attn_output_a.weight", { NH * DH / OG, OL, OG }, ANY);   // the same bytes, 3-D (#30817)
         else add(b + "attn_output_a.weight", { NH * DH / OG, OG * OL }, ty::Q8_0);
         add(b + "attn_output_b.weight", { OG * OL, D }, ty::Q8_0);
         if (G.is_kv_source(l)) {
@@ -809,11 +811,12 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
             }
         }
     }
-    if (ml) {   // the Engram tables, layer after layer (read by Ds41Engram from --engram)
+    if (ml && m.find("per_layer_token_embd.weight")) {   // the Engram tables, layer after layer (read by Ds41Engram from --engram)
+        // absent: a separate Engram GGUF (ISTA-DASLab's 1214 releases, llama.cpp's --ple), given as --engram
         uint64_t rows = 0;
         for (int64_t r : G.engram_rows) rows += (uint64_t) r;
         add("per_layer_token_embd.weight", { (uint64_t) G.engram_dim, rows }, ANY);
-    } else if (lc) {   // the Engram hash arrays (read by ds41_read_geometry_llamacpp)
+    } else if (lc && !ml) {   // the Engram hash arrays (read by ds41_read_geometry_llamacpp)
         const uint64_t NEL = (uint64_t) G.engram_layers.size(), NG = (uint64_t) G.engram_ngram;
         const uint64_t NB = (NG - 1) * (uint64_t) G.engram_heads;
         add("engram_token_map.weight", { (uint64_t) G.vocab }, ANY);

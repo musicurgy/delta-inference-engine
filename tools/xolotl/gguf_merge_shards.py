@@ -1,8 +1,8 @@
 """Merge llama.cpp-style GGUF split shards (<name>-0000N-of-0000M.gguf) into ONE GGUF file, byte for byte.
 
-The DeepSeek-V4.1 engine's expert tier reads a single-file GGUF (Ds41FileBlobs), while some publishers ship splits
-(e.g. lxe/DeepSeek-V4.1-Flash-1017-dsx-2bit). llama.cpp's gguf-split --merge needs every tensor type's block size,
-and these files carry Strata's own expert types (PTQ1_0 = 143, Q2_0 maps). This tool never decodes a type: each
+The DeepSeek-V4.1 engine's expert tier reads split GGUFs as they are (Ds41FileBlobs opens every shard); a single file is
+only needed for the blob mirror (STRATA_BLOB_MIRROR). llama.cpp's gguf-split --merge needs every tensor type's block size,
+and some splits (e.g. lxe/DeepSeek-V4.1-Flash-1017-dsx-2bit) carry Strata's own expert types (PTQ1_0 = 143, Q2_0 maps). This tool never decodes a type: each
 tensor's byte length comes from the shard layout itself (the next tensor's offset, or the end of the shard), so the
 tensor data is copied exactly. Metadata comes from shard 1 minus the split.* keys; every tensor is re-placed at
 general.alignment. Writes <out>.partial and renames it when done, then spot-checks tensors against the shards.

@@ -247,6 +247,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 17;
         return true;
+    case 41:   // Q1_0: fp16 d + 16 bytes of sign bits (ISTA-DASLab's 1214 GSQ-RCO IQ1_S routed experts)
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
@@ -569,10 +573,10 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
 public:
-    explicit GgufModel(const std::vector<std::string>& paths) {
+    explicit GgufModel(const std::vector<std::string>& paths, bool check_split = true) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
-        validate_split();
+        if (check_split) validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
@@ -584,6 +588,8 @@ public:
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    /// One file on its own, its split keys ignored (ISTA-DASLab's separate Engram GGUF says "shard 1 of 6").
+    static GgufModel open_alone(const std::string& path) { return GgufModel({path}, false); }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }

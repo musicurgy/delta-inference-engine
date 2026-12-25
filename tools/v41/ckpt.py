@@ -3,7 +3,8 @@
 
 Every entry point reads its checkpoint's file names from here: the launcher (Start DeepSeek.bat, ds41_local.py), the
 model menu (pick_model.py), setup (setup-ds41-models.bat, first-start.bat, setup_space.py) and the converters
-(v41_sidecar.py, extract_engram.py).  DS41_CHECKPOINT=<id> selects a row; otherwise the table's "default".
+(v41_sidecar.py, extract_engram.py).  DS41_CHECKPOINT=<id> selects a row; otherwise the row of the model the launcher
+will load (DS41_GGUF, else model-choice.txt: by its stamp, name or GGUF metadata), else the table's "default".
 
 Derived files (drafter, rank, KEEP counts, vision, Engram tables / hot set, tokenizer export) carry a stamp beside them:
 <file>.ckpt.json (for a folder: <folder>/ckpt.json) = {"checkpoint", "fingerprint", "role", ...}.  The bytes of the file
@@ -64,10 +65,40 @@ def load(path: str | None = None) -> dict:
     return t
 
 
-def active_id(table: dict | None = None, env=None) -> str:
-    t = table or load()
+def chosen_model(env=None, choice: str | None = None) -> str | None:
+    """The model file the launcher will load (ds41_local.py's rule): DS41_GGUF, else the one model-choice.txt names (a
+    path in the model folder - DS41_MODELS, default models/ here - or a full path), when it is there; else None."""
     env = os.environ if env is None else env
-    cid = (env.get("DS41_CHECKPOINT") or "").strip() or t["default"]
+    if env.get("DS41_GGUF"):
+        return env["DS41_GGUF"] if os.path.exists(env["DS41_GGUF"]) else None
+    try:
+        with open(choice or os.path.join(ROOT, "model-choice.txt"), encoding="utf-8-sig") as f:
+            pick = f.readline().strip().strip('"')
+    except OSError:
+        return None
+    if not pick:
+        return None
+    models = env.get("DS41_MODELS") or os.path.join(ROOT, "models")
+    p = pick if os.path.isabs(pick) else os.path.join(models, pick)
+    return p if os.path.exists(p) else None
+
+
+def chosen_checkpoint(table: dict | None = None, env=None, choice: str | None = None) -> str | None:
+    """The row of the model the launcher will load (chosen_model), or None when there is none or no row claims it."""
+    t = table or load()
+    p = chosen_model(env, choice)
+    cid = which(p, t)[0] if p else None
+    return cid if cid in t["checkpoints"] else None
+
+
+def active_id(table: dict | None = None, env=None, follow_model: bool | None = None) -> str:
+    """DS41_CHECKPOINT, else the chosen model's row (follow_model; default: only when reading this process's own
+    environment, env None), else the default.  A 1214 model then starts with 1214's drafter, vision tower and tokenizer
+    export, never 1017's."""
+    t = table or load()
+    follow = (env is None) if follow_model is None else follow_model
+    env = os.environ if env is None else env
+    cid = (env.get("DS41_CHECKPOINT") or "").strip() or (chosen_checkpoint(t, env) if follow else None) or t["default"]
     if cid not in t["checkpoints"]:
         raise TableError(f"DS41_CHECKPOINT={cid!r} is not in the checkpoint table ({', '.join(t['checkpoints'])})")
     return cid
@@ -343,6 +374,7 @@ def bat_vars(cid: str | None = None, table: dict | None = None) -> dict:
         "CK_DRAFT_IMX": de.get("drafter") or "", "CK_KEEP": de.get("keep") or "",
         "CK_VISION": de.get("vision") or "", "CK_VISION_REPO": de.get("vision_repo") or "",
         "CK_TOKENIZER": de.get("tokenizer_dir") or "tokenizer",
+        "CK_ENGRAM_HOT": de.get("engram_hot") or "",
         # the drafter's importance matrix (a path in the repository; setup also looks for its file name beside the
         # engine build): "" = none for this checkpoint, the drafter's experts are requantised uniformly
         "CK_IMATRIX": (de.get("drafter_imatrix") or "").replace("/", "\\"),

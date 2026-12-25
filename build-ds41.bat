@@ -15,6 +15,9 @@ rem   (the CPU level it needs); the launcher picks a build this CPU can run (too
 rem Needs: Visual Studio 2019 or 2022 with "Desktop development with C++", the CUDA Toolkit (13.0 tested; it sets
 rem CUDA_PATH), Git, and .venv (README.md, step 2: it brings cmake and ninja).  Re-run to rebuild only what changed.
 setlocal
+rem MSVC (cl) builds this: a CC / CXX left in the environment would be taken by CMake as the compiler
+set "CC="
+set "CXX="
 set "ROOT=%~dp0"
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto novs

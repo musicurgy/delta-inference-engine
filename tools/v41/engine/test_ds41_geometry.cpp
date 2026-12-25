@@ -134,9 +134,9 @@ static int selftest() {
         fails += !ok;
     };
     bool known = true, unknown = true;
-    for (uint32_t t : { 0u, 1u, 2u, 8u, 12u, 13u, 14u, 16u, 20u, 24u, 26u, 27u, 29u, 30u, 39u, 40u, 42u, 43u, 143u })
+    for (uint32_t t : { 0u, 1u, 2u, 8u, 12u, 13u, 14u, 16u, 20u, 24u, 26u, 27u, 29u, 30u, 39u, 40u, 41u, 42u, 43u, 143u })
         known = known && ds41_type_known(t);
-    for (uint32_t t : { 4u, 15u, 28u, 34u, 35u, 41u, 44u, 100u, 142u, 144u, 145u, 149u, 168u, 1000u })
+    for (uint32_t t : { 4u, 15u, 28u, 34u, 35u, 44u, 100u, 142u, 144u, 145u, 149u, 168u, 1000u })
         unknown = unknown && !ds41_type_known(t);
     check("type table: ggml types up to 42, 43 and PTQ1_0 143 known", known);
     check("type table: 44..142, ik_llama's 144+ and unlaid ggml ids unknown", unknown);
@@ -196,8 +196,10 @@ int main(int argc, char ** argv) {
     check("geometry", e.empty(), e);
     if (!e.empty()) return 1;
     print_geometry(G);
-    check("V4.1 shape", G.n_embd == 5120 && G.n_layer == 40 && G.n_expert == 384 && G.n_used == 6 && G.n_ff == 2304 &&
-                        G.r_q == 1280 && G.d_head == 512 && G.idx_heads == 32 && G.idx_dim == 128 && G.hc == 4);
+    // (an expert-pruned file - a GSQ-RCO Coder keeps 192 of the 384 - has fewer experts, the same everything else)
+    check("V4.1 shape", G.n_embd == 5120 && G.n_layer == 40 && G.n_expert >= G.n_used && G.n_expert <= 384 && G.n_used == 6 &&
+                        G.n_ff == 2304 && G.r_q == 1280 && G.d_head == 512 && G.idx_heads == 32 && G.idx_dim == 128 && G.hc == 4,
+          G.n_expert < 384 ? std::to_string(G.n_expert) + " of 384 experts a layer (expert-pruned)" : std::string());
     uint32_t mx = 0;
     for (uint32_t v : G.engram_token_map) mx = std::max(mx, v);
     check("engram token map within compressed vocab", (int64_t) mx < G.engram_cvocab && mx + 1 == (uint32_t) G.engram_cvocab);

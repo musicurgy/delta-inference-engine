@@ -33,6 +33,17 @@ The 1-bit files run at route bias 0.10 below 110 GB of RAM (the launcher sets it
   longer on small PCs, because the experts that do not fit are read from the SSD as they are needed.
 - Below 56 GB of RAM it will probably not start.
 
+## A 1214 model: build its rank file first
+
+A rank file decides which experts start in the VRAM expert cache and the RAM arena; without one both are filled
+layer by layer, and most experts a token needs are read over PCIe or from the SSD.  **For a 1214 model it is the most
+important speed step**: measured on one user's PC (2026-12-24: ISTA-DASLab's 1214 GSQ-RCO IQ1_S, 96 GB of RAM,
+`--arena-gib 48`), a rank file built from that user's Python coding sessions took writing from ~5 tok/s to an average
+of 22 tok/s on hard coding tasks and the VRAM hit rate from ~10% to ~75%.  That file now ships as 1214's default.  It
+is calibrated on coding: for other work, build your own (counting with `STRATA_ROUTE_COUNTS`, then
+`tools\v41\rank_from_routes.py`, in [MODELS.md](MODELS.md#other-quants-unsloth-ista-daslabs-gsq-rco-exl3)) - it takes
+precedence over the shipped one.
+
 Measured with 0.93 on the 192 GB PC (0.95 reads a 32K prompt 19-43% faster, depending on RAM): a new 6k-token prompt takes about 15 s and a 25k-token prompt about 41 s (UD-IQ2_XXS). Writing is fastest on
 maths and code (~48 and ~45 tok/s) and ~35 tok/s on plain prose; counting the prompt and the thinking, a client sees
 ~38 tok/s.

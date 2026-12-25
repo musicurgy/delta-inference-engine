@@ -41,8 +41,6 @@ rem STRATA_D3_DMA_STREAM above).  set STRATA_D3_DMA_EARLY=0 before starting turn
 if not defined STRATA_D3_DMA_EARLY set STRATA_D3_DMA_EARLY=1
 set STRATA_PRED_ROUTER=q8_0
 set "DS41_MODELS_W=%DS41_MODELS:/=\%"
-set STRATA_ENGRAM_HOT=
-if exist "%DS41_MODELS_W%\engram-hot-2g.bin" set "STRATA_ENGRAM_HOT=%DS41_MODELS%/engram-hot-2g.bin"
 set STRATA_POOL_TASKS=256
 set STRATA_ENGRAM_ASYNC=1
 rem Engram rows: 1 = unbuffered reads of DeepSeek's safetensors tables (engram/); tables inside a GGUF (the full
@@ -74,14 +72,18 @@ rem the prompt batch width stays the config's 16384.  EXPERIMENTAL, not checked 
 rem than 16384 may change the text written (STRATA_PROMPT_SWEEP_PB=N raises it with some experts on the SSD;
 rem DS41_PROMPT_BATCH=N sets it on any PC; the engine takes only what fits the free VRAM).
 rem the checkpoint's file names (data\ds41\checkpoints.json, its "default" row unless DS41_CHECKPOINT names another):
-rem the drafter files and the drafter's expert counts below.  The defaults here are 1017's, kept if the table cannot
-rem be read.  ds41_local.py warns when a file in use was built from another checkpoint than the model.
+rem the drafter files, the drafter's expert counts and the Engram hot set below.  The checkpoint follows the chosen
+rem model (a 1214 model gets 1214's files).  The defaults here are 1017's, kept if the table cannot be read.
+rem ds41_local.py warns when a file in use was built from another checkpoint than the model.
 set "CK_DRAFT_SRC=V41-1017-MTP.gguf"
 set "CK_DRAFT_UNI=V41-1017-MTP-iq2xxs.gguf"
 set "CK_DRAFT_IMX=V41-1017-MTP-iq2xxs-imx.gguf"
 set "CK_KEEP=tools/v41/serve/dspark_expert_counts_1017.txt"
 set "CK_IMATRIX=tools\v41\serve\drafter-imatrix.bin"
+set "CK_ENGRAM_HOT=engram-hot-2g.bin"
 for /f "usebackq tokens=1,* delims==" %%a in (`".venv\Scripts\python.exe" tools\v41\ckpt.py bat`) do set "%%a=%%b"
+set STRATA_ENGRAM_HOT=
+if defined CK_ENGRAM_HOT if exist "%DS41_MODELS_W%\%CK_ENGRAM_HOT%" set "STRATA_ENGRAM_HOT=%DS41_MODELS%/%CK_ENGRAM_HOT%"
 rem the drafter: 0.94's (experts shrunk with the drafter's importance matrix: +0.6% drafts accepted) first, else 0.93's
 set STRATA_SERVE_DSPARK=
 if defined CK_DRAFT_UNI if exist "%DS41_MODELS_W%\%CK_DRAFT_UNI%" set "STRATA_SERVE_DSPARK=%DS41_MODELS%/%CK_DRAFT_UNI%"
@@ -256,7 +258,7 @@ rem the Windows settings that make it faster, if any is off (read only: README.m
 rem --open: the chat page opens in the browser (API clients use http://127.0.0.1:8080/v1; the port is DS41_PORT in
 rem ds41-paths.bat).  --background-load: it opens at once and shows the start's steps while the model loads (a failed
 rem start still ends the server with code 1, as below)
-".venv\Scripts\python.exe" tools\v41\serve\serve_ds41.py --engine strata --config tools\v41\serve\local\ds41-windows.json --port %DS41_PORT% --background-load %OPENPAGE%
+".venv\Scripts\python.exe" tools\v41\serve\serve_ds41.py --engine strata --config tools\v41\serve\local\ds41-windows.json --mcp-config mcp.json --port %DS41_PORT% --background-load %OPENPAGE%
 set "SRC=%errorlevel%"
 set "OPENPAGE="
 rem 75: Apply on the chat page's Setup card: the new settings need a new start.  The page waits and comes back by itself.

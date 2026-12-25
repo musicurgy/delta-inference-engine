@@ -197,5 +197,136 @@ class SetupSwitch(unittest.TestCase):
             self.assertEqual(L.route_bias_choice(s, self.IQ2, 63.9)[0], "")
 
 
+class PrunedRank(unittest.TestCase):   # an expert-pruned model (a GSQ-RCO Coder): the rank file in its own expert ids
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.d, "IQ2_XXS"))
+        os.makedirs(os.path.join(self.d, "expert-selection"))
+        self.rank = os.path.join(self.d, "rank.bin")
+        self.pairs([(0, 9), (1, 383), (0, 3), (0, 5), (1, 0), (0, 9), (1, 8)], self.rank)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    @staticmethod
+    def pairs(ps, path=None):
+        import struct
+        if path is None:
+            with open(ps, "rb") as f:
+                b = f.read()
+            v = struct.unpack(f"<{len(b) // 4}i", b)
+            return list(zip(v[0::2], v[1::2]))
+        with open(path, "wb") as f:
+            f.write(b"".join(struct.pack("<ii", l, e) for l, e in ps))
+
+    def model(self, experts, name="Coder-IQ2_XXS-00001-of-00006.gguf"):   # a metadata-only shard 1, as ISTA's
+        import struct
+
+        def s(x):
+            return struct.pack("<Q", len(x)) + x.encode()
+        kv = [("general.architecture", 8, s("deepseek41")), ("deepseek41.expert_count", 4, struct.pack("<I", experts)),
+              ("deepseek41.block_count", 4, struct.pack("<I", 2))]
+        p = os.path.join(self.d, "IQ2_XXS", name)
+        with open(p, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(s(k) + struct.pack("<I", t) + v for k, t, v in kv))
+        return p
+
+    def kept(self, rows, name="Coder-IQ2_XXS.kept-experts.json"):
+        import json
+        with open(os.path.join(self.d, "expert-selection", name), "w", encoding="utf-8") as f:
+            json.dump({"layers": 2, "kept_experts": rows}, f)
+
+    def test_a_full_model_keeps_its_rank_file(self):
+        self.assertEqual(L.pruned_rank(self.model(384), self.rank, {}), (self.rank, None))
+
+    def test_the_rank_is_mapped_through_kept_experts(self):
+        self.kept({"0": [5, 1, 9, 2], "1": [0, 383, 7, 8]})
+        out, line = L.pruned_rank(self.model(4), self.rank, {})
+        self.assertNotEqual(out, self.rank)
+        self.assertEqual(self.pairs(out), [(0, 2), (1, 1), (0, 0), (1, 0), (1, 3)])   # unkept and repeated ones dropped
+        self.assertIn("keeps 4 of 384", line)
+        self.assertIn("5 of 7 ranked experts kept", line)
+
+    def test_without_a_map_its_experts_go_in_file_order(self):
+        out, line = L.pruned_rank(self.model(4), self.rank, {})
+        self.assertEqual(self.pairs(out), [(l, e) for l in range(2) for e in range(4)])
+        self.assertIn("no kept-experts.json", line)
+
+    def test_a_map_of_another_size_is_not_used(self):
+        self.kept({"0": [5, 1, 9], "1": [0, 383, 7]})
+        out, line = L.pruned_rank(self.model(4), self.rank, {})
+        self.assertEqual(self.pairs(out), [(l, e) for l in range(2) for e in range(4)])
+        self.assertIn("does not list 4 experts", line)
+
+    def test_the_map_named_like_the_model_wins(self):
+        self.kept({"0": [0, 1, 2, 3], "1": [0, 1, 2, 3]}, "Other-IQ1_M.kept-experts.json")
+        self.kept({"0": [5, 1, 9, 2], "1": [0, 383, 7, 8]})
+        out, _ = L.pruned_rank(self.model(4), self.rank, {})
+        self.assertEqual(self.pairs(out)[0], (0, 2))
+
+    def test_ds41_kept_experts_names_the_map(self):
+        p = os.path.join(self.d, "mine.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('[[9, 5, 1, 2], [8, 7, 383, 0]]')   # a plain list of layers works too
+        out, line = L.pruned_rank(self.model(4), self.rank, {"DS41_KEPT_EXPERTS": p})
+        self.assertEqual(self.pairs(out)[:2], [(0, 0), (1, 2)])
+        self.assertIn("mine.json", line)
+
+
+class ConfigPreservation(unittest.TestCase):
+    def test_existing_arena_and_mcp_settings_win(self):
+        base = {"args": ["-m", "base.gguf", "--arena-gib", "40", "--vram-margin", "0.6"],
+                "mcp": {"timeout_s": 60.0, "max_rounds": 8}}
+        existing = {"args": ["-m", "old.gguf", "--arena-gib", "48", "--vram-margin", "0.8"],
+                    "mcp": {"timeout_s": 120.0, "max_result_chars": 50000, "max_rounds": 30,
+                             "start_timeout_s": 120.0}}
+        out = L.preserve_existing_config(base, existing)
+        self.assertEqual(out["args"], ["-m", "base.gguf", "--arena-gib", "48", "--vram-margin", "0.8"])
+        self.assertEqual(out["mcp"], existing["mcp"])
+
+    def test_a_computed_value_stays_computed(self):
+        """the template's "auto" is computed at every start: the value an earlier start wrote is not kept"""
+        base = {"args": ["-m", "base.gguf", "--arena-gib", "auto"]}
+        existing = {"args": ["-m", "old.gguf", "--arena-gib", "67"]}
+        self.assertEqual(L.preserve_existing_config(base, existing)["args"], ["-m", "base.gguf", "--arena-gib", "auto"])
+
+    def test_this_pcs_template_has_arena_and_mcp_settings(self):
+        import json
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ds41-windows.json"), encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--arena-gib") + 1], "48")
+        self.assertEqual(cfg["mcp"], {"timeout_s": 120.0, "max_result_chars": 50000,
+                                      "max_rounds": 30, "start_timeout_s": 120.0})
+
+    def test_launcher_passes_mcp_config(self):
+        with open(os.path.join(L.ROOT, "Start DeepSeek.bat"), "rb") as f:
+            self.assertIn(b"--mcp-config mcp.json", f.read())
+
+    def test_stale_model_labels_are_not_preserved(self):
+        base = {"args": ["-m", "base.gguf"], "model_name": L.DEFAULT_NAME, "display_name": "Base"}
+        existing = {"args": ["-m", "old.gguf"], "model_name": "old-coder", "display_name": "Old Coder"}
+        out = L.preserve_existing_config(base, existing)
+        self.assertEqual(out["args"], ["-m", "base.gguf"])
+        self.assertNotIn("model_name", out)
+        self.assertNotIn("display_name", out)
+
+
+class ModelNames(unittest.TestCase):
+    def test_1214_coder_name_is_not_1017_coder(self):
+        mid, shown = L.model_names("C:/models/1214-coder/IQ2_XXS-Engram-Q3_K-pruned192/DeepSeek-V4.1-Flash-1214-GSQ-RCO-Coder-IQ2_XXS-Engram-Q3_K-00001-of-00006.gguf")
+        self.assertIn("1214", mid)
+        self.assertNotIn("1017", mid)
+        self.assertIn("Coder", shown)
+        self.assertIn("1214", shown)
+
+    def test_1017_coder_name_remains_distinct(self):
+        mid, shown = L.model_names("C:/models/1017-coder/IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf")
+        self.assertIn("1017", mid)
+        self.assertIn("Coder", shown)
+
+
 if __name__ == "__main__":
     unittest.main()

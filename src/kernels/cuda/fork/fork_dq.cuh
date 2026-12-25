@@ -63,3 +63,14 @@ __device__ void dq_ptq1_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
         y[i] = cvt<dst_t>(d * (float) (digit - 1));
     }
 }
+
+// Q1_0 (41): a QK_K "ibs" unit is two 128-weight blocks; thread tid writes the 8 values [8*tid, 8*tid + 8), one byte of bits.
+template<typename dst_t>
+__device__ void dq_q1_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q1_0* x = (const block_q1_0*) vx + 2 * ibs + (tid >> 4);
+    const float d = __half2float(x->d);
+    const uint8_t bits = x->qs[tid & 15];
+    dst_t* y = yy + 8 * tid;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) y[i] = cvt<dst_t>((bits >> i) & 1 ? d : -d);
+}

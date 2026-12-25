@@ -76,7 +76,7 @@ class Table(unittest.TestCase):
     def test_the_batch_files_defaults_are_the_default_row(self):
         """Start DeepSeek.bat / setup-ds41-models.bat / first-start.bat keep 1017's names for when the table cannot be
         read: they must be the table's default row, value for value"""
-        v = ckpt.bat_vars()
+        v = ckpt.bat_vars(ckpt.load()["default"])
         for bat in ("Start DeepSeek.bat", "setup-ds41-models.bat", "tools/v41/serve/first-start.bat"):
             text = (ROOT / bat).read_text(encoding="utf-8")
             sets = re.findall(r'^set "(CK_[A-Z_0-9]+)=([^"]*)"\s*$', text, re.M)
@@ -130,6 +130,64 @@ class Table(unittest.TestCase):
         self.assertEqual(ckpt.active_id(env={"DS41_CHECKPOINT": "v41"}), "v41")
         with self.assertRaises(ckpt.TableError):
             ckpt.active_id(env={"DS41_CHECKPOINT": "1125"})
+
+    def test_1214_has_its_own_files(self):
+        """1214: its own repository, drafter, vision file, tokenizer folder, Engram files and rank file - none of 1017's -
+        and no drafter expert counts or importance matrix until they are measured for it"""
+        v, v17 = ckpt.bat_vars("1214"), ckpt.bat_vars("1017")
+        self.assertEqual(v["CK_DS"], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        for k in ("CK_FP", "CK_DS", "CK_SMALL_DIR", "CK_Q2", "CK_Q2_REPO", "CK_DRAFT_SRC", "CK_DRAFT_UNI", "CK_DRAFT_IMX",
+                  "CK_VISION", "CK_VISION_REPO", "CK_TOKENIZER", "CK_ENGRAM_HOT"):
+            with self.subTest(k):
+                self.assertTrue(v[k])
+                self.assertNotEqual(v[k], v17[k])
+        for k in ("CK_KEEP", "CK_IMATRIX"):
+            self.assertEqual(v[k], "", k)
+        self.assertEqual(ckpt.derived("rank", "1214"), "data/ds41/rank-1214-share.bin")
+        self.assertTrue((ROOT / "data/ds41/rank-1214-share.bin").is_file())
+        self.assertNotEqual(ckpt.derived("engram_dir", "1214"), ckpt.derived("engram_dir", "1017"))
+        for name in ("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf",
+                     "DeepSeek-V4.1-Flash-1214-GSQ-RCO-Coder-IQ2_XXS-Engram-Q3_K-00001-of-00006.gguf",
+                     "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00004.gguf", "DeepSeek-V4.1-Flash-1214-Q2.gguf"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                p = Path(d) / name
+                p.write_bytes(b"x")
+                self.assertEqual(ckpt.which(str(p), meta=False)[0], "1214")
+
+    def test_the_row_follows_the_chosen_model(self):
+        """the launcher and setup take the chosen model's row (a 1214 model: 1214's files); DS41_CHECKPOINT still wins,
+        an unknown or missing model keeps the default, and the model menu (follow_model=False) never follows"""
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf"
+            m.write_bytes(b"x")
+            choice = Path(d) / "model-choice.txt"
+            choice.write_text(m.name + "\n", encoding="utf-8")
+            env = {"DS41_MODELS": d}
+            self.assertEqual(ckpt.chosen_model(env, str(choice)), str(m))
+            self.assertEqual(ckpt.chosen_checkpoint(env=env, choice=str(choice)), "1214")
+            with mock.patch.object(ckpt, "chosen_checkpoint", lambda t=None, e=None, c=None: "1214"):
+                self.assertEqual(ckpt.active_id(env={}, follow_model=True), "1214")
+                self.assertEqual(ckpt.active_id(env={"DS41_CHECKPOINT": "1017"}, follow_model=True), "1017")
+                self.assertEqual(ckpt.active_id(env={}, follow_model=False), "1017")
+                self.assertEqual(ckpt.active_id(env={}), "1017")   # a given env: no model-choice.txt is read
+            # DS41_GGUF wins over model-choice.txt
+            other = Path(d) / "DeepSeek-V4.1-Flash-1017-Q2.gguf"
+            other.write_bytes(b"x")
+            self.assertEqual(ckpt.chosen_checkpoint(env={**env, "DS41_GGUF": str(other)}, choice=str(choice)), "1017")
+            # a model that is not there, or no row claims: the default
+            choice.write_text("missing.gguf\n", encoding="utf-8")
+            self.assertIsNone(ckpt.chosen_checkpoint(env=env, choice=str(choice)))
+            (Path(d) / "mine.gguf").write_bytes(b"x")
+            choice.write_text("mine.gguf\n", encoding="utf-8")
+            self.assertIsNone(ckpt.chosen_checkpoint(env=env, choice=str(choice)))
+
+    def test_the_launcher_takes_the_engram_hot_set_from_the_row(self):
+        text = (ROOT / "Start DeepSeek.bat").read_text(encoding="utf-8")
+        cmds = [ln for ln in text.splitlines() if not ln.startswith("rem") and "STRATA_ENGRAM_HOT=" in ln]
+        self.assertTrue(cmds)
+        for ln in cmds:
+            self.assertNotIn("engram-hot-2g", ln)
+        self.assertLess(text.index("ckpt.py bat"), text.index("%CK_ENGRAM_HOT%"))
 
     def test_a_value_cmd_cannot_carry_is_refused(self):
         t = json.loads(json.dumps(ckpt.load()))

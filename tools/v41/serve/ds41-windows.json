@@ -20,7 +20,7 @@
     "--route-bias-file",
     "0.3",
     "--arena-gib",
-    "auto",
+    "48",
     "--vram-margin",
     "0.6",
     "--prompt-batch",
@@ -43,5 +43,11 @@
     "top_p": 0.95
   },
   "api_monitor": false,
+  "mcp": {
+    "timeout_s": 120.0,
+    "max_result_chars": 50000,
+    "max_rounds": 30,
+    "start_timeout_s": 120.0
+  },
   "reasoning_budget_tokens": 32768
 }
