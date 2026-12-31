@@ -16,9 +16,10 @@ Where documents come from:
   * OpenAI chat `file` parts and Responses `input_file` parts (file_data as a data: URL or base64).
 URLs and file ids are not fetched (this server reads no URLs and keeps no files): such a part becomes a one-line note.
 
-PDF, Word, Excel and PowerPoint are read in a separate Python process with a time limit, so a broken or hostile file
-cannot hang or crash the server: pypdfium2 (Apache-2.0 / BSD-3) for PDF, python-docx, openpyxl and python-pptx (MIT)
-for Office files.  Text, Markdown, CSV and HTML are read here with the standard library.  The result is cached by the
+PDF, Word, Excel, PowerPoint, HTML (fetched web pages too) and CSV are read in a separate Python process with time and
+memory limits, so a broken or hostile file cannot hang or crash the server: pypdfium2 (Apache-2.0 / BSD-3) for PDF,
+python-docx, openpyxl and python-pptx (MIT) for Office files, the standard library for HTML and CSV.  The process ends
+when the client leaves.  Plain text and Markdown are decoded here.  The result is cached by the
 file's SHA-256, so a client that sends the same PDF with every turn gets the same text (the conversation cache keeps
 working) and it is read once.
 
@@ -31,6 +32,7 @@ import base64
 import binascii
 import csv
 import hashlib
+import html
 import html.parser
 import io
 import json
@@ -45,7 +47,7 @@ from collections import OrderedDict
 
 MAX_BYTES = 64 << 20            # the largest document read (bytes); larger ones become a note
 MAX_CHARS = 2_000_000           # the most text one document puts into the prompt (~500K tokens); the rest is cut
-CHILD_TIMEOUT_S = 120.0         # a PDF / Office file that takes longer is given up (a note says so)
+CHILD_TIMEOUT_S = 120.0         # a file that takes the reader process longer is given up (a note says so)
 # 0.94 (decompression bombs): MAX_BYTES bounds only the packed file.  An Office file (a zip) whose parts unpack to more
 # than MAX_UNZIPPED, or that has a part over RATIO_FROM unpacking to more than MAX_RATIO times its packed size, is
 # refused before the reader starts; the reader may not commit more than CHILD_MEMORY; and its answer is read up to
@@ -179,16 +181,91 @@ class _HtmlText(html.parser.HTMLParser):
             self.out.append(data)
 
 
+def _parse(p: html.parser.HTMLParser, source: str) -> None:
+    """feed() and close().  What feed() leaves over starts with a tag that has no end; without a ">" in it nothing in it
+    can be a tag, so it is text - at once, where close() would try each "<" up to the end of the source."""
+    p.feed(source)
+    if p.cdata_elem is None and ">" not in p.rawdata:
+        rest, p.rawdata = p.rawdata, ""
+        if rest:
+            p.handle_data(html.unescape(rest))
+    p.close()
+
+
 def html_text(source: str) -> str:
     p = _HtmlText()
-    p.feed(source)
-    p.close()
+    _parse(p, source)
     text = "".join(p.out)
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     title = p.title.strip()
     return f"Title: {title}\n\n{text}" if title else text
+
+
+# a fetched web page (serve/websearch.py): the title apart, no Markdown marks
+class _PageText(html.parser.HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "template", "iframe"}   # not "head": its end tag may be left out
+    BLOCK = {"p", "div", "br", "li", "ul", "ol", "tr", "table", "section", "article", "header", "footer", "h1", "h2",
+             "h3", "h4", "h5", "h6", "pre", "blockquote", "hr", "main", "nav", "dd", "dt"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip, self.title, self.in_title = [], 0, "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title" and not self.skip:            # not a picture's <title> (inside <svg>)
+            self.in_title = True
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        elif not self.skip:
+            self.out.append(data)
+
+
+def _close_title(page: str) -> str:
+    """A page whose <title> was left open, with the title ended at the first tag after it: </head> and <body> may be left
+    out too, and an open title would take the whole page.  The </title> of a picture (inside <svg>) is not the page's."""
+    start = re.search(r"<title(?=[\s>/])[^>]*>", page, re.I)
+    if start is None:
+        return page
+    at = start.end()
+    end = re.search(r"</title\b", page[at:], re.I)
+    if end:
+        svg = re.search(r"<svg\b", page[at:at + end.start()], re.I)
+        if svg is None or not re.search(r"<title\b", page[at + svg.end():at + end.start()], re.I):
+            return page
+    tag = re.compile(r"<[a-z/!]", re.I).search(page, at)
+    at = tag.start() if tag else at                      # no tag at all: the rest is the text
+    return page[:at] + "</title>" + page[at:]
+
+
+def web_page_text(page: str) -> tuple[str, str]:
+    """(title, text) of an HTML page: scripts and styles dropped, blocks on their own lines, spaces collapsed."""
+    page = _close_title(page)
+    p = _PageText()
+    try:
+        _parse(p, page)
+    except Exception:  # noqa: BLE001 - a broken page still gives what was read
+        pass
+    text = "".join(p.out)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n\s*(\n\s*)+", "\n\n", text)
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    return re.sub(r"\s+", " ", p.title).strip(), text.strip()
 
 
 def md_table(rows: list[list]) -> str:
@@ -305,7 +382,16 @@ def _pptx(data: bytes) -> dict:
     return {"text": "\n\n".join(out), "pages": len(prs.slides)}
 
 
-READERS = {"pdf": _pdf, "docx": _docx, "xlsx": _xlsx, "pptx": _pptx}
+def _page(data: bytes) -> dict:
+    title, text = web_page_text(data.decode("utf-8", "surrogatepass"))
+    return {"title": title, "text": text}
+
+
+READERS = {"pdf": _pdf, "docx": _docx, "xlsx": _xlsx, "pptx": _pptx,
+           "html": lambda data: {"text": html_text(decode_text(data)).replace("\r\n", "\n")},
+           "csv": lambda data: {"text": csv_text(decode_text(data), ",").replace("\r\n", "\n")},
+           "tsv": lambda data: {"text": csv_text(decode_text(data), "\t").replace("\r\n", "\n")},
+           "page": _page}
 
 
 def _child_main(kind: str) -> int:
@@ -313,7 +399,7 @@ def _child_main(kind: str) -> int:
     try:
         out = READERS[kind](data)
     except ImportError as e:
-        out = {"error": f"the {PACKAGES[kind]} package is not installed ({e}); run the first-start step again"}
+        out = {"error": f"the {PACKAGES.get(kind, kind)} package is not installed ({e}); run the first-start step again"}
     except MemoryError:
         out = {"error": f"reading it needed more than {CHILD_MEMORY >> 20} MB of memory"}
     except Exception as e:   # noqa: BLE001 - any failure of a parser on a broken file is the answer
@@ -386,9 +472,15 @@ def _limit_memory(limit: int) -> bool:
         return False
 
 
-def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict:
-    """Read a PDF / Office file in a separate Python with a time limit (a hostile file must not hang the server), a
-    memory limit (the child sets it on itself) and a limit on how much of its answer is read."""
+def _run_child(kind: str, data: bytes, timeout: float | None = None, cancel=None) -> dict:
+    """Read a file in a separate Python with a time limit (a hostile file must not hang the server), a memory limit
+    (the child sets it on itself) and a limit on how much of its answer is read.  It is ended when `cancel` (an Event)
+    is set or the request's client leaves (serve/limits.py)."""
+    from serve import limits                                 # (not in the child, which imports nothing of the server)
+    timeout = CHILD_TIMEOUT_S if timeout is None else timeout
+    stopped = limits.stopper(cancel)
+    if stopped():
+        return {"error": CANCELLED}
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
     cap = 12 * MAX_CHARS + OUTPUT_SLACK
@@ -398,15 +490,24 @@ def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict
                              creationflags=flags, env=env)
     except OSError as e:
         return {"error": f"the reader could not start ({e})"}
-    late = threading.Event()
+    ended, why = threading.Event(), []
 
-    def stop(timed_out=False):
-        if timed_out:
-            late.set()
+    def stop():
         try:
             p.kill()
         except OSError:
             pass
+
+    def watch():
+        end = time.monotonic() + timeout
+        while not ended.wait(max(0.0, min(0.25, end - time.monotonic()))):
+            if stopped():
+                why.append(CANCELLED)
+            elif time.monotonic() >= end:
+                why.append(f"reading it took longer than {timeout:.0f} s")
+            else:
+                continue
+            return stop()
 
     def feed():
         try:
@@ -425,10 +526,7 @@ def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict
         for chunk in iter(lambda: p.stderr.read(65536), b""):
             err[0] = (err[0] + chunk)[-65536:]
 
-    timer = threading.Timer(timeout, stop, (True,))
-    timer.daemon = True
-    threads = [threading.Thread(target=feed, daemon=True), threading.Thread(target=drain, daemon=True)]
-    timer.start()
+    threads = [threading.Thread(target=f, daemon=True) for f in (watch, feed, drain)]
     for t in threads:
         t.start()
     try:
@@ -438,7 +536,7 @@ def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict
             stop()
         p.wait()
     finally:
-        timer.cancel()
+        ended.set()
         for t in threads:
             t.join(timeout=5)
         for f in (p.stdout, p.stderr):
@@ -446,8 +544,8 @@ def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict
                 f.close()
             except OSError:
                 pass
-    if late.is_set():
-        return {"error": f"reading it took longer than {timeout:.0f} s"}
+    if why:
+        return {"error": why[0]}
     if over:
         return {"error": f"the reader's answer was over {cap:,} bytes"}
     try:
@@ -464,10 +562,12 @@ def _run_child(kind: str, data: bytes, timeout: float = CHILD_TIMEOUT_S) -> dict
 _cache: OrderedDict = OrderedDict()
 _cache_lock = threading.Lock()
 CACHE_ENTRIES = 32
+CANCELLED = "reading it was cancelled"
 
 
-def extract(data: bytes, name: str = "", media_type: str = "") -> Doc:
-    """One document's bytes -> a Doc (never raises: a failure is Doc.error).  Cached by content, kind and name."""
+def extract(data: bytes, name: str = "", media_type: str = "", cancel=None) -> Doc:
+    """One document's bytes -> a Doc (never raises: a failure is Doc.error).  Cached by content, kind and name.
+    `cancel` (an Event) ends the reading, as the request's client leaving does."""
     name = name or "document"
     if len(data) > MAX_BYTES:
         return Doc(name, "", error=f"it is {len(data) / 1048576:.0f} MB; documents up to {MAX_BYTES >> 20} MB are read")
@@ -478,16 +578,20 @@ def extract(data: bytes, name: str = "", media_type: str = "") -> Doc:
             _cache.move_to_end(key)
             return _cache[key]
     t0 = time.monotonic()
-    doc = _extract(data, name, kind)
+    doc = _extract(data, name, kind, cancel)
     took = time.monotonic() - t0
     if doc.error:
-        print(f"[strata] document {name!r}: not read ({doc.error})", flush=True)
+        # (not its name nor the reader's words, which can quote it: those go to the client.  See serve/quietlog.py)
+        why = "cancelled" if doc.error == CANCELLED else "it took too long" if "longer than" in doc.error else \
+            "the client was told why"
+        print(f"[strata] document ({KIND_NAMES.get(kind, kind)}, {len(data):,} bytes): not read ({why})", flush=True)
     else:
         unit = {"xlsx": "sheet", "pptx": "slide"}.get(kind, "page")
         count = f", {doc.pages} {unit}{'s' * (doc.pages != 1)}" if doc.pages is not None else ""
-        print(f"[strata] document {name!r} ({KIND_NAMES.get(kind, kind)}{count}): {len(doc.text):,} characters "
+        print(f"[strata] document ({KIND_NAMES.get(kind, kind)}{count}): {len(doc.text):,} characters "
               f"in {took:.1f} s", flush=True)
-    if not doc.error or "longer than" not in doc.error:     # a timeout may pass on a quieter machine: not cached
+    # a timeout may pass on a quieter machine, a cancelled one was not read: not cached
+    if not doc.error or (doc.error != CANCELLED and "longer than" not in doc.error):
         with _cache_lock:
             _cache[key] = doc
             while len(_cache) > CACHE_ENTRIES:
@@ -495,7 +599,7 @@ def extract(data: bytes, name: str = "", media_type: str = "") -> Doc:
     return doc
 
 
-def _extract(data: bytes, name: str, kind: str) -> Doc:
+def _extract(data: bytes, name: str, kind: str, cancel=None) -> Doc:
     if kind == "legacy":
         ext = os.path.splitext(name)[1].lower()
         what = LEGACY.get(ext, "an old Office 97-2003 file")
@@ -503,22 +607,17 @@ def _extract(data: bytes, name: str, kind: str) -> Doc:
     if kind == "binary":
         return Doc(name, kind, error="it is not a PDF, Word, Excel, PowerPoint, HTML or text file")
     full = 0                                                # the text's length before the reader cut it
-    if kind in BINARY_KINDS:
-        bomb = zip_bomb(data) if kind != "pdf" else ""
+    if kind in READERS:
+        bomb = zip_bomb(data) if kind in ("docx", "xlsx", "pptx") else ""
         if bomb:
             return Doc(name, kind, error=bomb)
-        out = _run_child(kind, data)
+        out = _run_child(kind, data, cancel=cancel)
         if out.get("error"):
             return Doc(name, kind, error=out["error"])
         doc = Doc(name, kind, out.get("text") or "", out.get("pages"), out.get("note") or "")
         full = out.get("chars") if isinstance(out.get("chars"), int) else 0
     else:
-        text = decode_text(data)
-        if kind == "html":
-            text = html_text(text)
-        elif kind in ("csv", "tsv"):
-            text = csv_text(text, "," if kind == "csv" else "\t")
-        doc = Doc(name, kind, text.replace("\r\n", "\n"))
+        doc = Doc(name, kind, decode_text(data).replace("\r\n", "\n"))
     if not doc.text.strip() and not doc.note:
         doc.note = "no text was found in it"
     if max(len(doc.text), full) > MAX_CHARS:
@@ -527,6 +626,12 @@ def _extract(data: bytes, name: str, kind: str) -> Doc:
         doc.note = (doc.note + "; " if doc.note else "") + \
             f"cut at {MAX_CHARS:,} of {cut:,} characters (the rest was not read)"
     return doc
+
+
+def read_page(page: str, cancel=None) -> dict:
+    """A fetched HTML page read in the same process with the same limits -> {"title", "text", ("chars": its whole
+    length when it was cut)}, or {"error": why not}."""
+    return _run_child("page", page.encode("utf-8", "surrogatepass"), cancel=cancel)
 
 
 # ------------------------------------------------------------------------------------------------ API content parts
@@ -627,6 +732,6 @@ def estimate_seconds(tokens: int, rate: float | None = None) -> float:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in READERS:
-        sys.exit("usage: documents.py pdf|docx|xlsx|pptx < file")
+        sys.exit(f"usage: documents.py {'|'.join(READERS)} < file")
     _limit_memory(CHILD_MEMORY)
     sys.exit(_child_main(sys.argv[1]))

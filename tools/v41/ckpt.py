@@ -3,7 +3,8 @@
 
 Every entry point reads its checkpoint's file names from here: the launcher (Start DeepSeek.bat, ds41_local.py), the
 model menu (pick_model.py), setup (setup-ds41-models.bat, first-start.bat, setup_space.py) and the converters
-(v41_sidecar.py, extract_engram.py).  DS41_CHECKPOINT=<id> selects a row; otherwise the table's "default".
+(v41_sidecar.py, extract_engram.py).  DS41_CHECKPOINT=<id> selects a row; otherwise the row of the model file the
+launcher runs (DS41_GGUF / model-choice.txt, by its stamp or name); otherwise the table's "default".
 
 Derived files (drafter, rank, KEEP counts, vision, Engram tables / hot set, tokenizer export) carry a stamp beside them:
 <file>.ckpt.json (for a folder: <folder>/ckpt.json) = {"checkpoint", "fingerprint", "role", ...}.  The bytes of the file
@@ -46,6 +47,15 @@ class TableError(ValueError):
     pass
 
 
+def shards_missing(p):
+    """the names of a split model's files (...-00001-of-00012.gguf) that are not beside p; [] for any other model"""
+    s = SPLIT_RE.search(p)
+    if not s:
+        return []
+    names = [f"{p[:s.start()]}-{i:05d}-of-{s.group(2)}.gguf" for i in range(1, int(s.group(2)) + 1)]
+    return [os.path.basename(f) for f in names if not os.path.exists(f)]
+
+
 def load(path: str | None = None) -> dict:
     """The table (cached per path).  TableError when it is missing or broken."""
     path = path or TABLE
@@ -64,10 +74,72 @@ def load(path: str | None = None) -> dict:
     return t
 
 
-def active_id(table: dict | None = None, env=None) -> str:
+def model_choice(env=None, root: str | None = None) -> str:
+    """The model file the launcher will run: DS41_GGUF, else model-choice.txt (Choose Model.bat) resolved against
+    DS41_MODELS (default <repo>/models), else "" (the checkpoint's default model)."""
+    env = os.environ if env is None else env
+    g = (env.get("DS41_GGUF") or "").strip().strip('"')
+    if g:
+        return g
+    root = root or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        with open(os.path.join(root, "model-choice.txt"), encoding="utf-8-sig") as f:
+            pick = f.readline().strip().strip('"')
+    except OSError:
+        return ""
+    if not pick:
+        return ""
+    if os.path.isabs(pick):
+        return pick
+    m = (env.get("DS41_MODELS") or os.path.join(root, "models")).replace("\\", "/").rstrip("/")
+    return m + "/" + pick
+
+
+def is_reference(cid, table: dict | None = None) -> bool:
+    """checkpoint `cid` is a "reference" row (no files ship for it: the 0910 base)"""
+    t = table or load()
+    return (t["checkpoints"].get(cid) or {}).get("status") == "reference"
+
+
+def active_id(table: dict | None = None, env=None, root: str | None = None) -> str:
+    """The checkpoint the launcher and setup use: DS41_CHECKPOINT, else the checkpoint of the model file that will run
+    (DS41_GGUF / model-choice.txt, by its stamp or name - 12-15: a 1017 install keeps 1017's drafter, rank and KEEP
+    after 1214 became the default, and Choose Model switching the file switches everything with it), else the table's
+    "default"."""
     t = table or load()
     env = os.environ if env is None else env
-    cid = (env.get("DS41_CHECKPOINT") or "").strip() or t["default"]
+    cid = (env.get("DS41_CHECKPOINT") or "").strip()
+    if not cid:
+        g = model_choice(env, root)
+        if g:
+            try:
+                got = which(g, t, meta=False)[0]
+            except Exception:   # an unreadable stamp: as if the file were unknown
+                got = None
+            # a row that ships files only: the "reference" base (0910) matches generic names ("DeepSeek-V4.1-Flash-Q3_K_M.gguf",
+            # a "DeepSeek-V4.1-Flash" in the metadata) that say little - as if unknown, the launcher never runs its files
+            if is_reference(got, t):
+                got = None
+            if got not in t["checkpoints"] and g.lower().endswith(".gguf"):
+                try:    # a name no row claims (a custom file): its GGUF metadata (general.* strings)
+                    got = which(g, t)[0]
+                except Exception:   # noqa: BLE001
+                    got = None
+                if is_reference(got, t):
+                    got = None
+            if got in t["checkpoints"]:
+                cid = got
+        if not cid:   # no model chosen, or one whose checkpoint is unknown (12-21): an install whose folder holds a
+            # checkpoint's own default model (1017's ds4 Q2 GGUF or its slim copy) stays on that checkpoint - an update
+            # must not switch a working 1017 install
+            root_ = root or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            m = (env.get("DS41_MODELS") or os.path.join(root_, "models")).replace("\\", "/").rstrip("/")
+            for rid in t.get("order") or list(t["checkpoints"]):
+                q2 = ((t["checkpoints"].get(rid) or {}).get("models") or {}).get("ds4_q2") or {}
+                if any(f and os.path.exists(m + "/" + f) for f in (q2.get("file"), q2.get("slim"))):
+                    cid = rid
+                    break
+    cid = cid or t["default"]
     if cid not in t["checkpoints"]:
         raise TableError(f"DS41_CHECKPOINT={cid!r} is not in the checkpoint table ({', '.join(t['checkpoints'])})")
     return cid
@@ -232,6 +304,44 @@ def _gguf_strings(path: str) -> list[str]:
     return out
 
 
+# 1214's UD-IQ3_XXS: the launcher's defaults by RAM, {(GiB from, below): {name: value}} (three_bit; ds41_local.py applies them).
+# "bias" / "skip" / "batch" stand for DS41_BIAS_3BIT / DS41_SKIP_3BIT / DS41_BIG_PROMPT_BATCH, "pin" for STRATA_PIN_LIVE,
+# "drive": "1" for DRIVE_SWITCHES (one card; 64-128 GB get them from ds41_local.MEASURED),
+# "arena" for the most GiB of RAM the experts get below 200 GiB (DS41_ARENA_GIB wins).
+# A name that is not there = as for the other files.  Only what was measured on a PC of that size.
+THREE_BIT = {(170, 1 << 20): {"arena": "147", "bias": "0.15", "skip": "0.1", "batch": "16384", "pin": "4", "drive": "1"},
+             (110, 170): {"bias": "0.2", "batch": "16384"},
+             (80, 110): {"bias": "0.2", "skip": "none", "batch": "16384", "pin": "4"},
+             (60, 80): {"bias": "0.15", "skip": "none", "batch": "16384", "pin": "4"}}
+
+
+IQ2_BIAS_64_MIN_MIB = 20000   # smaller cards keep 0.10 (iq2_bias_64)
+
+
+def iq2_bias_64(gguf, cid, ram_gib):
+    """"0.15" for 1214's UD-IQ2_XXS on a PC of the 64 GB class, "" for any other (12-30, a 192 GB PC with the limits of a 64 GB
+    one, thinking and answer: 29.8 against 27.5 tok/s, +8.1% +- 5.8 over 12 pairs; agreement 91.9 / 94.2% against 92.2 / 94.4% at 0.10,
+    within the noise).  96 GB keeps 0.10: not measured there.
+    So does a card under IQ2_BIAS_64_MIN_MIB (VRAM_MIB, Start DeepSeek.bat; unknown: as a bigger one): a 12 GB RTX 3060 holds 170 to
+    420 experts, not 1,350, and wrote only 1.3% faster with 0.15, which is within the noise (12-30, without the drafter).
+    A 16 GB card holds about 500 to 600; what 0.15 brings there was not measured."""
+    vram = os.environ.get("VRAM_MIB", "").strip()
+    if vram.isdigit() and int(vram) < IQ2_BIAS_64_MIN_MIB:
+        return ""
+    here = str(cid) == "1214" and ram_gib is not None and 60 <= ram_gib < 80
+    return "0.15" if here and re.search(r"UD-IQ2_XXS\b", os.path.basename(str(gguf or "").replace("\\", "/")).upper()) else ""
+
+
+DRIVE_SWITCHES = ("STRATA_D3_SPEC_YIELD", "STRATA_FG_PART_DMA")
+
+
+def three_bit(gguf, cid, ram_gib):
+    """THREE_BIT's row for this file, checkpoint and RAM, {} for any other file"""
+    if str(cid) != "1214" or "UD-IQ3_XXS" not in os.path.basename(str(gguf or "").replace("\\", "/")).upper() or ram_gib is None:
+        return {}
+    return next((dict(row) for (lo, hi), row in THREE_BIT.items() if lo <= ram_gib < hi), {})
+
+
 def which(path: str, table: dict | None = None, meta: bool = True):
     """(checkpoint id or None, fingerprint or None, how): the stamp, else the file name, else the GGUF metadata."""
     t = table or load()
@@ -342,10 +452,13 @@ def bat_vars(cid: str | None = None, table: dict | None = None) -> dict:
         "CK_DRAFT_SRC": de.get("drafter_source") or "", "CK_DRAFT_UNI": de.get("drafter_uniform") or "",
         "CK_DRAFT_IMX": de.get("drafter") or "", "CK_KEEP": de.get("keep") or "",
         "CK_VISION": de.get("vision") or "", "CK_VISION_REPO": de.get("vision_repo") or "",
+        "CK_VISION_REV": de.get("vision_revision") or "",   # "" = the repository's main
         "CK_TOKENIZER": de.get("tokenizer_dir") or "tokenizer",
         # the drafter's importance matrix (a path in the repository; setup also looks for its file name beside the
         # engine build): "" = none for this checkpoint, the drafter's experts are requantised uniformly
         "CK_IMATRIX": (de.get("drafter_imatrix") or "").replace("/", "\\"),
+        # the Engram hot set in the model folder (1017: engram-hot-2g.bin; "" = none for this checkpoint)
+        "CK_ENGRAM_HOT": de.get("engram_hot") or "",
     }
     for k, x in v.items():   # a value cmd would read as syntax: refuse it here, not in the middle of a batch file
         if any(c in x for c in '"%^&|<>()!\r\n'):

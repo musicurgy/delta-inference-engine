@@ -7,7 +7,8 @@ rem It lists what is there and what you can add, with sizes, speed and agreement
 rem model-choice.txt here; restart the server to load another model.  (tools\v41\serve\pick_model.py does the work.)
 setlocal
 cd /d "%~dp0"
-call "%~dp0ds41-paths.bat"
+rem (called by its place from here, not by its full path: "call" reads a line twice, and a % or ^ in the folder's name is lost)
+call .\ds41-paths.bat
 if not exist ".venv\Scripts\python.exe" (
   echo Run Start DeepSeek.bat once first: it sets up Python and downloads the default model.
   pause

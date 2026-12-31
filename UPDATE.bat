@@ -32,6 +32,9 @@ rem all of it in one block: cmd reads a .bat file while it runs it, and the git 
     echo and unpack it over this folder ^(models\ stays as it is^), then double-click "Start DeepSeek.bat".
     echo Keep your ds41-paths.bat ^(it holds your model folder^): copy it aside before unpacking and back after,
     echo or re-enter your model folder when the first start asks where the model files go.
+    echo If you edited tools\v41\serve\ds41-windows.json ^(host, api_key, ...^): the ZIP replaces it.  Copy it aside too, and
+    echo enter your own changes in the new file after unpacking.  Do not copy the old file back over the new one: settings
+    echo the new version needs would be lost.
   )
   pause
   exit /b 0

@@ -173,10 +173,8 @@ class ThinkingSwitch(unittest.TestCase):
 
 
 class DsmlInReasoning(unittest.TestCase):
-    # argodrive 037ee39 / antirez ds4 0ead8a8: DSML inside thinking is reasoning text, kept as written.  Ours keeps it
-    # in the reasoning (no call - right) but _strip_wrappers removes "<｜DSML｜ calls>" / "</｜DSML｜ calls>" from it,
-    # so reasoning_content differs from what the model wrote (and a client's replay of it does too).  Cosmetic.
-    @unittest.expectedFailure   # cosmetic, not fixed yet
+    # argodrive 037ee39 / antirez ds4 0ead8a8: DSML inside thinking is reasoning text, kept as written - the
+    # calls block's own tags too: a client sends the reasoning back, and the model copies from it.
     def test_dsml_wrapper_kept_in_reasoning(self):
         r = results()["dsml_in_reasoning"]
         self.assertEqual(r["calls"], 0)

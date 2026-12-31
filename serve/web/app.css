@@ -204,3 +204,5 @@ main { flex: 1; min-height: 0; display: flex; }
 .img-results figure{margin:0}
 .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
 .img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}
+/* Regenerate: only on the last answer */
+.st-msg:has(~ .st-msg) [data-msg-again] { display: none; }

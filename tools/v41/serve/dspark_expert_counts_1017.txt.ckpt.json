@@ -3,6 +3,6 @@
  "fingerprint": "54bfaa8385e86d02",
  "role": "keep",
  "file": "dspark_expert_counts_1017.txt",
- "stamped": "2026-11-13T23:49:26Z",
- "from": "in git: the 1017 drafter's expert counts"
+ "stamped": "2026-12-27T09:16:23Z",
+ "from": "in git: the 1017 drafter's expert counts (32 prompts of chat, code, maths, German and agent work, all five drafts counted, 12-27)"
 }

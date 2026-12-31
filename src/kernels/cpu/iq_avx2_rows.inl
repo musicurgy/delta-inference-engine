@@ -28,7 +28,8 @@ STRATA_ROWS_FN inline __m256i dot4u(__m256i u8, __m256i s8) {
 #endif
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+// GG: sum the lanes in ggml's order (hsum8_ggml), so res is ggml's vec_dot bit for bit
+template <int TY, int NT, bool GG = false> STRATA_ROWS_FN
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
     __m256 accf[NT];
@@ -54,7 +55,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = GG ? hsum8_ggml(accf[t]) : hsum8(accf[t]);
 }
 
 // ---- IQ2_XS (17) with ggml's vectorized sign decode (arch/x86/quants.c, ggml_vec_dot_iq2_xs_q8_K):
@@ -63,7 +64,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
 // 32-byte load.  The 8 scale bytes become all 16 half-scales with ggml's unpack trick.  The grid lookups
 // stay scalar loads into set_epi64x (ggml does the same).  Every token still only pays a load, a sign,
 // a maddubs, a madd and an add per half, into alternating accumulators.
-template <int NT> STRATA_ROWS_FN
+template <int NT, bool GG = false> STRATA_ROWS_FN
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t bit_sel[32] = {
         1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80,
@@ -142,13 +143,112 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
                 _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])), accf[t]);
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = GG ? hsum8_ggml(accf[t]) : hsum8(accf[t]);
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+// ---- IQ1_S (19): d, qs[32] low index bytes, qh[8] (4 x 3 high index bits, 3 scale bits, the shift's sign).  ggml's
+// ggml_vec_dot_iq1_s_q8_K for several tokens: the grid row, its absolute value and the 16 bsums coefficients once per
+// block; a token costs a load, a sign, a maddubs and a madd + add per half, and one madd for the block's shift term.
+// Always ggml's bits (the shift term keeps ggml's scalar expression).
+template <int NT> STRATA_ROWS_FN
+inline void row_dot_iq1s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    const int pf = prefetch_distance();
+    __m256 accf[NT];
+    float acc1[NT];
+    for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); acc1[t] = 0; }
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * sizeof(block_iq1_s);
+        rows_ahead(blk, pf);
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        alignas(32) int16_t co[16];
+        for (int h = 0; h < 8; ++h) {
+            const uint8_t* q = blk + 2 + 4 * h;
+            const uint32_t qh = u16(blk + 2 + 32 + 2 * h);
+            const __m256i g = _mm256_set_epi64x((long long) iq1s_grid[q[3] | ((qh >> 1) & 0x700)],
+                                               (long long) iq1s_grid[q[2] | ((qh << 2) & 0x700)],
+                                               (long long) iq1s_grid[q[1] | ((qh << 5) & 0x700)],
+                                               (long long) iq1s_grid[q[0] | ((qh << 8) & 0x700)]);
+            const __m256i ag = _mm256_sign_epi8(g, g);
+            const int ls = 2 * (int) ((qh >> 12) & 7) + 1;
+            const __m256i sc = sc32(ls);
+            co[2 * h] = co[2 * h + 1] = (int16_t) ((qh & 0x8000) ? -ls : ls);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * h));
+                acci[t] = madd_add(acci[t], _mm256_maddubs_epi16(ag, _mm256_sign_epi8(yv, g)), sc);
+            }
+        }
+        const float dx = h2f(u16(blk));
+        const __m256i cv = _mm256_load_si256((const __m256i*) co);
+        for (int t = 0; t < NT; ++t) {
+            const __m256i s = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) y[t][i].bsums), cv);
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
+            const int sumi1 = _mm_cvtsi128_si32(s4);
+            const float d = y[t][i].d * dx;
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+            acc1[t] += d * sumi1;
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8_ggml(accf[t]) + IQ1S_DELTA * acc1[t];
+}
+
+// The same on a performance core (kIq256Gather2): the four 11-bit grid indices of a half built in one register and read
+// with one gather, and the sixteen bsums coefficients computed in one - stored one by one and loaded as a vector, they
+// wait for the store buffer in every block.
+template <int NT> STRATA_ROWS_FN
+inline void row_dot_iq1s_2(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    const int pf = prefetch_distance();
+    const __m128i m7 = _mm_set1_epi16(7), one16 = _mm_set1_epi16(1);
+    __m256 accf[NT];
+    float acc1[NT];
+    for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); acc1[t] = 0; }
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * sizeof(block_iq1_s);
+        rows_ahead(blk, pf);
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        const __m128i qhv = _mm_loadu_si128((const __m128i*) (blk + 2 + 32));
+        for (int h = 0; h < 8; ++h) {
+            const uint32_t qh = u16(blk + 2 + 32 + 2 * h);
+            // index k: byte k of the half's four, bits 3k..3k+2 of qh at bits 8-10
+            const __m128i hi = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32((int) (qh << 8)), _mm_setr_epi32(0, 3, 6, 9)),
+                                             _mm_set1_epi32(0x700));
+            const __m128i idx = _mm_or_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) u32(blk + 2 + 4 * h))), hi);
+            const __m256i g = _mm256_i32gather_epi64((const long long*) iq1s_grid, idx, 8);
+            const __m256i ag = _mm256_sign_epi8(g, g);
+            const __m256i sc = sc32(2 * (int) ((qh >> 12) & 7) + 1);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * h));
+                acci[t] = madd_add(acci[t], _mm256_maddubs_epi16(ag, _mm256_sign_epi8(yv, g)), sc);
+            }
+        }
+        const __m128i ls = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 12), m7), 1), one16);
+        const __m128i neg = _mm_srai_epi16(qhv, 15);                                     // bit 15: the shift is negative
+        const __m128i co = _mm_sub_epi16(_mm_xor_si128(ls, neg), neg);
+        const __m256i cv = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi16(co, co)),
+                                                   _mm_unpackhi_epi16(co, co), 1);       // one per bsum, two a half
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t) {
+            const __m256i s = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) y[t][i].bsums), cv);
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
+            const float d = y[t][i].d * dx;
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+            acc1[t] += d * _mm_cvtsi128_si32(s4);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum8_ggml(accf[t]) + IQ1S_DELTA * acc1[t];
+}
+
+template <int TY, int NT, bool GG = false> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    if constexpr (TY == 17) row_dot_iq2xs<NT>(row, nblocks, y, res);
-    else                    row_dot<TY, NT>(row, nblocks, y, res);
+    if constexpr (TY == 19)      row_dot_iq1s<NT>(row, nblocks, y, res);
+    else if constexpr (TY == 119) row_dot_iq1s_2<NT>(row, nblocks, y, res);
+    else if constexpr (TY == 17) row_dot_iq2xs<NT, GG>(row, nblocks, y, res);
+    else                         row_dot<TY, NT, GG>(row, nblocks, y, res);
 }
 
 template <int TY, int NT> STRATA_ROWS_FN
@@ -168,13 +268,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     }
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT, bool GG = false> STRATA_ROWS_FN
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot_any<TY, NT, GG>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -194,46 +294,61 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
     }
 }
 
-template <int TY> STRATA_ROWS_FN
+template <int TY, bool GG = false> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
     switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
+        case 1: dot_rows<TY, 1, GG>(w, row_bytes, n, act, out, r0, r1); break;
+        case 2: dot_rows<TY, 2, GG>(w, row_bytes, n, act, out, r0, r1); break;
+        case 3: dot_rows<TY, 3, GG>(w, row_bytes, n, act, out, r0, r1); break;
+        case 4: dot_rows<TY, 4, GG>(w, row_bytes, n, act, out, r0, r1); break;
         default: for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+            dot_rows_nt<TY, GG>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
         }
     }
 }
 
-// The decode of each format for a variant: the gathered one (kIq256Gather) for IQ3_XXS, IQ3_S and IQ2_S.
-template <bool G> STRATA_ROWS_FN
+// The decode of each format for a variant, G: 0 scalar, 1 the gathered one (kIq256Gather) for IQ3_XXS, IQ3_S and IQ2_S,
+// 2 the performance-core set (kIq256Gather2): those with IQ2_S's second form, and IQ2_XXS and IQ1_S gathered too.
+template <int G> STRATA_ROWS_FN
 void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
              float* const* ff, int r0, int r1, float lim) {
     switch (type) {
-        case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
+        case 16: gu_rows_nt<G == 2 ? 116 : 16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
         case 18: gu_rows_nt<G ? 118 : 18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
         case 21: gu_rows_nt<G ? 121 : 21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
-        case 22: gu_rows_nt<G ? 122 : 22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
+        case 22: gu_rows_nt<G == 2 ? 222 : G ? 122 : 22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
         case 23: gu_rows_nt<23>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim); break;
         default: break;
     }
 }
 
-template <bool G> STRATA_ROWS_FN
+template <int G> STRATA_ROWS_FN
 void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
               int r0, int r1) {
     switch (type) {
-        case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 16: dot_rows_nt<G == 2 ? 116 : 16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 18: dot_rows_nt<G ? 118 : 18>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<G ? 121 : 21>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 22: dot_rows_nt<G ? 122 : 22>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 22: dot_rows_nt<G == 2 ? 222 : G ? 122 : 22>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 23: dot_rows_nt<23>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        default: break;
+    }
+}
+
+// the rows with ggml's bits (iq256_exact_rows)
+template <int G> STRATA_ROWS_FN
+void exact_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
+                int r0, int r1) {
+    switch (type) {
+        case 16: dot_rows_nt<G == 2 ? 116 : 16, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 17: dot_rows_nt<17, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 18: dot_rows_nt<G ? 118 : 18, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 19: dot_rows_nt<G == 2 ? 119 : 19, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 22: dot_rows_nt<G == 2 ? 222 : G ? 122 : 22, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

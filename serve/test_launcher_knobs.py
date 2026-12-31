@@ -34,7 +34,9 @@ ON_PURPOSE = {
     "STRATA_NO_LARGEPAGES": "4 KiB pages pin faster on Linux; the launcher pins with STRATA_ARENA_PIN_GIB",
 }
 # set by the launcher only: Windows-specific, sized per PC, or kernel / prefetch switches not measured on the GSQ setup
-LAUNCHER_ONLY = {"STRATA_ARENA_PIN_GIB", "STRATA_TEXT_LOG", "STRATA_PCIE_PINNED_ONLY", "STRATA_BALANCE",
+LAUNCHER_ONLY = {"STRATA_HOST_SIMD", "STRATA_ROUTE_PACK", "STRATA_ROUTE_ZC", "STRATA_DOWN72", "STRATA_IQ_DOWN_MT",
+                 "STRATA_IQ_FAST", "STRATA_DSPARK_RING", "STRATA_ATTN_HEADS", "STRATA_ENC_CUT_STEP", "STRATA_STATE_RING",   # 12-24: measured on Windows only
+                 "STRATA_ARENA_PIN_GIB", "STRATA_TEXT_LOG", "STRATA_PCIE_PINNED_ONLY", "STRATA_BALANCE",
                  "STRATA_SHEXP_SPLIT", "STRATA_PASS_GRAPHS", "STRATA_D3_DMA_STREAM", "STRATA_D3_DMA_EARLY",
                  "STRATA_PRED_ROUTER",
                  "STRATA_ENGRAM_HOT", "STRATA_POOL_TASKS", "STRATA_ENGRAM_ASYNC", "STRATA_ENGRAM_DIRECT",
@@ -46,6 +48,7 @@ LAUNCHER_ONLY = {"STRATA_ARENA_PIN_GIB", "STRATA_TEXT_LOG", "STRATA_PCIE_PINNED_
                  # 0.95 decode kernel switches, measured only through the launcher on UD-IQ2_XXS
                  "STRATA_ZC_PRED", "STRATA_FUSE", "STRATA_X3", "STRATA_FOLDS",
                  "STRATA_DSPARK_GATE",      # replaces the CONF / CUM stop, which the Q2_K sidecar keeps on purpose
+                 "STRATA_SHARED_PREFIX",    # the shared system + tools block, measured only through the launcher
                  "STRATA_KEEP_FIX_GIB",     # sized with the launcher's prestage 0 / prompt batch 16384
                  "STRATA_SERVE_SEED"}   # server-side (serve/server.py); the launcher writes its default 0
 
@@ -80,9 +83,13 @@ class Knobs(unittest.TestCase):
         """0.95's defaults are on in the launcher, and each only `if not defined`: 'set NAME=0' before starting turns
         it off (the engine reads 0 as off for each switch; STRATA_KEEP_FIX_GIB is a size: 4.3 is the old reserve)."""
         want = {"STRATA_SINK_REJECT": "85000", "STRATA_DSPARK_EAGER": "1", "STRATA_D3_DMA_EARLY": "1",
-                "STRATA_SNAP_TAIL": "1024", "STRATA_ZC_PRED": "1", "STRATA_FUSE": "1", "STRATA_X3": "1",
+                "STRATA_SNAP_TAIL": "1024", "STRATA_SHARED_PREFIX": "1", "STRATA_ZC_PRED": "1",
+                "STRATA_FUSE": "1", "STRATA_X3": "1",
                 "STRATA_FOLDS": "1", "STRATA_DSPARK_GATE": "1", "STRATA_LOOKUP_YIELD": "1",
-                "STRATA_KEEP_FIX_GIB": "2.8"}
+                "STRATA_KEEP_FIX_GIB": "2.8",
+                "STRATA_HOST_SIMD": "1", "STRATA_ROUTE_PACK": "1", "STRATA_ROUTE_ZC": "5", "STRATA_DOWN72": "1",
+                "STRATA_IQ_DOWN_MT": "1", "STRATA_IQ_FAST": "1", "STRATA_DSPARK_RING": "1", "STRATA_ATTN_HEADS": "32", "STRATA_ENC_CUT_STEP": "64",
+                "STRATA_STATE_RING": "1", "DS41_PRIORITY": "abovenormal"}
         ref = launcher()
         text = (ROOT / "Start DeepSeek.bat").read_text(encoding="utf-8")
         for k, v in want.items():
@@ -92,14 +99,38 @@ class Knobs(unittest.TestCase):
             self.assertEqual(sum(bool(re.search(rf"\bset \"?{k}=", ln)) for ln in code), 1,
                              f"{k}: set once, only if not defined")
 
+    def test_pin_size_and_pcie_share_are_plain_lines(self):
+        """Measuring scripts swap these two lines for others: each stands alone on its line, once."""
+        lines = (ROOT / "Start DeepSeek.bat").read_bytes().split(b"\r\n")
+        for want in (b"set STRATA_ARENA_PIN_GIB=auto", b"set STRATA_TIER_BATCH_PCIE=0.5"):
+            self.assertEqual(lines.count(want), 1, want)
+            self.assertEqual(sum(want in ln for ln in lines), 1, want)
+
     def test_opt_in_switches_stay_off(self):
-        """Measured, but not defaults: CPU_SHARE_FIRST changes the text, DROP_MISS / EXPERTS_USED_DECODE drop
-        experts (quality under evaluation), the rest showed no gain.  None of them is set by any launcher or config."""
-        off = ("STRATA_CPU_SHARE_FIRST", "STRATA_EXPERTS_DROP_MISS", "STRATA_EXPERTS_USED_DECODE", "STRATA_X3B",
-               "STRATA_GATEUP_FUSE", "STRATA_QFUSE", "STRATA_PROMPT_FUSED", "STRATA_SHARED_PREFIX", "STRATA_GPU_TIER_STATS",
-               "STRATA_CPU_Q8_1", "STRATA_IDLE_PREFETCH", "STRATA_X3B_SKIP_ENGRAM")
+        """Not defaults: ROLLBACK_TAIL and the last group are not measured yet, DROP_MISS /
+        EXPERTS_USED_DECODE drop experts (quality under evaluation), the rest showed no gain.  None of them is set by any launcher
+        or config, and each has a line in docs/DETAILS.md."""
+        off = ("STRATA_SECOND_DRIVE", "STRATA_SCORE_ARMS", "STRATA_LATE", "STRATA_LATE_DROP", "STRATA_LAYER_SCAN", "STRATA_ROUTE_BIAS_ROWS", "STRATA_KV_START", "STRATA_ACCEPT_LENIENT", "STRATA_ACCEPT_LENIENT_ANSWER", "STRATA_SKIP_SOUND", "STRATA_EXPERTS_SKIP_ROWS", "STRATA_EXPERTS_SKIP_DRIVE", "STRATA_READ_TOGETHER", "STRATA_INDEXER_CAND", "STRATA_PF_AHEAD", "STRATA_PF_EARLY", "STRATA_FEWROW_IL",
+               "STRATA_JOIN_COPIES",
+               "STRATA_SPLIT_CLOCK", "STRATA_EXPERTS_DROP_MISS", "STRATA_EXPERTS_USED_DECODE", "STRATA_X3B",
+               "STRATA_GATEUP_FUSE", "STRATA_QFUSE", "STRATA_PROMPT_FUSED", "STRATA_GPU_TIER_STATS",
+               "STRATA_CPU_Q8_1", "STRATA_IDLE_PREFETCH", "STRATA_X3B_SKIP_ENGRAM", "STRATA_SERVE_ROLLBACK_TAIL",
+               "STRATA_PROMPT_DISK",
+               # 1.0: built and reviewed, not measured in the engine yet
+               "STRATA_SERVE_DSPARK_KEEP", "STRATA_DSPARK_KEEP_WINDOW", "STRATA_PRESTAGE_NEXT",
+               "STRATA_TOOL_CHOICE_NONE", "STRATA_ENGRAM_Q6Q8",
+               "STRATA_THINK_FIRST",
+               "STRATA_PROMPT_SEED_VRAM", "STRATA_SINK_GUARD_PROMPT", "STRATA_ARENA_EXCLUSIVE",
+               "STRATA_D3_SPEC_LEARN", "STRATA_DSPARK_PEN",
+               "STRATA_PROMPT_VRAM_SETTLE", "STRATA_PROMPT_STATE_CHECK", "STRATA_ENGRAM_EARLY",
+               "STRATA_FOCUS", "STRATA_FOCUS2",
+               "STRATA_FN_HOST_LAYER",
+               "STRATA_CACHE_PARK", "STRATA_CACHE_PARK_MORE_GIB", "STRATA_ARENA_PROMPT_FIRST",
+               "STRATA_XQ_EARLY", "STRATA_CPU_SHARE_MID", "STRATA_CHUNK_XROWS")
         sh = script()
+        details = (ROOT / "docs" / "DETAILS.md").read_text(encoding="utf-8")
         for k in off:
+            self.assertRegex(details, rf"`{k}\b", f"{k} is not in docs/DETAILS.md")
             self.assertNotIn(k, launcher(), f"Start DeepSeek.bat sets {k}")
             self.assertNotIn(k, sh, f"ds41-engine.sh sets {k}")
             for p in sorted(SERVE.glob("strata-ds41*-win.json")):

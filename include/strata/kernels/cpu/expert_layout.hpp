@@ -70,6 +70,17 @@ bool cpu_gather_fast();
 /// cpu_gather_fast() and the CALLING THREAD runs on a performance core: CPUID 1Ah core type 40h on a hybrid CPU (its
 /// E-cores, 20h, gather slower than they assemble).  Probed once per thread: the pool pins each worker to one core.
 bool cpu_gather_fast_here();
+/// The CALLING THREAD runs on a performance core of a hybrid Intel CPU (CPUID 1Ah core type 40h; probed once per thread).
+/// Unlike cpu_gather_fast_here() it does not ask for AVX-VNNI, which some hypervisors hide (Windows 10 with Hyper-V
+/// on: CPUID 7.1 reads 0 on a 13600K).  Not hybrid, or STRATA_FORCE_ISA: no.
+bool cpu_perf_core_here();
+/// STRATA_IQ_FAST=1 (default off): the AVX2 i-quant kernels take over ggml-cpu's one-token rows where they are faster, and
+/// a performance core recognised by its core type (cpu_perf_core_here) runs the kIq256Gather2 decodes, for one token and for
+/// groups.  Every variant gives the same bits, so no output changes and each core may take its own.  Not on AVX-512 CPUs,
+/// in the older-CPU builds, or with STRATA_NO_IQ256.  set_iq_fast (tests, benches): 1 on where allowed, 0 off, -1 the
+/// environment's answer.
+bool iq_fast_on();
+void set_iq_fast(int on);
 /// Whether the AVX-2 expert kernels take their AVX-VNNI forms (vpdpwssd / vpdpbusd: Alder Lake, Sapphire Rapids and
 /// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4], not capped by
 /// STRATA_FORCE_ISA, and not an older-CPU build (STRATA_ISA_FLOOR, which stays on its floor and AVX2).

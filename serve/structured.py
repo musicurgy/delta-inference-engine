@@ -1,7 +1,8 @@
 """JSON response formats at the HTTP boundary: prompt once, validate before delivery.
 
-The native engine has no grammar decoder. Failed generations are errors, never
-silently retried or returned as successful structured output.
+An engine that can hold a reply to a schema gets it compiled as well (serve/json_grammar.py); the check here stays.
+Failed generations are errors, never returned as successful structured output, and retried only when the config asks for
+it ("structured_output_retry": one more attempt, server.format_retried).
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
@@ -57,7 +58,7 @@ class _TimedRe:
         try:
             return _regex.search(pattern, string, flags | _regex.V0, timeout=PATTERN_S, concurrent=True)
         except TimeoutError:
-            print(f"[strata] JSON schema: the pattern {str(pattern)[:80]!r} took over {PATTERN_S} s on "
+            print(f"[strata] JSON schema: a pattern of {len(str(pattern))} characters took over {PATTERN_S} s on "
                   f"{len(string):,} characters; counted as no match", flush=True)
             return None
 
@@ -162,6 +163,25 @@ def schema_validator(schema, what="response_format"):
 DIRECTIVE_POSITIONS = ("end", "start")
 
 
+class Continued:
+    """A validator for a reply that continues the assistant message the conversation ends with (a prefill): `prefill`
+    is that message's text, which the reply's JSON may have begun in."""
+
+    def __init__(self, validator, prefill):
+        self.iter_errors, self.prefill = validator.iter_errors, prefill
+
+
+def _prefill_of(messages) -> str:
+    """The text of the assistant message a conversation ends with, or ""."""
+    m = messages[-1] if messages else {}
+    if m.get("role") != "assistant" or m.get("tool_calls"):
+        return ""
+    content = m.get("content")
+    if isinstance(content, list):
+        content = "\n\n".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return content or ""
+
+
 def prepare_format(response_format, messages, with_tools=False, position="end"):
     if response_format is None:
         return messages, None
@@ -217,7 +237,8 @@ def prepare_format(response_format, messages, with_tools=False, position="end"):
             messages[0]["content"] = content + "\n\n" + directive
     else:
         messages.insert(0, {"role": "system", "content": directive})
-    return messages, validator
+    prefill = _prefill_of(messages)
+    return messages, Continued(validator, prefill) if "{" in prefill else validator
 
 
 def anthropic_format(req: dict):
@@ -241,22 +262,27 @@ def anthropic_format(req: dict):
     raise ValueError("output_config.format.type must be json_schema")
 
 
-def strict_tool_validators(tools) -> dict:
-    """C4: {tool name: validator} for the tools a request marks `"strict": true` (chat {"type": "function",
-    "function": {..., "strict": true}}, Responses' flat function tools, Anthropic's tools).  Only an explicit true
-    counts.  Without jsonschema installed nothing is checked (said once in the server window)."""
+def strict_tool_schemas(tools) -> dict:
+    """{tool name: parameters schema} for the tools a request marks `"strict": true` (see strict_tool_validators)."""
     out = {}
     for t in tools or []:
         if not isinstance(t, dict):
             continue
         fn = t.get("function") if isinstance(t.get("function"), dict) else t
-        if fn.get("strict") is not True or not isinstance(fn.get("name"), str):
-            continue
         schema = fn.get("parameters", fn.get("input_schema"))
-        if not isinstance(schema, dict) or jsonschema_modules() is None:
-            continue
-        out[fn["name"]] = schema_validator(schema, f"tool {fn['name']}")
+        if fn.get("strict") is True and isinstance(fn.get("name"), str) and isinstance(schema, dict):
+            out[fn["name"]] = schema
     return out
+
+
+def strict_tool_validators(tools) -> dict:
+    """C4: {tool name: validator} for the tools a request marks `"strict": true` (chat {"type": "function",
+    "function": {..., "strict": true}}, Responses' flat function tools, Anthropic's tools).  Only an explicit true
+    counts.  Without jsonschema installed nothing is checked (said once in the server window)."""
+    schemas = strict_tool_schemas(tools)
+    if not schemas or jsonschema_modules() is None:
+        return {}
+    return {name: schema_validator(schema, f"tool {name}") for name, schema in schemas.items()}
 
 
 def check_tool_call(name, arguments, validators) -> None:
@@ -327,6 +353,24 @@ def _extract_json(text: str) -> str:
 
 
 def validated_json(text, validator, finish):
+    prefill = getattr(validator, "prefill", None)
+    if prefill:
+        # the client puts the reply after the message it sent, so the two together are the JSON object; the reply is
+        # returned as written, up to the object's end.  A reply that is an object of its own is checked as usual
+        whole = prefill + (text or "")
+        found = _extract_json(whole)
+        end = whole.find(found) + len(found)
+        whole_before = end == len(prefill.rstrip()) and not (text or "").strip()     # nothing was left to write
+        if end > len(prefill) or whole_before:
+            try:
+                _validated(found, validator, finish)
+                return whole[len(prefill):end]
+            except StructuredOutputError:
+                pass
+    return _validated(text, validator, finish)
+
+
+def _validated(text, validator, finish):
     def pairs(items):
         obj = {}
         for key, value in items:

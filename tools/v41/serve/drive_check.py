@@ -22,9 +22,10 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 PATHS_BAT = os.path.join(ROOT, "ds41-paths.bat")
 GB = 1e9
-NEED_DEFAULT_GB = 385          # the default model while it downloads (setup_space.py)
+# the recommended model (Unsloth UD-IQ2_XXS with the drafter) while it downloads; 1017's default is a larger file
+NEED_DEFAULT_GB = 385 if os.environ.get("DS41_CHECKPOINT", "").strip() == "1017" else 325
 NEED_SMALLEST_GB = 250         # Unsloth UD-IQ1_S with the drafter
-SIZES = [("the default model", 375), ("Unsloth UD-IQ2_XXS", 309), ("Unsloth UD-IQ1_S, the smallest", 241)]
+SIZES = [("Unsloth UD-IQ2_XXS", 309), ("Unsloth UD-IQ1_M", 258), ("Unsloth UD-IQ1_S, the smallest", 241)]
 PROBE_URL = ("{endpoint}/nazeshinjite/DeepSeek-V4.1-Flash-1017-ds4-GGUF/resolve/main/"
              "DeepSeek-V4.1-Flash-1017-Q2.gguf")
 NEW_FOLDER = "DeepSeek-V4.1"   # on another drive: X:\DeepSeek-V4.1
@@ -50,7 +51,8 @@ def disk_types() -> tuple[dict, bool | None]:
         return {}, None
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                            _PS], capture_output=True, text=True, timeout=60)
+                            _PS], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=60, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return {}, None
     return parse_ps(r.stdout)
@@ -204,6 +206,7 @@ def write_models_folder(folder: str, bat: str = PATHS_BAT) -> bool:
     if not LINE.search(text):
         return False
     value = folder.replace("\\", "/").rstrip("/")
+    value = value.replace("%", "%%")        # (a .bat file reads a single % as the start of a variable)
     new = LINE.sub(lambda m: f'if not defined DS41_MODELS set "DS41_MODELS={value}"', text, count=1)
     with open(bat, "wb") as f:
         f.write(new.encode("utf-8"))
@@ -314,6 +317,8 @@ def choose(folder: str, drives: list[dict], answer=ask, out=print) -> str:
             if free is not None and free < NEED_SMALLEST_GB * GB:
                 out(f"  Note: {p[:2]} has {free / GB:.0f} GB free; the setup stops before the download if the model "
                     "does not fit.")
+            if len(p.rstrip("\\/")) == 2:       # "D:\": a folder of its own there (the scripts cannot use a bare drive)
+                p = f"{p[:2]}\\{NEW_FOLDER}"
             return os.path.normpath(p)
         out("  Please type a number from the list, or a full folder like D:\\" + NEW_FOLDER + ".")
 

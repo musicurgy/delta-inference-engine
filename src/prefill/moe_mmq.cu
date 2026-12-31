@@ -17,6 +17,7 @@
 #include <cstdint>
 #include "strata/prefill/mmq_kq_abi.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <cstdlib>
@@ -153,6 +154,97 @@ __global__ void swiglu_clamp_kernel(const float* __restrict__ gu, float* __restr
     const float g = fminf(interleaved ? row[2 * k] : row[k], lim);
     const float u = fminf(fmaxf(interleaved ? row[2 * k + 1] : row[n_ff + k], -lim), lim);
     h[i] = g / (1.0f + __expf(-g)) * u;
+}
+
+// ---- STRATA_MMQ_FUSE (bit-exact fusions; this file and quantize.cu are one target with the same nvcc flags)
+// One h value exactly as swiglu_kernel / swiglu_clamp_kernel make it.  The final product is __fmul_rn: in those
+// kernels h goes to memory, so the multiply is rounded on its own; here h feeds quantize's sums in registers, and a
+// plain `*` there could be contracted into an FMA with the following add (nvcc -fmad=true), which would change the
+// partial sums.  __fmul_rn is the same round-to-nearest multiply and is never contracted.
+template <bool clamp>
+__device__ __forceinline__ float fuse_swiglu1(float g, float u, float lim) {
+    if (clamp) {
+        g = fminf(g, lim);
+        u = fminf(fmaxf(u, -lim), lim);
+    }
+    return __fmul_rn(g / (1.0f + __expf(-g)), u);
+}
+// swiglu(_clamp)_kernel + llama.cpp's quantize_mmq_q8_1<ds_layout, false> (quantize.cu) with ids == nullptr: the
+// quantizer's body copied unchanged except that the 4 values come from fuse_swiglu1 instead of a float4 load of h.
+// Same grid (rows, column groups of 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ) and block, so the same lanes shuffle.
+template <mmq_q8_1_ds_layout ds_layout, bool clamp>
+__global__ void swiglu_quantize_kernel(const float* __restrict__ gu, void* __restrict__ vy, const int64_t ne00,
+                                       const int64_t ne0, const int ne1, const float lim) {
+    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    const int64_t r = blockIdx.x;
+
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne00) {
+        const float* row = gu + r * 2 * ne00;
+        const float4 g4 = *(const float4*) (row + i0), u4 = *(const float4*) (row + ne00 + i0);
+        xi.x = fuse_swiglu1<clamp>(g4.x, u4.x, lim);
+        xi.y = fuse_swiglu1<clamp>(g4.y, u4.y, lim);
+        xi.z = fuse_swiglu1<clamp>(g4.z, u4.z, lim);
+        xi.w = fuse_swiglu1<clamp>(g4.w, u4.w, lim);
+    }
+    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs     = i0 % QK8_1_MMQ;
+
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+#pragma unroll
+    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    float sum;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+        }
+    }
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x * d_inv);
+    q.y = roundf(xi.y * d_inv);
+    q.z = roundf(xi.z * d_inv);
+    q.w = roundf(xi.w * d_inv);
+    const float d = 1.0f / d_inv;
+
+    const int64_t ib = k_block * ne1 + r;
+    char4* yqs4 = (char4*) y[ib].qs;
+    yqs4[iqs / 4] = q;
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            y[ib].d2s6[2 + iqs / 16] = sum;
+            if (iqs % 64 == 0) {
+                y[ib].d2s6[iqs / 64] = d;
+            }
+        }
+    } else if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            y[ib].ds4[iqs / 32] = make_half2(d, sum);
+        } else {
+            y[ib].d4[iqs / 32] = d;
+        }
+    }
+}
+// xq block (k, i) = src block (k, ids[i]): blocks of 144 bytes (9 uint4), k over the padded row's 128-value groups
+__global__ void gather_q8_kernel(const uint4* __restrict__ src, int64_t n_src, const int32_t* __restrict__ ids,
+                                 uint4* __restrict__ dst, int64_t rows, int64_t nkb) {
+    constexpr int W = (int) (sizeof(block_q8_1_mmq) / sizeof(uint4));
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nkb * rows * W) return;
+    const int64_t w = i % W, b = i / W, r = b % rows, k = b / rows;
+    dst[i] = src[(k * n_src + ids[r]) * W + w];
 }
 // swiglu_kernel on the MMQ gate/up output with each expert's gate and up scales applied as it is read: the products
 // scale_gu_rows stored, without the pass that stored them
@@ -486,6 +578,46 @@ void swiglu_clamp(const float* gu, float* h, int64_t rows, int64_t n_ff, bool in
     if (rows <= 0) return;
     swiglu_clamp_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved, limit);
     ck(cudaGetLastError(), "swiglu_clamp");
+}
+
+int q8_layout(int t) {
+    if (t < 0 || t >= GGML_TYPE_COUNT || !supported(t) || fp4_activations(t)) return -1;
+    return (int) mmq_get_q8_1_ds_layout((ggml_type) t);
+}
+
+void gather_q8(const void* src, int64_t n_src, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream) {
+    static_assert(sizeof(block_q8_1_mmq) % sizeof(uint4) == 0, "q8_1 MMQ blocks are whole uint4s");
+    if (rows <= 0) return;
+    const int64_t nkb = pad512(cols) / QK8_1_MMQ, W = (int64_t) (sizeof(block_q8_1_mmq) / sizeof(uint4));
+    gather_q8_kernel<<<blocks(nkb * rows * W), 256, 0, (cudaStream_t) stream>>>((const uint4*) src, n_src, ids,
+                                                                                (uint4*) xq, rows, nkb);
+    ck(cudaGetLastError(), "gather_q8");
+}
+
+void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_ff, float limit, void* stream) {
+    if (rows <= 0) return;
+    const int lay = q8_layout(t);
+    if (lay < 0 || n_ff % 4 != 0) {
+        std::fprintf(stderr, "prefill mmq: swiglu_quantize: type %d / n_ff %lld not covered\n", t, (long long) n_ff);
+        std::exit(1);
+    }
+    // quantize_mmq_q8_1_cuda's launch for ne0 = pad512(n_ff), ne1 = rows, ne2 = ne3 = 1
+    const int64_t ne0 = pad512(n_ff);
+    const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 nb((unsigned) rows, (unsigned) block_num_y, 1), bs(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool clamp = std::isfinite(limit);
+#define STRATA_SWQ(L) \
+    if (clamp) swiglu_quantize_kernel<L, true><<<nb, bs, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, limit); \
+    else swiglu_quantize_kernel<L, false><<<nb, bs, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, limit)
+    switch ((mmq_q8_1_ds_layout) lay) {
+        case MMQ_Q8_1_DS_LAYOUT_D4: STRATA_SWQ(MMQ_Q8_1_DS_LAYOUT_D4); break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4: STRATA_SWQ(MMQ_Q8_1_DS_LAYOUT_DS4); break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6: STRATA_SWQ(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
+        default: std::fprintf(stderr, "prefill mmq: swiglu_quantize: layout %d\n", lay); std::exit(1);
+    }
+#undef STRATA_SWQ
+    ck(cudaGetLastError(), "swiglu_quantize");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

@@ -1,12 +1,29 @@
 // tools/v41/engine/ds41_dense.cpp - see ds41_dense.hpp.  Line references are to DeepSeek's inference/model.py.
+#include "ds41_prefix_fine.hpp"
+#include "ds41_together.hpp"     // STRATA_READ_TOGETHER
 #include "ds41_dense.hpp"
+#include "ds41_sink.hpp"       // STRATA_SINK_GUARD_PROMPT
+#include "ds41_sink_route.hpp"
+#include "ds41_rowbias.hpp"    // STRATA_ROUTE_BIAS_ROWS
+#include "ds41_ring.hpp"
+#include "ds41_cand.hpp"       // STRATA_INDEXER_CAND
 #include "ds41_embd.hpp"
 
 #include "ds41_engram.hpp"
+#include "ds41_focus.hpp"     // STRATA_FOCUS, STRATA_FOCUS2: mix()
 #include "ds41_ops.hpp"
+#include "ds41_attn_heads.hpp"
 #include "ds41_env.hpp"
+#include "ds41_state_ring.hpp"   // STRATA_STATE_RING: the ratio-2 compressor state by position
+#include "ds41_route_pack.hpp"   // STRATA_ROUTE_PACK / STRATA_ROUTE_ZC: the routing readback in one piece
 #include "ds41_fatal.hpp"
 #include "ds41_unmap.hpp"
+#include "ds41_kvgrow.hpp"         // STRATA_KV_START
+#ifdef DS41_HAVE_VMM
+#include "strata/core/vmm.hpp"
+#endif
+#include "ds41_prompt_place.hpp"   // STRATA_PROMPT_STATE_CHECK
+#include "ds41_prompt_disk.hpp"   // STRATA_PROMPT_DISK: the row structs
 
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
@@ -15,6 +32,7 @@
 #ifdef DS41_HAVE_CUDA
 #include "ggml-cuda.h"
 #endif   // ggml_cgraph::uid (graph reuse)
+#include "ds41_late.hpp"
 #ifdef DS41_HAVE_X3B_GATE
 #include "ds41_x3b_gate.hpp"   // STRATA_X3B: the device-side gate
 #endif
@@ -212,6 +230,7 @@ bool smart_router() {
 
 struct Ds41Dense::Impl {
     std::function<bool()> oom_hook;       // set_oom_hook: frees device memory when a graph buffer does not fit
+    std::function<void()> launch_hook;    // set_launch_hook: work for the time a launched graph runs
     Ds41DenseConfig cfg;
     Ds41Geometry g;
     std::unique_ptr<GgufModel> model;
@@ -224,12 +243,27 @@ struct Ds41Dense::Impl {
     std::string err;
 
     int64_t D = 0, HC = 0, DH = 0, DHR = 0, NH = 0, OG = 0, OL = 0, OGD = 0, RQ = 0, SWA = 0, RAW = 0;
+    int64_t SR = ds41_state_ring::kClassic;   // rows of the ratio-2 state ring (STRATA_STATE_RING)
     int64_t IH = 0, ID = 0, ITOP = 0, NE = 0, NU = 0, NFF = 0, NC = 0, CB = 0, CBS = 0, EC = 0, ED = 0;
     int64_t cmax[3] = { 0, 0, 0 };        // compressed rows per ratio (index 1 / 2)
 
     // ---- persistent state (sctx / sbuf)
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
+    // STRATA_KV_START: every comp / idxk in one range of card addresses, backed for kv_pos positions (0 = off: in sbuf)
+    int64_t kv_pos = 0;
+    std::vector<ds41_kvgrow::Table> kv_tab;
+    std::vector<ggml_tensor *> kv_t;       // [tables]
+    ggml_backend_buffer_t kv_buf = nullptr;   // a few bytes: the buffer the tensors name, for its device and its copy functions
+#ifdef DS41_HAVE_VMM
+    strata::core::VmmRange kv_range;
+#endif
+    int64_t kv_limit() const { return kv_pos > 0 ? kv_pos : (int64_t) cfg.ctx_max; }
+    /// how much of a copy of n bytes at off of t the card has room for
+    size_t kv_fit(const ggml_tensor * t, size_t off, size_t n) const {
+        if (kv_pos > 0) for (size_t i = 0; i < kv_t.size(); ++i) if (kv_t[i] == t) return (size_t) ds41_kvgrow::fit(kv_tab[i], kv_pos, off, n);
+        return n;
+    }
     ggml_tensor * x_state = nullptr;      // [D, HC, NC]
     ggml_tensor * pre_state = nullptr;    // [HC, NC]   the next attention's pre-mix
     ggml_tensor * hap = nullptr;          // [D, HC, NC] the FFN residual (hc_post of the attention)
@@ -237,6 +271,10 @@ struct Ds41Dense::Impl {
     ggml_tensor * post_f = nullptr;       // [HC, NC]
     ggml_tensor * comb_f = nullptr;       // [HC, HC, NC]
     ggml_tensor * shexp = nullptr;        // [D, NC]
+    ggml_tensor * i_gate = nullptr;       // [2, layers] STRATA_LAYER_SCAN: factor of a layer's attention, of its routed experts (null = off, no node)
+    ggml_tensor * cap_attn = nullptr;     // [D, S]     --focus-capture: a span's attention output (null = off, no node)
+    std::vector<float> cap_host;
+    std::function<void(int, int64_t, int, const float *)> cap_fn;
     ggml_tensor * o_fn = nullptr;         // [D, NC]    ffn_norm activation (the routed experts' input)
     ggml_tensor * o_ids = nullptr;        // I32 [NU, NC]
     ggml_tensor * o_wts = nullptr;        // [NU, NC]
@@ -253,13 +291,18 @@ struct Ds41Dense::Impl {
         ggml_tensor * raw = nullptr;      // [DH, RAW]       window K (= V), post-RoPE
         ggml_tensor * comp = nullptr;     // [DH, cmax + 1]  compressed KV (kv sources); row cmax = spare
         ggml_tensor * idxk = nullptr;     // [ID, cmax + 1]  indexer keys (kv sources)
-        ggml_tensor * st_kv = nullptr;    // [DH, 2]         ratio-2 compressor state (values)
-        ggml_tensor * st_sc = nullptr;    // [DH, 2]         ... (scores)
+        ggml_tensor * st_kv = nullptr;    // [DH, SR]        ratio-2 compressor state (values)
+        ggml_tensor * st_sc = nullptr;    // [DH, SR]        ... (scores)
         ggml_tensor * sel = nullptr;      // I32 [ITOP, NC]  top-k rows (index sources)
         ggml_tensor * selm = nullptr;     // F32 [ITOP, NC]  0 / -inf (row visible to the query)
         ggml_tensor * raw_snap = nullptr, * st_kv_snap = nullptr, * st_sc_snap = nullptr;   // snapshot()
         ggml_tensor * tring = nullptr;    // [DH, TR]        STRATA_SNAP_TAIL: the window rows again, slot = pos % TR (never read by a graph)
         ggml_tensor * rbias = nullptr;    // F32 [NE]        selection-only routing bias (set_route_bias), 0 = model routing
+        ggml_tensor * rbias0 = nullptr;   // F32 [NE]        STRATA_SINK_GUARD_PROMPT: position 0's own bias (null = switch off)
+        ggml_tensor * rb_rows = nullptr;  // F32 [NE, 2]     STRATA_ROUTE_BIAS_ROWS: the penalties alone | the model's bias + 1 on the card's experts
+        std::vector<float> bias0;         // ... its values, uploaded when a pass at position 0 routes this layer; empty = rbias
+        bool capture = false;             // --focus-capture: its attention output goes to cap_attn
+        ggml_tensor * focus = nullptr;    // F32 [D]         STRATA_FOCUS: added to the attention output (null = not built)
     };
     int snap_pos = -1;
     // ---- STRATA_SNAP_TAIL (cfg.snap_tail; 0 = off and none of this exists): a longer window tail per snapshot.  A
@@ -277,8 +320,11 @@ struct Ds41Dense::Impl {
     // sub-batch boundary of the read), copied to host memory - the rings a snapshot taken at pc_pos would hold.  The read
     // goes on past pc_pos; take_prefix_capture() adds the position-indexed rows afterwards (they stay in place).
     struct PrefixRings { std::vector<uint8_t> raw, st_kv, st_sc; bool got = false; };
-    int64_t pc_pos = -1;
-    std::vector<PrefixRings> pc;
+    // STRATA_SHARED_PREFIX_FINE: two positions, which need not be sub-batch boundaries (run_spans ends a span there).
+    // [2]: STRATA_SHARED_PREFIX_TOP's, where the layers past last_kv end a span too.
+    int64_t pc_pos[3] = { -1, -1, -1 };
+    std::vector<PrefixRings> pc[3];
+    bool pc_armed() const { return pc_pos[0] >= 0 || pc_pos[1] >= 0 || pc_pos[2] >= 0; }
     struct ParkedRows { ggml_tensor * t; size_t off; std::vector<uint8_t> b; };
     std::vector<ParkedRows> parked;     // park(): host copies of the snapshot rings + the cache rows an unrelated request overwrites
     int parked_pos = -1;
@@ -302,6 +348,7 @@ struct Ds41Dense::Impl {
     // The floor belongs to the state it describes (0.94 fix): the snapshot keeps the floor it was taken with, and so do
     // the park and every SavedConv; restore() / unpark() / load_conv() bring it back with the rows.
     int64_t snap_floor = -1, parked_floor = -1;
+    int64_t snap_top = -1, parked_top = -1;   // the highest position the snapshot / parked window ring holds (snapshot())
     int last_kv = -1;                     // the last kv source layer
     ggml_tensor * i_wslot = nullptr;      // I32 [min(NC, RAW)]  ring slots of the pass's last rows
     ggml_tensor * i_tslot = nullptr;      // I32 [min(NC, TR)]   STRATA_SNAP_TAIL: tring slots of the pass's last rows
@@ -309,7 +356,7 @@ struct Ds41Dense::Impl {
     ggml_tensor * i_cslot[3] = {};        // I32 [NC]   compressed row each token writes (spare if its group is open)
     ggml_tensor * i_cpos[3] = {};         // I32 [NC]   RoPE position of that row (group start)
     ggml_tensor * i_sidx = nullptr;       // I32 [2 * NC] ratio-2 state rows per token, of [state ring | pass states]
-    ggml_tensor * i_sslot = nullptr;      // I32 [min(NC, 2)]
+    ggml_tensor * i_sslot = nullptr;      // I32 [min(NC, SR)]
     // upload_span's last (pos0, col0, n): its four index tensors depend only on these, not on the layer, so the 39
     // layers after the first skip identical re-uploads.  Those tiny H2D copies queued behind the chunk prestage's
     // ~1.5 GiB DMA of the next layer's experts and cost ~65 ms a layer (~2.5 s a turn).  Any other writer of the four
@@ -320,6 +367,7 @@ struct Ds41Dense::Impl {
     ggml_tensor * i_eng[2] = {};          // F32 [EC * ED, NC]  Engram rows
     ggml_tensor * neg_ramp = nullptr;     // F32 [cmax1]  -i     (constant)
     ggml_tensor * blk_ramp = nullptr;     // F32 [cmax1 / CBS + 1]  i (constant)
+    ggml_tensor * row_iota = nullptr;     // I32 [cmax1]  i (constant), only with STRATA_INDEXER_CAND in use (null: off)
     ggml_tensor * zpad16 = nullptr;       // F16 [DH, 1] zeros: the flash-attn key padding (STRATA_ATTN_F16_GATHER)
     ggml_tensor * zidx = nullptr;         // I32 [kZidx] zeros: gathers that zero row once per pad slot
     // STRATA_ATTN_F16_GATHER=1 (CUDA): the attention's key rows are gathered straight into F16 and concatenated /
@@ -335,11 +383,36 @@ struct Ds41Dense::Impl {
     // ---- the layer-major prompt batch (begin_batch): S = the dense sub-batch size, batch = B, span_cap per sub-batch
     int64_t S = 1, batch = 0, col0 = 0;
     int batch_pos0 = 0;                             // the batch's first position
+    // ---- STRATA_READ_TOGETHER (together_begin .. together_drop; tg empty = off): the batch's columns belong to several prompts.
+    // What a pass keeps outside the columns exists once: the rings, and the compressed rows of the kv source layers.  Each
+    // layer's rings are set to a prompt's own before its spans and taken after them; a source layer's rows from position
+    // tg_common on belong to prompt tg_owner[layer] and change hands when another one's spans read them.  All in host memory,
+    // about 2 KB a token.
+    struct TogetherRows { std::vector<uint8_t> raw, st_kv, st_sc, comp, comp1, idxk, idxk1; };   // comp1 / idxk1: the spare row
+    struct TogetherOne { const std::vector<int> * ids = nullptr; int64_t from = 0, end = 0, floor = -1, kernel_end = -1;
+                         std::shared_ptr<Ds41Dense::SavedConv> base; std::vector<TogetherRows> ly; };
+    std::vector<together::Seg> tg;
+    std::vector<TogetherOne> tg_who;
+    std::vector<int> tg_owner;
+    int64_t tg_common = 0;
+    int tg_cut = 0;
+    int64_t pos_of(int64_t col) const {             // the position of a column of the layer-major batch
+        const together::Seg * s = tg.empty() ? nullptr : together::at(tg, (int) col);
+        return s ? s->pos + (col - s->col) : (int64_t) batch_pos0 + col;
+    }
+    bool captures(int64_t col) const {              // whether this column's prompt is the one whose restore points are armed
+        const together::Seg * s = tg.empty() ? nullptr : together::at(tg, (int) col);
+        return !s || s->who == 0;
+    }
     std::vector<std::array<int64_t, 3>> span_cap;   // [sub-batch][ratio] pass_cap
     // A sub-batch whose graph does not fit is run as narrower spans (attn_router_span): span_max is the width that
     // fitted, kept for the rest of the prompt (release_pass resets it); 0 = the full sub-batch.  alloc_failed: the last
     // compute() failed in the graph allocation (not in the compute) - the only failure a narrower span can cure.
     int64_t span_max = 0;
+    // STRATA_ATTN_HEADS (ds41_attn_heads.hpp): where the prompt being read ends (-1 = not told), and the heads a block for the
+    // span being built (0 = ggml's choice) - set by span_attn_one around its own build_attn only, so no other graph has it
+    int64_t prompt_end = -1;
+    int attn_heads = 0;
     bool alloc_failed = false;
     // The indexer's selection over a long context (build_attn): its [visible compressed rows x queries] score / mask
     // tensors are built for at most idx_tile elements at a time (query chunks); 0 = one piece.  Default 2^28 = a 512K
@@ -353,9 +426,41 @@ struct Ds41Dense::Impl {
     ggml_backend_buffer_t lpin = nullptr;
     float * lpin_p = nullptr;
     size_t lpin_n = 0;
+    ggml_backend_buffer_t tpin = nullptr;   // STRATA_TAP_ASYNC=1: three pinned slots of kTapRows states (read_state_async)
+    static constexpr int64_t kTapRows = 16;
+    // STRATA_ROUTE_PACK=1 / STRATA_ROUTE_ZC=N (both default off; ds41_route_pack.hpp): a pass of up to 16 rows writes its
+    // routing behind its fn rows in o_fn, and the block comes back as ONE copy into this pinned buffer; passes of >= N rows
+    // (ZC) have the graph's last kernel write it there instead.  rpk_p: the buffer, null = off or not pinned.
+    RoutePack rpk;
+    bool rpk_copy = false;
+    int64_t rpk_zc = 0;
+    ggml_context * rpk_ctx = nullptr;
+    ggml_backend_buffer_t rpk_buf = nullptr;
+    ggml_tensor * rpk_t = nullptr;        // F32, the whole buffer: the ZC graphs' destination
+    char * rpk_p = nullptr;
+    bool rpk_said[3] = { false, false, false };
     // the attention-sink watch (Ds41Dense::sink_watch): [2][kSinkRows][HC] floats (slot 0 = the tap layer, slot 1 =
     // after the last layer), pinned; sink_mid_n = rows the tap layer captured in this pass (begin / begin_batch clear it)
     std::vector<float> sink_host;
+    // STRATA_JOIN_COPIES=1 (off): every layer's rbias is a row of this one tensor [NE, nl], rb_host mirrors the whole of it, and
+    // between route_bias_begin and _end only the mirror is written; _end sends the touched layers' rows as one copy
+    // STRATA_ROUTE_BIAS_ROWS (off): with it a layer has three rows there (rbias, then rb_rows' two)
+    ggml_tensor * rb_all = nullptr;
+    std::vector<float> rb_host;
+    int64_t rb_per = 1;
+    // STRATA_ROUTE_BIAS_ROWS: the rows' own biases.  rr_next is what set_route_rows announced for the next begin(); that pass
+    // takes it (rr_n = its rows) or, like every other pass, routes with rbias (rr_n = 0)
+    static constexpr int kRowBias = 16;
+    ggml_tensor * rr_f = nullptr;         // F32 [kRowBias]
+    // STRATA_LATE (ds41_late.hpp): post_f of the layer before and this layer's attention comb, kept by every small pass's attention
+    ggml_tensor * lt_post = nullptr;      // [HC, kRowBias]
+    ggml_tensor * lt_comb = nullptr;      // [HC, HC, kRowBias]
+    ggml_backend_event_t lt_ev = nullptr;
+    std::vector<float> rr_next, rr_card, rr_model;   // announced | on the card | every layer's own bias [nl][NE]
+    int rr_n = 0;
+    ggml_tensor * o_score = nullptr;      // F32 [NE, kRowBias]  STRATA_ROUTE_TRACE_W=2: the router's own scores of a small pass
+    bool rb_open = false;
+    int rb_lo = 0, rb_hi = -1;
     int sink_mid_n = 0, sink_n = 0, sink_row0 = 0;
     long sink_seq = 0;
     bool fn_host = true;                  // attn_router_span copies fn to host_fn (set_batch_fn_host; wide batches: off)
@@ -575,7 +680,7 @@ struct Ds41Dense::Impl {
 
     ~Impl() {
         // STRATA_ENGRAM_READAHEAD: no read may still write into the row buffers freed with this object
-        if (std::getenv("STRATA_ENGRAM_READAHEAD") && std::atoi(std::getenv("STRATA_ENGRAM_READAHEAD")) > 0) {
+        if (Ds41Engram::early_env() || (std::getenv("STRATA_ENGRAM_READAHEAD") && std::atoi(std::getenv("STRATA_ENGRAM_READAHEAD")) > 0)) {
             std::string e;
             if (eng_ahead) { Ds41Engram::cancel(eng_ahead); engram.wait(eng_ahead, e); }
             if (eng_batch) { Ds41Engram::cancel(eng_batch); engram.wait(eng_batch, e); }
@@ -585,10 +690,12 @@ struct Ds41Dense::Impl {
         g_x3b_gated = false;
 #endif
         dsync();   // STRATA_DENSE_ASYNC: nothing may still run in the buffers freed here
+        if (lt_ev) ggml_backend_event_free(lt_ev);
         if (parked_dec.valid) free_world(parked_dec);
         if (nbuf) ggml_backend_buffer_free(nbuf);
         if (nctx) ggml_free(nctx);
         if (sbuf) ggml_backend_buffer_free(sbuf);
+        if (kv_buf) ggml_backend_buffer_free(kv_buf);
         if (ibuf) ggml_backend_buffer_free(ibuf);
         if (sctx) ggml_free(sctx);
         if (ictx) ggml_free(ictx);
@@ -597,6 +704,9 @@ struct Ds41Dense::Impl {
         if (zc_buf) ggml_backend_buffer_free(zc_buf);
         if (zc_ctx) ggml_free(zc_ctx);
         if (lpin) ggml_backend_buffer_free(lpin);
+        if (tpin) ggml_backend_buffer_free(tpin);
+        if (rpk_buf) ggml_backend_buffer_free(rpk_buf);
+        if (rpk_ctx) ggml_free(rpk_ctx);
         if (own_backend && backend) ggml_backend_free(backend);
     }
     ggml_tensor * W(const std::string & n) const { return w.get(n); }
@@ -830,6 +940,24 @@ struct B {
     void hc_mixes(ggml_tensor * x, ggml_tensor * fn, ggml_tensor * sc, ggml_tensor * bs,
                   ggml_tensor ** pre, ggml_tensor ** post, ggml_tensor ** comb) const {
         const int64_t HC = g->hc, nt = x->ne[2], D = g->n_embd;
+#if defined(STRATA_DSV41_HC_MIX)
+        if (ds41_hc_one_on() && !im->cpu) {   // STRATA_HC_ONE
+            ggml_tensor * x2 = ggml_reshape_2d(c, x, HC * D, nt);
+            if (ds41_hc_one_fits(x2, fn, HC)) {
+                ggml_tensor * mix = ds41_hc_one(c, x2, fn, sc, bs, (float) g->hc_eps, (int32_t) g->hc_iters, (float) g->rms_eps);
+                *pre  = ggml_view_2d(c, mix, HC, nt, mix->nb[1], 0);
+                *post = ggml_view_2d(c, mix, HC, nt, mix->nb[1], (size_t) nt * mix->nb[1]);
+                *comb = ggml_view_3d(c, mix, HC, HC, nt, mix->nb[1], (size_t) HC * mix->nb[1], (size_t) (2 * nt) * mix->nb[1]);
+                static const bool said = (std::fprintf(stderr, "ds41_dense: STRATA_HC_ONE: in use\n"), true);
+                (void) said;
+                return;
+            }
+            if (nt <= 16) {   // (more rows: a prompt, not its work)
+                static const bool said = (std::fprintf(stderr, "ds41_dense: STRATA_HC_ONE: off, this file's hyper-connection matrices are not plain F32\n"), true);
+                (void) said;
+            }
+        }
+#endif
         ggml_tensor * flat = ggml_rms_norm(c, ggml_reshape_2d(c, x, HC * D, nt), (float) g->rms_eps);
         ggml_tensor * mixes = ggml_mul_mat(c, fn, flat);                                  // [24, n]
         ggml_mul_mat_set_prec(mixes, GGML_PREC_F32);
@@ -923,7 +1051,7 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool wait) {
     const double tq0 = g_dprof_on ? dprof_now() : 0;
     bool ok_alloc = a.alloc(gf, reuse);
     const double tq1 = g_dprof_on ? dprof_now() : 0;
-    if (!ok_alloc && oom_hook && oom_hook()) {   // something gave VRAM back: once more
+    while (!ok_alloc && oom_hook && oom_hook()) {   // something gave VRAM back: once more (each thing is given back once, so this ends)
         std::fprintf(stderr, "ds41_dense: graph buffer did not fit - freed the tier's prestage region, retrying\n");
         ok_alloc = a.alloc(gf, false);
     }
@@ -955,10 +1083,28 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool wait) {
     } else if (!wait && ready && !cpu && dense_async()) {
         if (ggml_backend_graph_compute_async(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
         g_async_be = backend;
+        if (launch_hook) launch_hook();
+    } else if (launch_hook && !cpu) {   // STRATA_STAGE_AHEAD: the same two calls as below, with the hook between them
+        if (ggml_backend_graph_compute_async(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
+        launch_hook();
+        ggml_backend_synchronize(backend);
+        if (g_async_be == backend) g_async_be = nullptr;
     } else {
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
         if (g_async_be == backend) g_async_be = nullptr;   // the wait above covered the pending launch too
     }
+#if defined(GGML_DSV41_KV_GATHER)
+    // STRATA_KV_GATHER: said once, when a graph that has the op has been launched (build_attn leaves it out without a word
+    // where a type does not fit)
+    static bool kvg_look = [] { const char * e = ds41_env("STRATA_KV_GATHER", "STRATA_P3_KVGATHER"); return e && e[0] == '1'; }();
+    for (int i = 0; kvg_look && i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->op != GGML_OP_DSV41_KV_GATHER) continue;
+        std::fprintf(stderr, "ds41: STRATA_KV_GATHER in use: the first graph with the op ran (%s, %lld x %lld x %lld)\n",
+                     cached ? "decode" : "pass", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+        kvg_look = false;
+    }
+#endif
     if (g_dprof_on && g_dprof_slot >= 0) { g_dprof[1] += tq1 - tq0; g_dprof[2] += dprof_now() - tq1; }
     if (reuse && gf->uid != 0) x3b_count(*this, gf);   // STRATA_X3B: how often this allocation of the graph launched
     return true;
@@ -990,8 +1136,10 @@ static bool pass_graphs_on(int64_t n) {
 // STRATA_FUSE_ROUTER=1 (default off): the router's tail - sqrt(softplus), the two bias adds, top-k, the weight gather,
 // sum, div and scale, ~11 kernels per layer-pass - and the prefetch prediction's top-16 (~5) as ONE ggml_dsv4_route
 // each, the router's weights written straight into o_wts.  The same float steps (ggml-cuda/dsv4-hc.cu): bit-identical
-// ids and weights.  Kernel listing 2026-10-24: each kernel removed also saves ~1.7 us of WDDM graph launch.  CUDA only;
-// the plain router only (no smart router / margin); the vision bias through ggml_dsv4_route_vl.
+// ids and weights.  Kernel listing 2026-10-24: each kernel removed also saves ~1.7 us of WDDM graph launch.  CUDA only
+// (the CPU op is not bit-exact with the CPU chain, whose top-k is unstable on ties); the plain router and STRATA_RB_MARGIN
+// (ggml_dsv4_route_set_margin; STRATA_RB_MARGIN_FUSED=0 keeps the stock chain), not the smart router; the vision bias
+// through ggml_dsv4_route_vl.
 static bool fuse_router(const Ds41Dense::Impl & im) {
     static const bool on = env_on("STRATA_FUSE_ROUTER", false) || env_on("STRATA_FUSE", false);
     return on && !im.cpu;
@@ -1086,7 +1234,7 @@ static void read_pred_rows(Ds41Dense::Impl & im, ggml_tensor * o, int64_t n, int
 // ---- the attention-sink watch (see Ds41Dense::sink_watch in the header).  spark-ds41f (patch 0221, vLLM
 // models/deepseek_v4_1/nvidia/model.py) keeps hidden_states[:, :, 2455] after the last layer's mhc.post, before the hc
 // collapse and the final norm, and flags a sampled row when max over the 4 streams of |value| > threshold.  Here that
-// state is x_state [D, HC, NC] when the head runs.  Off unless STRATA_SINK_TRACE or STRATA_SINK_REJECT is set.
+// state is x_state [D, HC, NC] when the head runs.  Off unless STRATA_SINK_TRACE, STRATA_SINK_REJECT or _REPAIR is set.
 struct SinkWatch { bool on = false, mid = false; int64_t col = 2455; int layer = 20; };
 static const SinkWatch & sink_cfg() {
     static const SinkWatch w = [] {
@@ -1094,7 +1242,8 @@ static const SinkWatch & sink_cfg() {
         const char * tr = std::getenv("STRATA_SINK_TRACE");
         const char * rj = std::getenv("STRATA_SINK_REJECT");
         c.mid = tr && tr[0] && tr[0] != '0';
-        c.on = c.mid || (rj && std::atof(rj) > 0.0);
+        const char * rp = std::getenv("STRATA_SINK_REPAIR");
+        c.on = c.mid || (rj && std::atof(rj) > 0.0) || (rp && std::atof(rp) > 0.0);
         if (const char * e = std::getenv("STRATA_SINK_COL")) c.col = std::atoll(e);
         if (const char * e = std::getenv("STRATA_SINK_LAYER")) c.layer = std::atoi(e);
         return c;
@@ -1110,6 +1259,11 @@ static void sink_enqueue(Ds41Dense::Impl & im, int slot, int64_t row0, int64_t n
     nr = std::min<int64_t>(nr, Ds41Dense::kSinkRows);
     if (row0 < 0 || row0 + nr > im.x_state->ne[2]) return;
     float * dst = im.sink_host.data() + (size_t) slot * Ds41Dense::kSinkRows * (size_t) im.HC;
+    if (im.rb_all && nr > 0 && im.x_state->nb[2] == (size_t) im.HC * im.x_state->nb[1]) {   // STRATA_JOIN_COPIES: the same values as one strided copy
+        ggml_backend_tensor_get_2d_async(im.backend, im.x_state, dst, (size_t) row0 * im.x_state->nb[2] + (size_t) w.col * sizeof(float),
+                                         sizeof(float), (size_t) (nr * im.HC), im.x_state->nb[1], sizeof(float));
+        return;
+    }
     for (int64_t r = 0; r < nr; ++r)
         for (int64_t s = 0; s < im.HC; ++s) {
             const size_t off = (size_t) (row0 + r) * im.x_state->nb[2] + (size_t) s * im.x_state->nb[1] + (size_t) w.col * sizeof(float);
@@ -1229,8 +1383,58 @@ static bool shexp_late_launch(Ds41Dense::Impl & im, int il, int64_t n) {
     return im.compute(pass_graph(im, { il, 21, 0, n }, [&](ggml_context * c, ggml_tensor **) { return build_shexp(im, c, il, n); }).gf, true, false);
 }
 
+// STRATA_ROUTE_PACK / STRATA_ROUTE_ZC: how an attn_router pass of n rows (columns 0..n - 1) returns its routing - 0: one
+// copy per tensor, 1: packed behind the fn rows, one copy, 2: packed, written to the host by the graph.  The same answer
+// when the graph is built and when it is read: the switches are fixed at init, and a cached graph lives and dies (or is
+// parked) with the NC columns it was built for.
+static int route_mode(const Ds41Dense::Impl & im, int64_t n) {
+    if (!im.rpk_p || n > RoutePack::kRows || n >= im.NC) return 0;   // (the routing needs column n)
+    if (im.rpk_zc > 0 && n >= im.rpk_zc) return 2;
+    return im.rpk_copy ? 1 : 0;
+}
+
+// STRATA_SINK_GUARD_PROMPT: does this graph's first row route with its own bias?  Only the row at position 0 of a layer
+// whose rbias leaves the BOS-sink experts out (set_route_bias' `first`)
+static bool first_row_own(const Ds41Dense::Impl & im, int il, int64_t col0) {
+    const auto & L = im.ly[(size_t) il];
+    return L.rbias0 && !L.bias0.empty() && im.pos0 == 0 && col0 == 0;
+}
+static void first_row_upload(Ds41Dense::Impl & im, int il) {
+    auto & L = im.ly[(size_t) il];
+    dset(L.rbias0, L.bias0.data(), 0, L.bias0.size() * 4);
+}
+
+// STRATA_ROUTE_BIAS_ROWS: a pass that routes with one bias a row has graphs of its own (the kinds and output keys of the
+// others stay below 100 and 10000), so no other pass can read those tensors
+static int rr_kind(const Ds41Dense::Impl & im) { return im.rr_n > 0 ? 100 : 0; }
+static int rr_key(const Ds41Dense::Impl & im, int k) { return im.rr_n > 0 ? k + 10000 : k; }
+static ggml_tensor * rr_part(const Ds41Dense::Impl & im, ggml_context * gc, int il, int part) {   // 0: the penalties, 1: the experts on the card
+    ggml_tensor * t = im.ly[(size_t) il].rb_rows;
+    return ggml_view_1d(gc, t, im.NE, (size_t) part * t->nb[1]);
+}
+// the row's selection bias as stock ops: ((on - bias) * b[row]) + bias, the steps ggml_dsv4_route_vl folds in
+static ggml_tensor * rr_bias(Ds41Dense::Impl & im, ggml_context * gc, int il, ggml_tensor * like) {
+    ggml_tensor * bt = ggml_reshape_2d(gc, im.BL(il, "exp_probs_b.bias"), im.NE, 1);
+    ggml_tensor * on = ggml_reshape_2d(gc, rr_part(im, gc, il, 1), im.NE, 1);
+    ggml_tensor * m = ggml_reshape_2d(gc, ggml_view_1d(gc, im.rr_f, like->ne[1], 0), 1, like->ne[1]);
+    return ggml_add(gc, ggml_mul(gc, ggml_repeat(gc, ggml_sub(gc, on, bt), like), m), bt);
+}
+// the scores a prediction ranks by (rl: the router's output for layer il, a column a row of the pass)
+static ggml_tensor * pred_score(Ds41Dense::Impl & im, ggml_context * gc, int il, ggml_tensor * rl) {
+    ggml_tensor * sc = ggml_sqrt(gc, ggml_softplus(gc, rl));
+    if (im.rr_n > 0) return ggml_add(gc, ggml_add(gc, sc, rr_bias(im, gc, il, sc)), ggml_reshape_2d(gc, rr_part(im, gc, il, 0), im.NE, 1));
+    return ggml_add(gc, ggml_add(gc, sc, im.BL(il, "exp_probs_b.bias")), ggml_reshape_2d(gc, im.ly[(size_t) il].rbias, im.NE, 1));
+}
+static ggml_tensor * pred_top16(Ds41Dense::Impl & im, ggml_context * gc, int il, ggml_tensor * rl) {
+    if (!fuse_router(im)) return ggml_argsort_top_k(gc, pred_score(im, gc, il, rl), 16);
+    ggml_tensor * bias = im.BL(il, "exp_probs_b.bias");
+    if (im.rr_n > 0) return ggml_dsv4_route_vl(gc, rl, bias, rr_part(im, gc, il, 1), ggml_view_1d(gc, im.rr_f, rl->ne[1], 0), rr_part(im, gc, il, 0), nullptr, 16, false, 1.0f);
+    return ggml_dsv4_route(gc, rl, bias, im.ly[(size_t) il].rbias, nullptr, 16, false, 1.0f);
+}
+
+// rmode: route_mode() of an attn_router pass; the batch spans (attn_router_span) keep 0
 static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
-                                bool no_shexp = false, ggml_cgraph * into = nullptr) {
+                                bool no_shexp = false, ggml_cgraph * into = nullptr, int rmode = 0) {
     using L_t = Ds41Dense::Impl::Layer;
     L_t & L = im.ly[(size_t) il];
     const Ds41Geometry & G = im.g;
@@ -1241,6 +1445,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     const int64_t cap = r ? im.pass_cap[r] : 0;
     std::vector<ggml_tensor *> outs, late;    // late: ring / state write-backs, after every read
     ggml_tensor * pos = b.v1(im.i_pos, n, (size_t) col0 * 4);
+    const bool lt = im.lt_post && col0 == 0 && n <= im.kRowBias;   // STRATA_LATE
+    if (lt) outs.push_back(ggml_cpy(gc, b.cols2(im.post_f, HC, n, 0), b.cols2(im.lt_post, HC, n, 0)));   // first: this graph writes post_f below
 
     // ---- Engram (model.py Engram.forward), before the block, on the hc state
     ggml_tensor * x = b.cols3(im.x_state, D, HC, n, col0);
@@ -1314,7 +1520,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 ggml_tensor * ssc = ggml_mul_mat(gc, im.BL(il, "attn_compressor_gate.weight"), xn);
                 ggml_mul_mat_set_prec(skv, GGML_PREC_F32);
                 ggml_mul_mat_set_prec(ssc, GGML_PREC_F32);
-                ggml_tensor * src_kv = ggml_concat(gc, L.st_kv, skv, 1);                     // [DH, 2 + n]
+                ggml_tensor * src_kv = ggml_concat(gc, L.st_kv, skv, 1);                     // [DH, SR + n]
                 ggml_tensor * src_sc = ggml_concat(gc, L.st_sc, ssc, 1);
                 ggml_tensor * gi = b.v1(im.i_sidx, 2 * n, (size_t) col0 * 2 * 4);
                 ggml_tensor * vk = ggml_reshape_3d(gc, ggml_get_rows(gc, src_kv, gi), DH, 2, n);
@@ -1322,7 +1528,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 vk = ggml_cont(gc, ggml_permute(gc, vk, 1, 0, 2, 3));                       // [2, DH, n]
                 vs = ggml_cont(gc, ggml_permute(gc, vs, 1, 0, 2, 3));
                 latent = ggml_reshape_2d(gc, ggml_sum_rows(gc, ggml_mul(gc, vk, ggml_soft_max(gc, vs))), DH, n);
-                const int64_t k = std::min<int64_t>(n, 2);
+                const int64_t k = std::min<int64_t>(n, im.SR);
                 late.push_back(ggml_set_rows(gc, L.st_kv, ggml_view_2d(gc, skv, DH, k, skv->nb[1], (size_t) (n - k) * skv->nb[1]),
                                              b.v1(im.i_sslot, k, 0)));
                 late.push_back(ggml_set_rows(gc, L.st_sc, ggml_view_2d(gc, ssc, DH, k, ssc->nb[1], (size_t) (n - k) * ssc->nb[1]),
@@ -1373,7 +1579,39 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                     ggml_tensor * nvs = ggml_reshape_2d(gc, b.v1(im.i_nvis[r], nq, c0q * 4), 1, nq);
                     ggml_tensor * ramp = ggml_view_2d(gc, im.neg_ramp, cap, 1, (size_t) cap * 4, 0);
                     ggml_tensor * vis = ggml_log(gc, ggml_step(gc, ggml_add(gc, ggml_repeat(gc, ramp, ggml_new_tensor_2d(gc, GGML_TYPE_F32, cap, nq)), nvs)));
-                    ggml_tensor * sc = ggml_lightning_indexer(gc, iq_c, ksrc, iw_c, ggml_cast(gc, vis, GGML_TYPE_F16));   // [cap, nq]
+                    // STRATA_INDEXER_CAND (after SGLang #46003): a layer that ranks inside the candidate blocks scores only
+                    // those.  The blocks are in ascending order (cand_src below), so the lower of two equal scores is the
+                    // lower row here too, and with at least K visible candidates no hidden row is ever taken: the same rows
+                    // as scoring all of them and hiding the rest.
+                    const bool few = im.row_iota && ds41_cand::applies(cap, im.CB, im.CBS, K, im.batch > 0 ? std::max(n, im.S) : n);
+                    ggml_tensor * vis16 = ggml_cast(gc, vis, GGML_TYPE_F16);
+                    if (L.uses_cand && few) {
+                        const int64_t nc = im.CB * im.CBS;
+                        ggml_tensor * blocks = ggml_view_2d(gc, im.cand, im.CB, nq, im.cand->nb[1], c0q * im.cand->nb[1]);
+                        // the op is made for nc keys (its shape), then given all the keys, the whole mask and the blocks
+                        ggml_tensor * sc = ggml_lightning_indexer(gc, iq_c, ggml_view_3d(gc, idxk, im.ID, 1, nc, idxk->nb[1], idxk->nb[1], 0), iw_c,
+                                                                  ggml_view_2d(gc, vis16, nc, nq, vis16->nb[1], 0));
+                        sc->src[1] = ksrc;
+                        sc->src[3] = vis16;
+                        sc->src[4] = blocks;
+                        sc->op_params[0] = (int32_t) im.CBS;
+                        ggml_tensor * tk = ggml_top_k(gc, ggml_reshape_2d(gc, sc, nc, nq), (int) K);
+                        tk->op_params[0] = GGML_TOP_K_XOLOTL_RADIX_ASC;   // (as below)
+                        ggml_tensor * at = ggml_cont(gc, tk);                                                // I32 [K, nq], columns
+                        at = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, at, 1, K, nq),
+                                                               ggml_argsort(gc, ggml_cast(gc, at, GGML_TYPE_F32), GGML_SORT_ORDER_ASC)), K, nq);
+                        // column -> row
+                        ggml_tensor * rows = ggml_get_rows(gc, ggml_view_2d(gc, im.row_iota, im.CBS, cap / im.CBS, (size_t) im.CBS * 4, 0),
+                                                           ggml_reshape_1d(gc, ggml_cont(gc, blocks), im.CB * nq));   // I32 [CBS, CB * nq]
+                        ggml_tensor * s1 = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, rows, 1, nc, nq), at), K, nq);
+                        ggml_tensor * m1 = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, vis, 1, cap, nq), s1), K, nq);
+                        outs.push_back(ggml_cpy(gc, s1, ggml_view_2d(gc, L.sel, K, nq, L.sel->nb[1], c0q * L.sel->nb[1])));
+                        outs.push_back(ggml_cpy(gc, m1, ggml_view_2d(gc, L.selm, K, nq, L.selm->nb[1], c0q * L.selm->nb[1])));
+                        *sel_out = s1;
+                        *selm_out = m1;
+                        return;
+                    }
+                    ggml_tensor * sc = ggml_lightning_indexer(gc, iq_c, ksrc, iw_c, vis16);   // [cap, nq]
                     sc = ggml_reshape_2d(gc, sc, cap, nq);
                     if (L.uses_cand) {   // rank only inside cand_layer's candidate blocks
                         const int64_t nblk = (cap + im.CBS - 1) / im.CBS, ncb = std::min<int64_t>(im.CB, nblk);
@@ -1395,6 +1633,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                         ggml_tensor * cbk = ggml_top_k(gc, bm, (int) ncb);
                         cbk->op_params[0] = GGML_TOP_K_XOLOTL_RADIX_ASC;   // (see s1 below; the set feeds a set_rows)
                         ggml_tensor * cb = ggml_cont(gc, cbk);                                                // I32 [ncb, nq]
+                        if (im.row_iota && nblk > ncb)   // ascending whatever the top-k's order (GGML_CUDA_RADIX_TOPK=0: none)
+                            cb = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, cb, 1, ncb, nq),
+                                                                   ggml_argsort(gc, ggml_cast(gc, cb, GGML_TYPE_F32), GGML_SORT_ORDER_ASC)), ncb, nq);
                         outs.push_back(ggml_cpy(gc, cb, ggml_view_2d(gc, im.cand, ncb, nq, im.cand->nb[1], c0q * im.cand->nb[1])));
                     }
                     // GGML_TOP_K_XOLOTL_RADIX_ASC: on CUDA a row wider than 1024 columns is
@@ -1485,7 +1726,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     static const bool p3_kvgather = [] {
         const char * e = ds41_env("STRATA_KV_GATHER", "STRATA_P3_KVGATHER");
         const bool on = e && e[0] == '1';
-        if (on) std::fprintf(stderr, "ds41: STRATA_KV_GATHER=1 - attention keys + mask in one op each\n");
+        if (on) std::fprintf(stderr, "ds41: STRATA_KV_GATHER=1 asked for: attention keys + mask in one op each\n");
         return on;
     }();
     if (p3_kvgather && !kgathered && !im.cpu && kv2->type == GGML_TYPE_F32 && kv2->nb[0] == sizeof(float) &&
@@ -1528,6 +1769,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                                                    : ggml_cast(gc, ggml_reshape_4d(gc, Mall, M, 1, 1, n), GGML_TYPE_F16);
     ggml_tensor * o = ggml_flash_attn_ext(gc, q4, k4, k4, m4, 1.0f / std::sqrt((float) DH), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(o, im.BL(il, "attn_sinks.weight"));
+#if defined(GGML_FLASH_ATTN_BLOCK_HEADS)
+    if (im.attn_heads) ggml_flash_attn_ext_set_block_heads(o, im.attn_heads);   // STRATA_ATTN_HEADS: whichever path gathered the keys
+#endif
     o = ggml_reshape_3d(gc, o, DH, NH, n);
     o = b.rope(o, pos, r, true);                                                               // de-RoPE the output
     // grouped output LoRA (model.py: einsum over groups) then wo_b
@@ -1535,6 +1779,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     ggml_tensor * wo_a = ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG);
     ggml_tensor * oa = ggml_permute(gc, ggml_mul_mat(gc, wo_a, o), 0, 2, 1, 3);              // [OL, OG, n]
     ggml_tensor * attn = ggml_mul_mat(gc, im.BL(il, "attn_output_b.weight"), b.flat2(oa, im.OL * im.OG, n));   // [D, n]
+    if (im.cap_attn && im.ly[(size_t) il].capture) late.push_back(ggml_cpy(gc, attn, b.cols2(im.cap_attn, D, n, 0)));   // --focus-capture
+    if (im.ly[(size_t) il].focus) attn = ggml_add(gc, attn, im.ly[(size_t) il].focus);         // STRATA_FOCUS (set_focus)
+    if (im.i_gate) attn = ggml_mul(gc, attn, ggml_view_1d(gc, im.i_gate, 1, (size_t) il * 2 * 4));   // STRATA_LAYER_SCAN (set_layer_gate)
 
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
     ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_comb);                       // [D, HC, n]
@@ -1552,7 +1799,13 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // vision: image positions select with exp_probs_b_vl.bias instead (model.py Gate: torch.where(image_mask, bias_vl, bias))
     ggml_tensor * bias_sel = im.BL(il, "exp_probs_b.bias");
     ggml_tensor * vl_img = nullptr;   // vision: the image mask the fused route reads (ggml_dsv4_route_vl)
-    if (im.vision && im.i_img) {
+    ggml_tensor * bias_two = nullptr;   // the second bias of that op: the picture positions', or the rows' (STRATA_ROUTE_BIAS_ROWS)
+    if (im.rr_n > 0) {   // (a pass without a picture position: begin)
+        bias_sel = rr_bias(im, gc, il, sc);
+        bias_two = rr_part(im, gc, il, 1);
+        vl_img = ggml_view_1d(gc, im.rr_f, n, 0);
+    } else if (im.vision && im.i_img) {
+        bias_two = im.BL(il, "exp_probs_b_vl.bias");
         ggml_tensor * bt = ggml_reshape_2d(gc, im.BL(il, "exp_probs_b.bias"), im.NE, 1);
         ggml_tensor * bv = ggml_reshape_2d(gc, im.BL(il, "exp_probs_b_vl.bias"), im.NE, 1);
         vl_img = b.v1(im.i_img, n, (size_t) col0 * 4);
@@ -1560,7 +1813,13 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         bias_sel = ggml_add(gc, ggml_mul(gc, ggml_repeat(gc, ggml_sub(gc, bv, bt), sc), m), bt);
     }
     ggml_tensor * s0 = ggml_add(gc, sc, bias_sel);                                             // the model's own selection score
-    ggml_tensor * rb = ggml_reshape_2d(gc, im.ly[(size_t) il].rbias, im.NE, 1);
+    const bool own0 = first_row_own(im, il, col0);   // STRATA_SINK_GUARD_PROMPT: row 0 is position 0
+    ggml_tensor * const rb_all_rows = im.rr_n > 0 ? rr_part(im, gc, il, 0) : im.ly[(size_t) il].rbias;
+    ggml_tensor * rb = ggml_reshape_2d(gc, rb_all_rows, im.NE, 1);
+    if (own0) {   // (the stock-op chains; the fused route below runs its op once per part instead)
+        ggml_tensor * r0 = ggml_reshape_2d(gc, im.ly[(size_t) il].rbias0, im.NE, 1);
+        rb = n == 1 ? r0 : ggml_concat(gc, r0, ggml_repeat_4d(gc, rb, im.NE, n - 1, 1, 1), 1);
+    }
     ggml_tensor * sel = nullptr;
     // SMART route bias (opt-in; the flat bias changes ~every choice it can: -14 pt API top-1, repetition loops):
     //   STRATA_RB_PROTECT=P  the exact top-P experts are always kept (+1e4); the bias only competes for the other slots
@@ -1572,9 +1831,23 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // Both may be set.  Weights still come from the unbiased scores.  Unset = the flat bias, bit for bit as before.
     // PROTECT / POOL (and STRATA_RB_SMART=1) build them from rknob: P / M then change per request (set_route_select),
     // 0 = off, and P = M = 0 selects exactly as the flat bias.
-    static const float rb_margin = std::getenv("STRATA_RB_MARGIN") ? (float) std::atof(std::getenv("STRATA_RB_MARGIN")) : -1.0f;
+    static const float rb_margin_all = std::getenv("STRATA_RB_MARGIN") ? (float) std::atof(std::getenv("STRATA_RB_MARGIN")) : -1.0f;
+    // STRATA_RB_UPPER_FROM=L + STRATA_RB_MARGIN_UPPER=u: layers >= L take the margin u instead (u < 0: the flat bias
+    // there).  The upper layers cost ~1/3 of the lower ones' agreement per unit of bias (measured) and hold most
+    // of the misses (layers 20-39: 20-30% all-hit), so they can take a looser margin.  Unset = one margin for all.
+    static const int rb_upper_from = std::getenv("STRATA_RB_UPPER_FROM") ? std::atoi(std::getenv("STRATA_RB_UPPER_FROM")) : -1;
+    static const float rb_margin_up = std::getenv("STRATA_RB_MARGIN_UPPER") ? (float) std::atof(std::getenv("STRATA_RB_MARGIN_UPPER")) : rb_margin_all;
+    const float rb_margin = (rb_upper_from >= 0 && il >= rb_upper_from) ? rb_margin_up : rb_margin_all;
+    // the margin inside the fused route (ggml_dsv4_route_set_margin: the chain below in one kernel, bit for bit - checked
+    // by test_ds41_rbmargin); STRATA_RB_MARGIN_FUSED=0 keeps the stock-op chain (~15 kernels a layer) for A/B
+    static const bool margin_fused = env_on("STRATA_RB_MARGIN_FUSED", true);
+    const bool fuse_plain = fuse_router(im) && !smart_router() && bias_sel == im.BL(il, "exp_probs_b.bias");
+    const bool fuse_vl    = fuse_router(im) && !smart_router() && !fuse_plain && vl_img;
+    const bool fuse_route = (fuse_plain || fuse_vl) && (rb_margin < 0.0f || margin_fused);
     ggml_tensor * xids = nullptr;   // the exact top-NU (route meter)
-    if (smart_router() || rb_margin >= 0.0f) {
+    if (fuse_route) {
+        // the fused op below builds the selection itself
+    } else if (smart_router() || rb_margin >= 0.0f) {
         const int kt = smart_router() ? kRK : (int) im.NU + 1;
         ggml_tensor * ti = ggml_argsort_top_k(gc, s0, kt);                                         // [kt, n]
         ggml_tensor * tv = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, s0, 1, im.NE, n), ti), kt, n);   // [kt, n] desc
@@ -1605,20 +1878,33 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         ggml_tensor * unprot = ggml_scale_bias(gc, protect, -1.0f, 1.0f);
         if (gate) unprot = ggml_mul(gc, unprot, gate);
         if (pool) unprot = ggml_mul(gc, unprot, pool);
-        sel = ggml_add(gc, ggml_add(gc, s0, ggml_mul(gc, ggml_repeat(gc, rb, like), unprot)), ggml_scale(gc, protect, 1e4f));
+        sel = ggml_add(gc, ggml_add(gc, s0, ggml_mul(gc, own0 && n > 1 ? rb : ggml_repeat(gc, rb, like), unprot)), ggml_scale(gc, protect, 1e4f));
         if (pool) sel = ggml_add(gc, sel, ggml_scale_bias(gc, pool, 1e4f, -1e4f));   // outside the pool: -1e4 (pool = 1: exactly 0)
     } else {
         sel = ggml_add(gc, s0, rb);
     }
+    // where the routing goes: its own tensors, or behind the fn rows (rmode, ds41_route_pack.hpp)
+    auto route_dst = [&](ggml_tensor * own, RoutePack::Sec s) {
+        return rmode ? im.rpk.view(gc, im.o_fn, s, n) : b.cols2(own, im.NU, n, col0);
+    };
     ggml_tensor * ids = nullptr, * wts = nullptr;   // wts stays null when the fused op writes o_wts itself
-    if (fuse_router(im) && !smart_router() && rb_margin < 0.0f && bias_sel == im.BL(il, "exp_probs_b.bias")) {
-        ids = ggml_dsv4_route(gc, rl, bias_sel, im.ly[(size_t) il].rbias, b.cols2(im.o_wts, im.NU, n, col0), (int) im.NU,
+    if (fuse_route && own0) {
+        // the same op on row 0 (position 0's own bias) and on the rows after it (the layer's bias): each row's routing is
+        // what a pass of its own would give, and no other pass gets another kernel
+        ds41_sink::route_from_zero(gc, rl, im.BL(il, "exp_probs_b.bias"), fuse_vl ? bias_two : nullptr,
+                                   fuse_vl ? vl_img : nullptr, im.ly[(size_t) il].rbias, im.ly[(size_t) il].rbias0,
+                                   route_dst(im.o_wts, RoutePack::WTS), route_dst(im.o_ids, RoutePack::IDS), G.norm_topk,
+                                   (float) G.weights_scale, rb_margin, outs);
+    } else if (fuse_route && fuse_plain) {
+        ids = ggml_dsv4_route(gc, rl, bias_sel, im.ly[(size_t) il].rbias, route_dst(im.o_wts, RoutePack::WTS), (int) im.NU,
                               G.norm_topk, (float) G.weights_scale);
-    } else if (fuse_router(im) && !smart_router() && rb_margin < 0.0f && vl_img) {
+        if (rb_margin >= 0.0f) ggml_dsv4_route_set_margin(ids, rb_margin);
+    } else if (fuse_route && fuse_vl) {
         // the vision selection bias ((bias_vl - bias) * img + bias, the chain above) inside the fused route
-        ids = ggml_dsv4_route_vl(gc, rl, im.BL(il, "exp_probs_b.bias"), im.BL(il, "exp_probs_b_vl.bias"), vl_img,
-                                 im.ly[(size_t) il].rbias, b.cols2(im.o_wts, im.NU, n, col0), (int) im.NU,
+        ids = ggml_dsv4_route_vl(gc, rl, im.BL(il, "exp_probs_b.bias"), bias_two, vl_img,
+                                 rb_all_rows, route_dst(im.o_wts, RoutePack::WTS), (int) im.NU,
                                  G.norm_topk, (float) G.weights_scale);
+        if (rb_margin >= 0.0f) ggml_dsv4_route_set_margin(ids, rb_margin);
     } else {
         ids = ggml_argsort_top_k(gc, sel, (int) im.NU);   // [NU, n]
         wts = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, sc, 1, im.NE, n), ids), im.NU, n);
@@ -1632,19 +1918,23 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     outs.push_back(ggml_cpy(gc, h, b.cols3(im.hap, D, HC, n, col0)));
     outs.push_back(ggml_cpy(gc, f_post, b.cols2(im.post_f, HC, n, col0)));
     outs.push_back(ggml_cpy(gc, ggml_reshape_3d(gc, f_comb, HC, HC, n), b.cols3(im.comb_f, HC, HC, n, col0)));
+    if (lt) outs.push_back(ggml_cpy(gc, ggml_reshape_3d(gc, a_comb, HC, HC, n), b.cols3(im.lt_comb, HC, HC, n, 0)));
     if (se) outs.push_back(ggml_cpy(gc, se, b.cols2(im.shexp, D, n, col0)));
     outs.push_back(ggml_cpy(gc, fn, b.cols2(im.o_fn, D, n, col0)));
-    outs.push_back(ggml_cpy(gc, ids, b.cols2(im.o_ids, im.NU, n, col0)));
-    if (wts) outs.push_back(ggml_cpy(gc, wts, b.cols2(im.o_wts, im.NU, n, col0)));
+    if (ids) outs.push_back(ggml_cpy(gc, ids, route_dst(im.o_ids, RoutePack::IDS)));   // null: written by the parts above
+    if (wts) outs.push_back(ggml_cpy(gc, wts, route_dst(im.o_wts, RoutePack::WTS)));
+    if (im.o_score && col0 == 0 && n <= im.kRowBias)   // STRATA_ROUTE_TRACE_W=2: score + the model's own bias
+        outs.push_back(ggml_cpy(gc, ggml_add(gc, sc, ggml_reshape_2d(gc, im.BL(il, "exp_probs_b.bias"), im.NE, 1)), b.cols2(im.o_score, im.NE, n, 0)));
     if (xids) {   // route meter: the exact top-NU and their normalized weights
         ggml_tensor * xw = ggml_reshape_2d(gc, ggml_get_rows(gc, ggml_reshape_3d(gc, sc, 1, im.NE, n), xids), im.NU, n);
         xw = ggml_div(gc, xw, ggml_scale_bias(gc, ggml_sum_rows(gc, xw), 1.0f, 1e-20f));
-        outs.push_back(ggml_cpy(gc, xids, b.cols2(im.o_xids, im.NU, n, col0)));
-        outs.push_back(ggml_cpy(gc, xw, b.cols2(im.o_xwts, im.NU, n, col0)));
+        outs.push_back(ggml_cpy(gc, xids, route_dst(im.o_xids, RoutePack::XIDS)));
+        outs.push_back(ggml_cpy(gc, xw, route_dst(im.o_xwts, RoutePack::XWTS)));
     }
     outs.push_back(ggml_cpy(gc, f_pre, b.cols2(im.pre_state, HC, n, col0)));   // reads of pre_state happen above
     for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
     for (ggml_tensor * t : late) ggml_build_forward_expand(gf, t);
+    if (rmode == 2) ggml_build_forward_expand(gf, im.rpk.push(gc, im.o_fn, im.rpk_t, n));   // STRATA_ROUTE_ZC: after every write above
     return gf;
 }
 
@@ -1722,7 +2012,7 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
             vk = ggml_cont(gc, ggml_permute(gc, vk, 1, 0, 2, 3));
             vs = ggml_cont(gc, ggml_permute(gc, vs, 1, 0, 2, 3));
             latent = ggml_reshape_2d(gc, ggml_sum_rows(gc, ggml_mul(gc, vk, ggml_soft_max(gc, vs))), DH, n);
-            const int64_t k = std::min<int64_t>(n, 2);
+            const int64_t k = std::min<int64_t>(n, im.SR);
             late.push_back(ggml_set_rows(gc, L.st_kv, ggml_view_2d(gc, skv, DH, k, skv->nb[1], (size_t) (n - k) * skv->nb[1]),
                                          b.v1(im.i_sslot, k, 0)));
             late.push_back(ggml_set_rows(gc, L.st_sc, ggml_view_2d(gc, ssc, DH, k, ssc->nb[1], (size_t) (n - k) * ssc->nb[1]),
@@ -1753,10 +2043,7 @@ static ggml_cgraph * build_predict(Ds41Dense::Impl & im, ggml_context * gc, int 
     ggml_tensor * x = ggml_dsv4_hc_pre(gc, b.cols3(im.x_state, D, HC, n), b.cols2(im.pre_state, HC, n));
     ggml_tensor * rl = ggml_mul_mat(gc, im.BLpred(il), b.rms_w(x, im.BL(il, "ffn_norm.weight")));
     ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
-    ggml_tensor * sc = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl)), im.BL(il, "exp_probs_b.bias")),
-                                ggml_reshape_2d(gc, im.ly[(size_t) il].rbias, im.NE, 1));
-    *out = fuse_router(im) ? ggml_dsv4_route(gc, rl, im.BL(il, "exp_probs_b.bias"), im.ly[(size_t) il].rbias, nullptr, 16, false, 1.0f)
-                           : ggml_argsort_top_k(gc, sc, 16);
+    *out = pred_top16(im, gc, il, rl);
     *out = zc_pred_out(im, gc, *out, il, n, 0);   // STRATA_ZC_PRED: straight into pinned host memory
     ggml_set_output(*out);
     ggml_build_forward_expand(gf, *out);
@@ -1773,14 +2060,7 @@ static ggml_cgraph * build_predict2(Ds41Dense::Impl & im, ggml_context * gc, int
         const int l = il + j;
         ggml_tensor * rl = ggml_mul_mat(gc, im.BLpred(l), b.rms_w(x, im.BL(l, "ffn_norm.weight")));
         ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
-        ggml_tensor * o = nullptr;
-        if (fuse_router(im)) {
-            o = ggml_dsv4_route(gc, rl, im.BL(l, "exp_probs_b.bias"), im.ly[(size_t) l].rbias, nullptr, 16, false, 1.0f);
-        } else {
-            ggml_tensor * sc = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl)), im.BL(l, "exp_probs_b.bias")),
-                                        ggml_reshape_2d(gc, im.ly[(size_t) l].rbias, im.NE, 1));
-            o = ggml_argsort_top_k(gc, sc, 16);
-        }
+        ggml_tensor * o = pred_top16(im, gc, l, rl);
         o = zc_pred_out(im, gc, o, il, n, 1 + j);   // STRATA_ZC_PRED
         ggml_set_output(o);
         ggml_build_forward_expand(gf, o);
@@ -1795,8 +2075,17 @@ static bool folds_on(const Ds41Dense::Impl & im) {
     return ds41_folds_on() && !im.cpu;
 }
 
+// the routed experts' sum as the finish graphs read it.  STRATA_LAYER_SCAN: times layer il's factor
+static ggml_tensor * routed_in(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0) {
+    B b { &im, gc, &im.g };
+    ggml_tensor * ro = b.cols2(im.routed, im.D, n, col0);
+    return im.i_gate ? ggml_mul(gc, ro, ggml_view_1d(gc, im.i_gate, 1, (size_t) (il * 2 + 1) * 4)) : ro;
+}
+// a finish graph's layer in its key: one graph for all layers (-1), or one each when they differ by that factor
+static int finish_key(const Ds41Dense::Impl & im, int il) { return im.i_gate ? il : -1; }
+
 // finish: x_state = hc_post(shexp + routed, hap, post_f, comb_f).  col0: the batch column (0 on the single-pass paths).
-static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int64_t n, int64_t col0 = 0,
+static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
                                   ggml_cgraph * into = nullptr) {
     B b { &im, gc, &im.g };
     ggml_cgraph * gf = into ? into : ggml_new_graph_custom(gc, 64, false);
@@ -1804,15 +2093,33 @@ static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int64
     ggml_tensor * x;
     if (folds_on(im)) {   // STRATA_FOLDS: the add inside hc_post
         ggml_tensor * se = b.cols2(im.shexp, D, n, col0);
-        ggml_tensor * ro = b.cols2(im.routed, D, n, col0);
+        ggml_tensor * ro = routed_in(im, gc, il, n, col0);
         x = ds41_hc_post_add(gc, se, ro, b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
                              b.cols3(im.comb_f, HC, HC, n, col0));
     } else {
-        ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, n, col0), b.cols2(im.routed, D, n, col0));
+        ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, n, col0), routed_in(im, gc, il, n, col0));
         x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
                               b.cols3(im.comb_f, HC, HC, n, col0));
     }
     ggml_build_forward_expand(gf, ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));
+    return gf;
+}
+
+// STRATA_PF_AHEAD: build_predict for layer il on the state layer il - 1 will leave, without that layer's routed experts (they
+// are still being worked out): hc_post(shexp, hap, ...) as build_finish does it.  Reads only; the state is not touched.
+static ggml_cgraph * build_predict_ahead(Ds41Dense::Impl & im, ggml_context * gc, int il, ggml_tensor ** out, int64_t n) {
+    B b { &im, gc, &im.g };
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+    const int64_t D = im.D, HC = im.HC;
+    ggml_tensor * st = ggml_dsv4_hc_post(gc, b.cols2(im.shexp, D, n), b.cols3(im.hap, D, HC, n), b.cols2(im.post_f, HC, n),
+                                         b.cols3(im.comb_f, HC, HC, n));
+    ggml_tensor * x = ggml_dsv4_hc_pre(gc, st, b.cols2(im.pre_state, HC, n));
+    ggml_tensor * rl = ggml_mul_mat(gc, im.BLpred(il), b.rms_w(x, im.BL(il, "ffn_norm.weight")));
+    ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
+    *out = pred_top16(im, gc, il, rl);
+    *out = zc_pred_out(im, gc, *out, il, n, 3);   // STRATA_ZC_PRED
+    ggml_set_output(*out);
+    ggml_build_forward_expand(gf, *out);
     return gf;
 }
 
@@ -1825,11 +2132,11 @@ static ggml_cgraph * build_finish_predict(Ds41Dense::Impl & im, ggml_context * g
     ggml_tensor * x;
     if (folds_on(im)) {   // STRATA_FOLDS: the add inside hc_post (build_finish)
         ggml_tensor * se = b.cols2(im.shexp, D, 1, 0);
-        ggml_tensor * ro = b.cols2(im.routed, D, 1, 0);
+        ggml_tensor * ro = routed_in(im, gc, next_il - 1, 1, 0);
         x = ds41_hc_post_add(gc, se, ro, b.cols3(im.hap, D, HC, 1, 0), b.cols2(im.post_f, HC, 1, 0),
                              b.cols3(im.comb_f, HC, HC, 1, 0));
     } else {
-        ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, 1, 0), b.cols2(im.routed, D, 1, 0));
+        ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, 1, 0), routed_in(im, gc, next_il - 1, 1, 0));
         x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, 1, 0), b.cols2(im.post_f, HC, 1, 0),
                               b.cols3(im.comb_f, HC, HC, 1, 0));
     }
@@ -1838,8 +2145,7 @@ static ggml_cgraph * build_finish_predict(Ds41Dense::Impl & im, ggml_context * g
     ggml_tensor * xp = ggml_dsv4_hc_pre(gc, st, b.cols2(im.pre_state, HC, 1));
     ggml_tensor * rl = ggml_mul_mat(gc, im.BLpred(next_il), b.rms_w(xp, im.BL(next_il, "ffn_norm.weight")));
     ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
-    ggml_tensor * sc = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl)), im.BL(next_il, "exp_probs_b.bias")),
-                                ggml_reshape_2d(gc, im.ly[(size_t) next_il].rbias, im.NE, 1));
+    ggml_tensor * sc = pred_score(im, gc, next_il, rl);
     // the layers after next_il on the same state (speculative reads): their scores are stacked under next_il's so ONE
     // argsort gives all the rows and ONE readback fetches them ([16, 1 + ahead] I32)
     bool stacked = false;   // rows of other layers under next_il's: their biases differ, so no fused route
@@ -1848,15 +2154,11 @@ static ggml_cgraph * build_finish_predict(Ds41Dense::Impl & im, ggml_context * g
         if (il >= (int) im.ly.size()) break;
         ggml_tensor * ra = ggml_mul_mat(gc, im.BLpred(il), b.rms_w(xp, im.BL(il, "ffn_norm.weight")));
         ggml_mul_mat_set_prec(ra, GGML_PREC_F32);
-        ggml_tensor * sa = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, ra)), im.BL(il, "exp_probs_b.bias")),
-                                    ggml_reshape_2d(gc, im.ly[(size_t) il].rbias, im.NE, 1));
-        sc = ggml_concat(gc, sc, sa, 1);
+        sc = ggml_concat(gc, sc, pred_score(im, gc, il, ra), 1);
         aout->push_back(nullptr);   // a row of *pout
         stacked = true;
     }
-    *pout = fuse_router(im) && !stacked
-        ? ggml_dsv4_route(gc, rl, im.BL(next_il, "exp_probs_b.bias"), im.ly[(size_t) next_il].rbias, nullptr, 16, false, 1.0f)
-        : ggml_argsort_top_k(gc, sc, 16);
+    *pout = stacked ? ggml_argsort_top_k(gc, sc, 16) : pred_top16(im, gc, next_il, rl);
     ggml_set_output(*pout);
     ggml_build_forward_expand(gf, *pout);
     return gf;
@@ -1978,10 +2280,10 @@ static bool x3_flush(Ds41Dense::Impl & im) {
     }
     if (n == 1) {
         auto it = im.graphs.find({ -1, 2, 0, 1 });
-        if (it == im.graphs.end()) it = im.graphs.emplace(Ds41Dense::Impl::GKey { -1, 2, 0, 1 }, build_finish(im, im.gctx, 1)).first;
+        if (it == im.graphs.end()) it = im.graphs.emplace(Ds41Dense::Impl::GKey { -1, 2, 0, 1 }, build_finish(im, im.gctx, -1, 1)).first;
         gf = it->second;
     } else {
-        gf = pass_graph(im, { -1, 2, 0, n }, [&](ggml_context * c, ggml_tensor **) { return build_finish(im, c, n); }).gf;
+        gf = pass_graph(im, { -1, 2, 0, n }, [&](ggml_context * c, ggml_tensor **) { return build_finish(im, c, -1, n); }).gf;
     }
     return im.compute(gf, true, false);
 }
@@ -2025,10 +2327,10 @@ static Ds41Dense::Impl::MGraph * x3_take(Ds41Dense::Impl & im, int kind_base, in
     // such graph per (layer, width), so the full 4096-tensor budget would cost ~1.6 MB of host RAM each
     const bool big = kind_base == kX3Attn;
     const size_t nodes = big ? 8192 : 256;
-    return &pass_graph(im, { il, kind_base + pend - 1, cap, nkey }, [&](ggml_context * c, ggml_tensor ** out) {
+    return &pass_graph(im, { il, kind_base + pend - 1 + rr_kind(im), cap, nkey }, [&](ggml_context * c, ggml_tensor ** out) {
         ggml_cgraph * gf = ggml_new_graph_custom(c, nodes, false);
         if (pend == 1) build_init(im, c, n, 0, gf);
-        else build_finish(im, c, n, 0, gf);
+        else build_finish(im, c, -1, n, 0, gf);
         build_main(c, out, gf);
         return gf;
     }, big ? 4096 : 256, nodes);
@@ -2039,6 +2341,7 @@ static Ds41Dense::Impl::MGraph * x3_take(Ds41Dense::Impl & im, int kind_base, in
 Ds41Dense::Ds41Dense() : p_(new Impl()) {}
 Ds41Dense::~Ds41Dense() = default;
 const Ds41Geometry & Ds41Dense::geom() const { return p_->g; }
+int64_t Ds41Dense::state_rows() const { return p_->SR; }
 int64_t Ds41Dense::ring_spare() const { return p_->RAW > 0 ? p_->RAW - p_->SWA : 16; }   // 16 before init()
 ggml_tensor * Ds41Dense::weight(const std::string & name) const { return p_->w.get(name); }
 int64_t Ds41Dense::n_layer() const { return p_->nl; }
@@ -2094,14 +2397,123 @@ static size_t cols_bytes(const Ds41Dense::Impl & im, int64_t NC, bool hap_alias)
     if (im.TR > 0) e += std::min<int64_t>(NC, im.TR);   // i_tslot
     e += 2 * 3 * NC;                               // i_nvis, i_cslot, i_cpos (r = 1, 2)
     e += 2 * NC;                                   // i_sidx
-    e += std::min<int64_t>(NC, 2);                 // i_sslot
+    e += std::min<int64_t>(NC, im.SR);             // i_sslot
     e += NC;                                       // i_lastblk
     e += 2 * im.EC * im.ED * NC;                   // i_eng[0], i_eng[1]
     return (size_t) e * 4;
 }
 
+// STRATA_INDEXER_CAND=1: why it cannot be used here (null: it can)
+static const char * indexer_cand_why_not(const Ds41Dense::Impl & im) {
+    bool cands = false, fp4 = true;
+    for (const auto & L : im.ly)
+        if (L.uses_cand) { cands = true; const auto & KS = im.ly[(size_t) L.kvl]; fp4 = fp4 && KS.idxk && KS.idxk->type == GGML_TYPE_MXFP4; }
+    if (!cands) return "this model has no candidate blocks";
+    if (im.cpu) return "it needs the CUDA backend";
+    if (!fp4) return "it needs the 4-bit index keys (--kv-fp4)";
+    if (const char * v = std::getenv("STRATA_PASS_CAP_MIN"); v && !ds41_cand::floor_ok(std::atoll(v), im.CB, im.CBS))
+        return "STRATA_PASS_CAP_MIN is above the rows of the candidate blocks";
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(im.backend));
+    auto has = (bool (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_indexer_blocks");
+    return has && has() ? nullptr : "this ggml, or STRATA_INDEXER_V2=0, has no kernel for it";
+}
+
+// STRATA_ROUTE_PACK / STRATA_ROUTE_ZC: the pinned buffer, once at init.  Off (the readbacks as before) when it is not
+// really pinned: ggml's CUDA host buffer type hands out a plain CPU buffer when the pinned allocation fails, and only the
+// buffer's own type tells.
+static void route_pack_init(Ds41Dense::Impl & im) {
+    im.rpk_copy = env_on("STRATA_ROUTE_PACK", false);
+    const char * z = std::getenv("STRATA_ROUTE_ZC");
+    im.rpk_zc = z ? std::max<long long>(0, std::atoll(z)) : 0;
+    if (!im.rpk_copy && im.rpk_zc <= 0) return;
+    const char * why = nullptr;
+    im.rpk.D = im.D;
+    im.rpk.NU = im.NU;
+#ifdef DS41_HAVE_CUDA
+    if (im.cpu) {
+        why = "the dense half runs on the CPU";
+    } else if (!im.rpk.fits()) {
+        why = "the routing does not fit behind the FFN input";
+    } else {
+        ggml_backend_buffer_type_t hbt = ggml_backend_cuda_host_buffer_type();
+        im.rpk_buf = ggml_backend_buft_alloc_buffer(hbt, im.rpk.host_bytes());
+        ggml_init_params p = { ggml_tensor_overhead() * 2, nullptr, true };
+        im.rpk_ctx = ggml_init(p);
+        im.rpk_t = im.rpk_ctx ? ggml_new_tensor_1d(im.rpk_ctx, GGML_TYPE_F32, (int64_t) (im.rpk.host_bytes() / 4)) : nullptr;
+        if (!im.rpk_buf || ggml_backend_buffer_get_type(im.rpk_buf) != hbt)
+            why = "no pinned memory";
+        else if (!im.rpk_t || ggml_backend_tensor_alloc(im.rpk_buf, im.rpk_t, ggml_backend_buffer_get_base(im.rpk_buf)) != GGML_STATUS_SUCCESS)
+            why = "no host tensor";
+    }
+#else
+    why = "not a CUDA build";
+#endif
+    if (why) {
+        std::fprintf(stderr, "ds41_dense: STRATA_ROUTE_PACK / STRATA_ROUTE_ZC: OFF, %s\n", why);
+        if (im.rpk_buf) { ggml_backend_buffer_free(im.rpk_buf); im.rpk_buf = nullptr; }
+        im.rpk_copy = false;
+        im.rpk_zc = 0;
+        return;
+    }
+    if (im.rpk_zc > 0 && !im.rpk.fits_push()) {
+        std::fprintf(stderr, "ds41_dense: STRATA_ROUTE_ZC: OFF, not for an FFN input of %lld\n", (long long) im.D);
+        im.rpk_zc = 0;
+        if (!im.rpk_copy) return;
+    }
+    im.rpk_p = (char *) ggml_backend_buffer_get_base(im.rpk_buf);
+    std::memset(im.rpk_p, 0, im.rpk.host_bytes());
+}
+
 // The NC-column tensors (see Impl::nctx): (re)created for `NC` columns, zeroed.  Every one is per-pass scratch (a pass
 // writes the columns it reads), so a resize between passes loses nothing.
+// STRATA_PROMPT_STATE_CHECK (ds41_prompt_place.hpp): the just cleared columns cleared once more in timed pieces, zeros over
+// zeros; mode 2 moves slow ones to a second block, allocated while the first is still held.
+static prompt_place::Timing time_cols(Ds41Dense::Impl & im) {
+    prompt_place::Timing r;
+    dsync();
+    for (ggml_tensor * t = ggml_get_first_tensor(im.nctx); t; t = ggml_get_next_tensor(im.nctx, t)) {
+        if (t->view_src) continue;
+        prompt_place::time_pieces(ggml_nbytes(t), [&](size_t off, size_t n) {
+            const double t0 = dprof_now();
+            ggml_backend_tensor_memset(t, 0, off, n);   // (waits for the card)
+            return dprof_now() - t0;
+        }, r);
+    }
+    return r;
+}
+static void check_cols(Ds41Dense::Impl & im, int mode) {
+    const double t0 = dprof_now();
+    const prompt_place::Timing a = time_cols(im);
+    auto say = [&](const char * what, const prompt_place::Timing & t) {
+        std::fprintf(stderr, "state check: %lld columns%s: %.2f GiB cleared at %.0f GB/s, %.2f GiB of it slow (%.0f ms)\n",
+                     (long long) im.NC, what, (double) t.bytes / 1073741824.0, t.gbs(), (double) t.slow_bytes / 1073741824.0, dprof_now() - t0);
+    };
+    say("", a);
+    size_t fr = 0, tot = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(im.backend), &fr, &tot);
+    if (!prompt_place::again(mode, a, ggml_backend_buffer_get_size(im.nbuf), fr)) return;
+    struct Bind { ggml_tensor * t; ggml_backend_buffer_t buf; void * data; };
+    std::vector<Bind> old;
+    for (ggml_tensor * t = ggml_get_first_tensor(im.nctx); t; t = ggml_get_next_tensor(im.nctx, t)) {
+        old.push_back({ t, t->buffer, t->data });
+        t->buffer = nullptr;
+        t->data = nullptr;
+    }
+    ggml_backend_buffer_t first = im.nbuf, second = ggml_backend_alloc_ctx_tensors(im.nctx, im.backend);
+    bool better = false;
+    if (second) {
+        im.nbuf = second;
+        dclear(second, 0);
+        const prompt_place::Timing b = time_cols(im);
+        say(" in a second block", b);
+        better = b.slow_bytes < a.slow_bytes;
+    }
+    if (better) { ggml_backend_buffer_free(first); return; }
+    for (const Bind & o : old) { o.t->buffer = o.buf; o.t->data = o.data; }
+    im.nbuf = first;
+    if (second) ggml_backend_buffer_free(second);
+}
+
 static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
     dsync();   // STRATA_DENSE_ASYNC: nothing may still run in the buffer freed here
     if (im.nbuf) { ggml_backend_buffer_free(im.nbuf); im.nbuf = nullptr; }
@@ -2152,7 +2564,7 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
         im.i_cpos[r] = ggml_new_tensor_1d(c, GGML_TYPE_I32, NC);
     }
     im.i_sidx = ggml_new_tensor_1d(c, GGML_TYPE_I32, 2 * NC);
-    im.i_sslot = ggml_new_tensor_1d(c, GGML_TYPE_I32, std::min<int64_t>(NC, 2));
+    im.i_sslot = ggml_new_tensor_1d(c, GGML_TYPE_I32, std::min<int64_t>(NC, im.SR));
     im.i_lastblk = ggml_new_tensor_1d(c, GGML_TYPE_F32, NC);
     for (int e = 0; e < 2; ++e) im.i_eng[e] = ggml_new_tensor_2d(c, GGML_TYPE_F32, im.EC * im.ED, NC);
     // STRATA_VRAM_TRACE: WHICH state tensor owns the columns' VRAM (s13c: a batch's state alloc was 2.45-2.76 GiB and
@@ -2183,6 +2595,8 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
     im.nbuf = ggml_backend_alloc_ctx_tensors(c, im.backend);
     if (!im.nbuf) { err = "cannot allocate " + std::to_string(NC) + " state columns"; return false; }
     dclear(im.nbuf, 0);
+    static const int check = prompt_place::check_mode(std::getenv("STRATA_PROMPT_STATE_CHECK"));
+    if (check > 0 && !im.cpu && NC > im.S) check_cols(im, check);
     return true;
 }
 
@@ -2244,6 +2658,7 @@ size_t Ds41Dense::state_bytes(int nc, bool hap_in_state) const {
 }
 bool Ds41Dense::hap_in_state() const { return p_->hap_alias; }
 
+static bool kv_place(Ds41Dense::Impl & im);   // STRATA_KV_START
 bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std::string & err) {
     Impl & im = *p_;
     im.cfg = cfg;
@@ -2282,6 +2697,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     // verify passes write up to k rejected draft positions; a rejected q evicts q - RAW, which a later query q' (>= the
     // last accepted position, re-fed) needs iff q - RAW >= q' - SWA + 1  ->  safe for k <= RAW - SWA = 16 drafts.
     im.RAW = im.SWA + 16;
+    im.SR = ds41_state_ring::rows_from_env();   // STRATA_STATE_RING: 2 rows, or 32 so that no accepted token is run twice
     // STRATA_SNAP_TAIL: tail rows past the ring (capped by the context); 0 = off - no tensor, no graph op, no copy
     im.TR = cfg.snap_tail > 0 ? std::min<int64_t>(im.RAW + (int64_t) cfg.snap_tail, (int64_t) cfg.ctx_max) : 0;
     if (im.TR > 0 && im.TR <= im.RAW) im.TR = 0;
@@ -2343,8 +2759,12 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         err = "--kv-fp4 needs act_quant (the FP4 grids), the CUDA backend, d_head % 64 == 0 and idx_dim % 32 == 0";
         return false;
     }
+    if (cfg.layer_gate && (x3_on(im) || x3b_env_on())) {   // their merged finish graphs do not know the layer
+        err = "STRATA_LAYER_SCAN needs STRATA_X3=0 and STRATA_X3B=0";
+        return false;
+    }
     const ggml_type kvt = cfg.kv_type >= 0 ? (ggml_type) cfg.kv_type : cfg.act_quant ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    ggml_init_params sp = { ggml_tensor_overhead() * (size_t) (512 + (im.TR > 0 ? im.nl : 0)), nullptr, true };
+    ggml_init_params sp = { ggml_tensor_overhead() * (size_t) (514 + (im.TR > 0 ? im.nl : 0) + (ds41_sink::prompt_on() ? im.nl : 0) + (cfg.focus.empty() && cfg.focus2.empty() ? 0 : im.nl) + (cfg.capture.empty() ? 0 : 1) + im.nl + 2), nullptr, true };
     im.sctx = ggml_init(sp);
     auto T = [&](ggml_type t, std::initializer_list<int64_t> ne) {
         const int64_t * d = ne.begin();
@@ -2355,12 +2775,40 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         }
     };
     const int64_t D = im.D, NCM = im.NCmax;
+    bool by_row = ds41_rowbias::parse(std::getenv("STRATA_ROUTE_BIAS_ROWS")).on;
+    if (by_row) {
+        auto margin = [](const char * v) { return std::getenv(v) && std::atof(std::getenv(v)) >= 0.0; };
+        const char * why = smart_router() ? "with STRATA_RB_SMART / _PROTECT / _POOL" : margin("STRATA_RB_MARGIN") || margin("STRATA_RB_MARGIN_UPPER") ? "with STRATA_RB_MARGIN" : nullptr;
+        for (int64_t l = 0; l < im.nl && !why; ++l) if (im.BL((int) l, "exp_probs_b.bias")->type != GGML_TYPE_F32) why = "with this file's router";
+        std::fprintf(stderr, "ds41_dense: STRATA_ROUTE_BIAS_ROWS: %s%s\n", why ? "off " : "on", why ? why : "");
+        by_row = !why;
+    }
+    im.rb_per = by_row ? 3 : 1;
+    if (by_row) im.rr_f = T(GGML_TYPE_F32, { im.kRowBias });
+    if ((ds41_late::parse(std::getenv("STRATA_LATE")).on || std::getenv("STRATA_SCORE_ARMS")) && !im.cpu) {
+        im.lt_post = T(GGML_TYPE_F32, { im.HC, im.kRowBias });
+        im.lt_comb = T(GGML_TYPE_F32, { im.HC, im.HC, im.kRowBias });
+    }
+    if (const char * v = std::getenv("STRATA_ROUTE_TRACE_W"); v && v[0] == '2') im.o_score = T(GGML_TYPE_F32, { im.NE, im.kRowBias });
+    if (env_on("STRATA_JOIN_COPIES", false)) {
+        im.rb_all = T(GGML_TYPE_F32, { im.NE, im.nl * im.rb_per });
+        im.rb_host.assign((size_t) (im.NE * im.nl * im.rb_per), 0.0f);   // as the card's copy: zeroed with the buffer
+        std::fprintf(stderr, "ds41_dense: STRATA_JOIN_COPIES: on\n");
+    }
+    if (!cfg.capture.empty()) im.cap_attn = T(GGML_TYPE_F32, { D, std::max<int64_t>(1, cfg.max_pass) });
     for (int64_t l = 0; l < im.nl; ++l) {
         auto & L = im.ly[(size_t) l];
+        L.capture = std::find(cfg.capture.begin(), cfg.capture.end(), (int) l) != cfg.capture.end();
         L.raw = T(kvt, { im.DH, im.RAW });
         L.raw_snap = T(kvt, { im.DH, im.RAW });
         if (im.TR > 0) L.tring = T(kvt, { im.DH, im.TR });
-        L.rbias = T(GGML_TYPE_F32, { im.NE });   // zeroed with the buffer
+        if (by_row) L.rb_rows = im.rb_all ? ggml_view_2d(im.sctx, im.rb_all, im.NE, 2, im.rb_all->nb[1], (size_t) (l * im.rb_per + 1) * im.rb_all->nb[1])
+                                          : T(GGML_TYPE_F32, { im.NE, 2 });
+        L.rbias = im.rb_all ? ggml_view_1d(im.sctx, im.rb_all, im.NE, (size_t) (l * im.rb_per) * im.rb_all->nb[1])
+                            : T(GGML_TYPE_F32, { im.NE });   // zeroed with the buffer
+        if (ds41_sink::prompt_on()) L.rbias0 = T(GGML_TYPE_F32, { im.NE });
+        auto steers = [&](const std::vector<std::vector<float>> & f) { return (size_t) l < f.size() && (int64_t) f[(size_t) l].size() == im.D; };
+        if (steers(cfg.focus) || steers(cfg.focus2)) L.focus = T(GGML_TYPE_F32, { im.D });
         if (L.kv_src) {
             // STRATA_KV_FP4_ONLY=comp|idx (bisect tap): pack only one of the two caches
             static const char * only = std::getenv("STRATA_KV_FP4_ONLY");
@@ -2369,20 +2817,21 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             L.comp = T(fc ? GGML_TYPE_NVFP4 : kvt, { im.DH, im.cmax[L.ratio] + 1 });
             L.idxk = T(fi ? GGML_TYPE_MXFP4 : kvt, { im.ID, im.cmax[L.ratio] + 1 });
             if (L.ratio == 2) {
-                L.st_kv = T(GGML_TYPE_F32, { im.DH, 2 });
-                L.st_sc = T(GGML_TYPE_F32, { im.DH, 2 });
-                L.st_kv_snap = T(GGML_TYPE_F32, { im.DH, 2 });
-                L.st_sc_snap = T(GGML_TYPE_F32, { im.DH, 2 });
+                L.st_kv = T(GGML_TYPE_F32, { im.DH, im.SR });
+                L.st_sc = T(GGML_TYPE_F32, { im.DH, im.SR });
+                L.st_kv_snap = T(GGML_TYPE_F32, { im.DH, im.SR });
+                L.st_sc_snap = T(GGML_TYPE_F32, { im.DH, im.SR });
             }
         }
     }
     if (smart_router()) im.rknob = T(GGML_TYPE_F32, { kRK + 1, 2 });
+    if (cfg.kv_start > 0 && !kv_place(im)) { err = im.err; return false; }
     im.sbuf = ggml_backend_alloc_ctx_tensors(im.sctx, im.backend);
     if (!im.sbuf) { err = "cannot allocate the decode state"; return false; }
     dclear(im.sbuf, 0);
     // the ratio-2 state scores start at -1e30 (an unwritten state gets softmax weight 0); sel = 0 (a valid row)
     for (auto & L : im.ly)
-        if (L.st_sc) { std::vector<float> v((size_t) (im.DH * 2), -1.0e30f); dset(L.st_sc, v.data(), 0, v.size() * 4); }
+        if (L.st_sc) { std::vector<float> v((size_t) (im.DH * im.SR), -1.0e30f); dset(L.st_sc, v.data(), 0, v.size() * 4); }
     if (im.rknob) set_route_select(env_rank("STRATA_RB_PROTECT"), env_rank("STRATA_RB_POOL"));   // all-zero knobs would protect everything
     // inputs
     ggml_init_params ipp = { ggml_tensor_overhead() * 64, nullptr, true };
@@ -2390,14 +2839,24 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     auto I = [&](ggml_type t, int64_t a, int64_t b2 = 1) { return b2 == 1 ? ggml_new_tensor_1d(im.ictx, t, a) : ggml_new_tensor_2d(im.ictx, t, a, b2); };
     im.neg_ramp = I(GGML_TYPE_F32, im.cmax[1] + 1);
     im.blk_ramp = I(GGML_TYPE_F32, im.cmax[1] / im.CBS + 2);
+    if (const char * v = std::getenv("STRATA_INDEXER_CAND"); v && v[0] == '1') {
+        const char * why = indexer_cand_why_not(im);
+        if (!why) im.row_iota = I(GGML_TYPE_I32, im.cmax[1]);
+        std::fprintf(stderr, "ds41: STRATA_INDEXER_CAND: %s%s\n", why ? "off - " : "on (from the context where it saves work)", why ? why : "");
+    }
     // default ON (CUDA) since 2026-10-18: 1017 8K prompt 239.8 -> 255.2 tok/s, +1.06 GiB min free VRAM, logits + tokens
     // identical (verify/s7/vram-f16.sh GATE A).  STRATA_ATTN_F16_GATHER=0 restores the F32 gather.
     im.f16_gather = !im.cpu && !(std::getenv("STRATA_ATTN_F16_GATHER") && std::getenv("STRATA_ATTN_F16_GATHER")[0] == '0');
     im.zidx = I(GGML_TYPE_I32, im.f16_gather ? 255 * 2048 : 1);   // ibuf is cleared to 0 below: all zeros
     if (im.f16_gather) im.zpad16 = I(GGML_TYPE_F16, im.DH, 1);
+    if (cfg.layer_gate) im.i_gate = I(GGML_TYPE_F32, 2, im.nl);
     im.ibuf = ggml_backend_alloc_ctx_tensors(im.ictx, im.backend);
     if (!im.ibuf) { err = "cannot allocate the inputs"; return false; }
     dclear(im.ibuf, 0);
+    if (im.i_gate) {   // every layer counts
+        const std::vector<float> one((size_t) (2 * im.nl), 1.0f);
+        dset(im.i_gate, one.data(), 0, one.size() * 4);
+    }
     {
         std::vector<float> v((size_t) im.neg_ramp->ne[0]);
         for (size_t i = 0; i < v.size(); ++i) v[i] = -(float) i;
@@ -2405,6 +2864,11 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         v.assign((size_t) im.blk_ramp->ne[0], 0);
         for (size_t i = 0; i < v.size(); ++i) v[i] = (float) i;
         dset(im.blk_ramp, v.data(), 0, v.size() * 4);
+        if (im.row_iota) {
+            std::vector<int32_t> w((size_t) im.row_iota->ne[0]);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = (int32_t) i;
+            dset(im.row_iota, w.data(), 0, w.size() * 4);
+        }
     }
     ggml_init_params gp = { ggml_tensor_overhead() * 200000 + ggml_graph_overhead_custom(8192, false) * 400, nullptr, true };
     im.gctx = ggml_init(gp);
@@ -2449,6 +2913,13 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             im.lpin_n = n;
         }
     }
+    if (!im.cpu && env_on("STRATA_TAP_ASYNC", false)) {   // ~4 MB of pinned RAM; none = read_state, as without the switch
+        ggml_backend_dev_t dev = ggml_backend_get_device(im.backend);
+        ggml_backend_buffer_type_t hbt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (hbt) im.tpin = ggml_backend_buft_alloc_buffer(hbt, (size_t) (3 * Impl::kTapRows * im.HC * im.D) * 4);
+        std::fprintf(stderr, "ds41_dense: STRATA_TAP_ASYNC: %s\n", im.tpin ? "on" : "no pinned memory, off");
+    }
+    route_pack_init(im);   // STRATA_ROUTE_PACK / STRATA_ROUTE_ZC
     if (sink_cfg().on) {   // the attention-sink watch: never allocated (nor read) when off
         im.sink_host.assign((size_t) 2 * kSinkRows * (size_t) im.HC, 0.0f);
 #ifdef DS41_HAVE_CUDA
@@ -2484,12 +2955,111 @@ float * Ds41Dense::logits_host(size_t n) {
     return n <= im.lpin_n ? im.lpin_p : nullptr;
 }
 
-void Ds41Dense::set_route_bias(int il, const float * bias) {
+void Ds41Dense::set_route_bias(int il, const float * bias, const float * first) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     if (il < 0 || il >= (int) im.ly.size() || !im.ly[(size_t) il].rbias) return;
-    dset(im.ly[(size_t) il].rbias, bias, 0, (size_t) im.NE * 4);
+    std::vector<float> two;   // STRATA_ROUTE_BIAS_ROWS: the same experts as the rows' form wants them
+    if (im.rr_f) {
+        if (im.rr_model.empty()) {
+            im.rr_model.resize((size_t) (im.NE * im.nl));
+            for (int64_t l = 0; l < im.nl; ++l) dget(im.BL((int) l, "exp_probs_b.bias"), im.rr_model.data() + l * im.NE, 0, (size_t) im.NE * 4);
+        }
+        two.resize((size_t) im.NE * 2);
+        ds41_rowbias::split(bias, im.rr_model.data() + (ptrdiff_t) il * im.NE, (int) im.NE, two.data(), two.data() + im.NE);
+    }
+    if (im.rb_all) {
+        float * h = im.rb_host.data() + (ptrdiff_t) (il * im.rb_per) * im.NE;
+        std::copy(bias, bias + im.NE, h);
+        std::copy(two.begin(), two.end(), h + im.NE);
+    }
+    if (im.rb_open) {
+        im.rb_lo = im.rb_hi < 0 ? il : std::min(im.rb_lo, il);
+        im.rb_hi = std::max(im.rb_hi, il);
+    } else {
+        dset(im.ly[(size_t) il].rbias, bias, 0, (size_t) im.NE * 4);
+        if (!two.empty()) dset(im.ly[(size_t) il].rb_rows, two.data(), 0, two.size() * 4);
+    }
+    if (first && im.ly[(size_t) il].rbias0) im.ly[(size_t) il].bias0.assign(first, first + im.NE);
+    else im.ly[(size_t) il].bias0.clear();
 }
+
+bool Ds41Dense::set_route_rows(const float * b, int n) {
+    Impl & im = *p_;
+    im.rr_next.clear();
+    if (!im.rr_f || !b || n < 1 || n > im.kRowBias || im.rr_model.empty()) return false;
+    im.rr_next.assign(b, b + n);
+    return true;
+}
+
+int Ds41Dense::route_rows() const { return p_->rr_n; }
+
+const float * Ds41Dense::route_model_bias(int il, std::vector<float> & v) const {
+    v.resize((size_t) p_->NE);
+    dget(p_->BL(il, "exp_probs_b.bias"), v.data(), 0, v.size() * 4);
+    return v.data();
+}
+
+bool Ds41Dense::route_scores(std::vector<float> & v) {
+    Impl & im = *p_;
+    if (!im.o_score || im.n < 1 || im.n > im.kRowBias) return false;
+    v.resize((size_t) (im.NE * im.n));
+    dget(im.o_score, v.data(), 0, v.size() * 4);
+    return true;
+}
+
+// begin(): does this pass route with the rows' own biases?  Only the pass they were announced for, and never one with a picture
+// position or with position 0
+static int rr_take(Ds41Dense::Impl & im, std::vector<float> f, int n, int pos0) {
+    if ((int) f.size() != n || pos0 < 1 || !im.rr_f) return 0;
+    for (int v = 0; im.vision && v < im.n_vis; ++v)
+        if (im.vis_pos[v] >= pos0 && im.vis_pos[v] < (int64_t) pos0 + n) return 0;
+    f.resize((size_t) im.kRowBias, 0.0f);
+    if (f != im.rr_card) {
+        dset(im.rr_f, f.data(), 0, f.size() * 4);
+        im.rr_card = f;
+    }
+    return n;
+}
+
+void Ds41Dense::route_bias_begin() {
+    Impl & im = *p_;
+    im.rb_open = im.rb_all != nullptr;
+    im.rb_hi = -1;
+}
+
+void Ds41Dense::route_bias_end() {
+    Impl & im = *p_;
+    if (im.rb_open && im.rb_hi >= 0) {   // the layers between are sent again with the values they have
+        const size_t row = (size_t) (im.NE * im.rb_per);
+        dset(im.rb_all, im.rb_host.data() + (size_t) im.rb_lo * row, (size_t) im.rb_lo * row * 4, (size_t) (im.rb_hi - im.rb_lo + 1) * row * 4);
+    }
+    im.rb_open = false;
+}
+
+void Ds41Dense::set_focus(float strength, float strength2) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    std::vector<float> v((size_t) im.D);
+    static const std::vector<float> none;
+    for (size_t l = 0; l < im.ly.size(); ++l) {
+        if (!im.ly[l].focus) continue;
+        ds41_focus::mix(l < im.cfg.focus.size() ? im.cfg.focus[l] : none, l < im.cfg.focus2.size() ? im.cfg.focus2[l] : none,
+                        { strength, strength2 }, v);
+        dset(im.ly[l].focus, v.data(), 0, v.size() * 4);
+    }
+}
+
+bool Ds41Dense::set_layer_gate(int il, bool attention, bool experts) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    if (!im.i_gate || il < 0 || il >= (int) im.nl) return false;
+    const float f[2] = { attention ? 1.0f : 0.0f, experts ? 1.0f : 0.0f };
+    dset(im.i_gate, f, (size_t) il * sizeof(f), sizeof(f));
+    return true;
+}
+
+void Ds41Dense::set_capture(std::function<void(int, int64_t, int, const float *)> fn) { p_->cap_fn = std::move(fn); }
 
 bool Ds41Dense::set_route_select(int protect, int pool) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
@@ -2517,7 +3087,11 @@ Ds41Dense::RouteMeter Ds41Dense::route_meter(bool reset) {
 
 void Ds41Dense::set_oom_hook(std::function<bool()> hook) { p_->oom_hook = std::move(hook); }
 
+void Ds41Dense::set_launch_hook(std::function<void()> hook) { p_->launch_hook = std::move(hook); }
+
 void Ds41Dense::reset_span_width() { p_->span_max = 0; }
+
+void Ds41Dense::set_prompt_end(int64_t pos) { p_->prompt_end = pos; }
 
 void Ds41Dense::release_pass() {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
@@ -2531,6 +3105,112 @@ void Ds41Dense::release_pass() {
     im.allo_pass.failed = false;
     ++im.allo_pass.epoch;
     im.span_max = 0;   // the next prompt starts at full sub-batch width again (see attn_router_span)
+}
+
+int64_t Ds41Dense::kv_positions() const { return p_->kv_limit(); }
+
+// the chunks that are not backed yet for `positions`
+static std::vector<int64_t> kv_lack(const Ds41Dense::Impl & im, int64_t positions) {
+    std::vector<int64_t> v;
+#ifdef DS41_HAVE_VMM
+    for (const auto & c : ds41_kvgrow::chunks(im.kv_tab, positions, strata::core::vmm_granularity()))
+        for (int64_t i = c.first; i < c.second; ++i) if (!im.kv_range.mapped(i)) v.push_back(i);
+#else
+    (void) im; (void) positions;
+#endif
+    return v;
+}
+
+size_t Ds41Dense::kv_missing(int64_t positions) const {
+    const Impl & im = *p_;
+    if (im.kv_pos < 1 || positions <= im.kv_pos) return 0;
+#ifdef DS41_HAVE_VMM
+    return kv_lack(im, ds41_kvgrow::step(positions, im.kv_pos, im.cfg.ctx_max)).size() * (size_t) strata::core::vmm_granularity();
+#else
+    return 0;
+#endif
+}
+
+// Backs the range for `to` positions and zeroes the new rows; on failure the chunks taken here go back
+static bool kv_back(Ds41Dense::Impl & im, int64_t to) {
+#ifdef DS41_HAVE_VMM
+    const std::vector<int64_t> lack = kv_lack(im, to);
+    dsync();
+    // STRATA_KV_NO_ROOM=<positions> (tests only): growing past them runs out of card memory half-way
+    static const int64_t no_room = std::getenv("STRATA_KV_NO_ROOM") ? std::atoll(std::getenv("STRATA_KV_NO_ROOM")) : 0;
+    const bool stop = no_room > 0 && im.kv_pos > 0 && to > no_room;
+    const size_t end = stop ? lack.size() / 2 : lack.size();
+    bool ok = true;
+    for (size_t i = 0; i < end && ok;) {   // in runs: access is set once a run
+        size_t j = i + 1;
+        while (j < end && lack[j] == lack[j - 1] + 1) ++j;
+        ok = im.kv_range.map_range(lack[i], lack[j - 1] + 1, [] { return (strata::core::VmmChunk) 0; });
+        i = j;
+    }
+    if (!ok || stop) {
+        for (const int64_t c : lack) strata::core::vmm_chunk_free(im.kv_range.unmap(c));
+        return false;
+    }
+    const int64_t was = im.kv_pos;
+    im.kv_pos = to;
+    for (size_t i = 0; i < im.kv_t.size(); ++i) {
+        const ds41_kvgrow::Table & t = im.kv_tab[i];
+        const int64_t a = was > 0 ? ds41_kvgrow::rows(t, was) : 0, b = std::min(ds41_kvgrow::rows(t, to), t.rows - 1);
+        if (b > a) ggml_backend_tensor_memset(im.kv_t[i], 0, (size_t) ((uint64_t) a * t.row), (size_t) ((uint64_t) (b - a) * t.row));
+        if (was < 1) ggml_backend_tensor_memset(im.kv_t[i], 0, (size_t) ((uint64_t) (t.rows - 1) * t.row), (size_t) t.row);
+    }
+    return true;
+#else
+    (void) im; (void) to;
+    return false;
+#endif
+}
+
+bool Ds41Dense::kv_grow(int64_t positions) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    if (positions > im.cfg.ctx_max) { im.err = "past the context"; return false; }
+    if (im.kv_pos < 1 || positions <= im.kv_pos) return true;
+    if (kv_back(im, ds41_kvgrow::step(positions, im.kv_pos, im.cfg.ctx_max))) return true;
+    im.err = "no room on the card for the KV of " + std::to_string(positions) + " positions";
+    return false;
+}
+
+// init(), before the state is allocated: gives every comp / idxk its place in the range.  A card or a build that cannot do it
+// leaves them to the ordinary allocation
+static bool kv_place(Ds41Dense::Impl & im) {
+#ifdef DS41_HAVE_VMM
+    static const int64_t cap_min = std::getenv("STRATA_PASS_CAP_MIN") ? std::atoll(std::getenv("STRATA_PASS_CAP_MIN")) : 0;
+    const int64_t least = std::max<int64_t>({ 4096, 2 * cap_min, 2 * (int64_t) im.ITOP, 2 * (int64_t) im.CBS });   // what a pass reads at any length
+    const int64_t start = ds41_kvgrow::step(1, std::max<int64_t>(im.cfg.kv_start, least), im.cfg.ctx_max);
+    const char * why = im.cpu ? "no card" : start >= im.cfg.ctx_max ? "the context is not longer" : !strata::core::vmm_available() ? "not possible on this card" : nullptr;
+    if (!why) {
+        for (auto & L : im.ly)
+            for (ggml_tensor * t : { L.comp, L.idxk })
+                if (t) { im.kv_t.push_back(t); im.kv_tab.push_back({ std::max<int64_t>(1, L.ratio), (uint64_t) t->nb[1], t->ne[1], 0 }); }
+        const uint64_t all = ds41_kvgrow::place(im.kv_tab, 256);
+        im.kv_buf = ggml_backend_alloc_buffer(im.backend, 256);
+        if (!im.kv_buf || !im.kv_range.reserve(all)) why = "no address range";
+        else {
+            for (size_t i = 0; i < im.kv_t.size(); ++i) {
+                im.kv_t[i]->buffer = im.kv_buf;
+                im.kv_t[i]->data = im.kv_range.base() + im.kv_tab[i].at;
+            }
+            if (!kv_back(im, start)) { im.err = "cannot allocate the KV"; return false; }
+            std::fprintf(stderr, "kv: card memory for %lld of %lld positions (%.2f of %.2f GiB), more when a request needs it (STRATA_KV_START)\n",
+                         (long long) start, (long long) im.cfg.ctx_max,
+                         im.kv_range.mapped_count() * (double) strata::core::vmm_granularity() / 1073741824.0, all / 1073741824.0);
+            return true;
+        }
+        im.kv_t.clear();
+        im.kv_tab.clear();
+    }
+    std::fprintf(stderr, "kv: STRATA_KV_START: off, %s\n", why);
+#else
+    std::fprintf(stderr, "kv: STRATA_KV_START: off, not in this build\n");
+    (void) im;
+#endif
+    return true;
 }
 
 // pass_cap (per ratio) of a pass of n tokens ending at pos0+n: the visible compressed rows it ranks over.
@@ -2561,6 +3241,8 @@ size_t Ds41Dense::span_graph_bytes(int pos_end, int n) {
     // throwaway allocator plan it: ggml_gallocr_reserve_n_size sizes the buffer without allocating anything
     int64_t saved[3] = { im.pass_cap[0], im.pass_cap[1], im.pass_cap[2] };
     for (int r = 0; r < 3; ++r) im.pass_cap[r] = caps[r];
+    const int rr_n = im.rr_n;   // STRATA_ROUTE_BIAS_ROWS: the last writing pass's; a prompt's span never routes by row (begin_batch)
+    im.rr_n = 0;
     ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
     std::vector<uint8_t> meta(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
     std::set<std::array<int64_t, 6>> kinds;
@@ -2578,6 +3260,7 @@ size_t Ds41Dense::span_graph_bytes(int pos_end, int n) {
     }
     ggml_gallocr_free(ga);
     for (int r = 0; r < 3; ++r) im.pass_cap[r] = saved[r];
+    im.rr_n = rr_n;
     im.graph_bytes_memo[key] = mx;
     return mx;
 }
@@ -2606,7 +3289,7 @@ static bool engram_ahead_on() {
 static int engram_readahead_blk() {
     static const int v = [] {
         const char * e = std::getenv("STRATA_ENGRAM_READAHEAD");
-        const int x = e ? std::atoi(e) : 0;
+        const int x = e && *e ? std::atoi(e) : Ds41Engram::early_env() ? 1 : 0;   // (STRATA_ENGRAM_EARLY brings it along)
         return x <= 0 ? 0 : x < 16 ? 256 : x;
     }();
     return v;
@@ -2615,6 +3298,8 @@ static int engram_readahead_blk() {
 static bool engram_ready(Ds41Dense::Impl & im, int slot = -1, int c0 = 0, int cn = -1) {
     if (!im.eng_batch) return true;
     if (engram_readahead_blk() > 0) {   // STRATA_ENGRAM_READAHEAD: per-table, per-column waits; the pass's eng_n columns only
+        static const bool said = (std::fprintf(stderr, "ds41_dense: STRATA_ENGRAM_READAHEAD: in use\n"), true);
+        (void) said;
         auto & rows = *im.eng_cur;
         const size_t per = (size_t) (im.EC * im.ED);
         const int N = im.eng_n;
@@ -2679,6 +3364,20 @@ static bool engram_ready(Ds41Dense::Impl & im, int slot = -1, int c0 = 0, int cn
     return true;
 }
 
+// A batch still pending when the next pass (or request) starts belongs to one that ended early: a prompt cancelled before the
+// last Engram layer.  Nobody reads its rows, and its columns may be gone (set_columns: fewer) - writing them into the
+// narrower tensor ended the engine on an assert.  Its reads are cancelled and joined (the workers write into its rows).
+static void engram_drop(Ds41Dense::Impl & im) {
+    if (!im.eng_batch) return;
+    Ds41Engram::cancel(im.eng_batch);
+    std::string e;
+    im.engram.wait(im.eng_batch, e);
+    im.eng_batch.reset();
+    im.eng_up[0] = im.eng_up[1] = false;
+    im.eng_upc[0] = im.eng_upc[1] = 0;
+    im.eng_next_tids.clear();
+}
+
 // Before anything else writes eng_rows: a pending read-ahead becomes this pass's batch when it is exactly this pass, else its
 // reads are finished and dropped.  `adopted`: the pass need not start reads.
 static bool engram_ahead_take(Ds41Dense::Impl & im, const int * tids, int64_t pos0, int n, bool & adopted) {
@@ -2717,10 +3416,12 @@ static bool engram_ahead_take(Ds41Dense::Impl & im, const int * tids, int64_t po
 // the plain window (0.94 fix: it used to see only itself, so a floor left over from another conversation cut layers
 // 21-39 off from every earlier token of a later short request; the scorer's rows before its floor are read by nothing).
 static void upload_wmask_hi(Ds41Dense::Impl & im, int n, int pos0) {
-    const int64_t SWA = im.SWA, F = im.win_floor;
+    const int64_t SWA = im.SWA;
     std::vector<float> wm((size_t) (SWA * n));
     for (int t = 0; t < n; ++t) {
-        const int64_t p = (int64_t) pos0 + t, lo = (F >= 0 && p >= F) ? F : 0;
+        const together::Seg * s = im.tg.empty() ? nullptr : together::at(im.tg, t);   // STRATA_READ_TOGETHER: each prompt's own floor
+        const int64_t F = s ? im.tg_who[(size_t) s->who].floor : im.win_floor;
+        const int64_t p = s ? s->pos + (t - s->col) : (int64_t) pos0 + t, lo = (F >= 0 && p >= F) ? F : 0;
         for (int64_t j = 0; j < SWA; ++j) {
             const int64_t q = p - SWA + 1 + j;
             wm[(size_t) (t * SWA + j)] = (q < 0 || q < lo) ? NEG_INF : 0.0f;
@@ -2777,19 +3478,24 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0) {
         dset(im.i_img, img.data(), 0, (size_t) n * 4);
     }
     dset(im.i_emb, im.host_emb.data(), 0, im.host_emb.size() * 4);
+    // STRATA_READ_TOGETHER: the columns' own positions.  (upload_span writes the row maps of the ring and the state ring anew
+    // for every span; what this function puts there for such a batch is never read.)
+    const bool several = !im.tg.empty();
+    auto at = [&](int t) -> int64_t { return several ? im.pos_of(t) : (int64_t) pos0 + t; };
     std::vector<int32_t> pos(n);
-    for (int t = 0; t < n; ++t) pos[t] = pos0 + t;
+    for (int t = 0; t < n; ++t) pos[t] = (int32_t) at(t);
     dset(im.i_pos, pos.data(), 0, (size_t) n * 4);
     // window: per query the SWA positions [p - SWA + 1, p] as rows of [ring (RAW) | pass rows]
     std::vector<int32_t> widx((size_t) (SWA * n));
     std::vector<float> wm((size_t) (SWA * n));
     for (int t = 0; t < n; ++t) {
-        const int64_t p = pos0 + t;
+        const int64_t p = at(t);
         for (int64_t j = 0; j < SWA; ++j) {
             const int64_t q = p - SWA + 1 + j;
             int32_t row = 0;
             float m = 0.0f;
             if (q < 0) m = NEG_INF;
+            else if (several) row = 0;
             else if (q >= pos0) row = (int32_t) (RAW + (q - pos0));
             else row = (int32_t) (q % RAW);
             widx[(size_t) (t * SWA + j)] = row;
@@ -2811,7 +3517,7 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0) {
         std::vector<float> nv(n);
         std::vector<int32_t> cs(n), cp(n);
         for (int t = 0; t < n; ++t) {
-            const int64_t p = pos0 + t;
+            const int64_t p = at(t);
             nv[t] = (float) ((p + 1) / r);
             const bool done = (p + 1) % r == 0;
             cs[t] = (int32_t) (done ? p / r : im.cmax[r]);   // an open group writes the spare row
@@ -2826,24 +3532,41 @@ bool Ds41Dense::Impl::upload_inputs(const int * tids, int n, int pos0) {
             dset(im.i_lastblk, lb.data(), 0, (size_t) n * 4);
         }
     }
-    {   // ratio-2 state: rows of [ring (2) | pass states] for each token's group (2g, 2g+1); open groups repeat 2g
-        std::vector<int32_t> si((size_t) (2 * n)), ss;
-        auto row = [&](int64_t q) { return (int32_t) (q >= pos0 ? 2 + (q - pos0) : q % 2); };
-        for (int t = 0; t < n; ++t) {
-            const int64_t p = pos0 + t, g0 = (p / 2) * 2;
-            si[(size_t) (2 * t)] = row(g0);
-            si[(size_t) (2 * t + 1)] = row(p >= g0 + 1 ? g0 + 1 : g0);
-        }
-        const int64_t k = std::min<int64_t>(n, 2);
-        for (int64_t j = 0; j < k; ++j) ss.push_back((int32_t) ((pos0 + n - k + j) % 2));
+    {   // ratio-2 state: rows of [ring (SR) | pass states] for each token's group (2g, 2g+1); open groups repeat 2g
+        const std::vector<int32_t> si = ds41_state_ring::read_rows(im.SR, pos0, n), ss = ds41_state_ring::write_slots(im.SR, pos0, n);
         dset(im.i_sidx, si.data(), 0, si.size() * 4);
         dset(im.i_sslot, ss.data(), 0, ss.size() * 4);
     }
     // Engram rows: hash the whole pass now and START the (dedup/sort/coalesce) reads; they are waited - and the rows
     // moved to the state tensor - by the first Engram layer's span (engram_ready), so the disk read overlaps the
     // embeddings upload, the init graph and the layers below it.  A tiny batch (decode) still runs on the caller.
-    if (im.engram.enabled()) {
-        if (!engram_ready(im)) return false;    // flush a still-pending batch from a previous pass first
+    if (im.engram.enabled() && several) {
+        // each prompt's n-grams look back over its own tokens: they are laid out past the context's last position, each with the
+        // tokens before it, and hashed there.  Then the first prompt's go to their real places: it is answered next
+        engram_drop(im);
+        bool none = false;
+        if (!engram_ahead_take(im, tids, -1, n, none)) return false;   // (no read-ahead is at -1: a pending one is dropped)
+        constexpr int64_t kBack = 8;
+        std::vector<int64_t> where((size_t) n);
+        int64_t v = im.cfg.ctx_max + 64;
+        for (const together::Seg & s : im.tg) {
+            const std::vector<int> & w = *im.tg_who[(size_t) s.who].ids;
+            for (int64_t j = kBack; j >= 1; --j, ++v)
+                if (s.pos - j < 0) im.engram.set_dead(v); else im.engram.set_token(v, w[(size_t) (s.pos - j)]);
+            for (int t = 0; t < s.n; ++t, ++v) {
+                im.engram.set_token(v, tids[s.col + t]);
+                where[(size_t) (s.col + t)] = v;
+            }
+        }
+        im.eng_batch = im.engram.start(pos0, n, *im.eng_cur, im.err, engram_readahead_blk(), &where);
+        im.eng_up[0] = im.eng_up[1] = false;
+        im.eng_n = n;
+        im.eng_upc[0] = im.eng_upc[1] = 0;
+        if (!im.eng_batch) return false;
+        const Impl::TogetherOne & a = im.tg_who[0];
+        for (int64_t p = a.from; p < a.end; ++p) im.engram.set_token(p, (*a.ids)[(size_t) p]);
+    } else if (im.engram.enabled()) {
+        engram_drop(im);
         bool ahead_hit = false;                 // STRATA_ENGRAM_AHEAD: this pass's reads already running
         if (!engram_ahead_take(im, tids, pos0, n, ahead_hit)) return false;
         for (int t = 0; t < n; ++t) {
@@ -2903,15 +3626,39 @@ void Ds41Dense::engram_next(const int * tids, int n, int pos0) {
     }
 }
 
+void Ds41Dense::engram_early(const int * tids, int n, int pos0) {
+    static const bool on = Ds41Engram::early_env() && engram_readahead_blk() > 0;
+    Impl & im = *p_;
+    if (!on || !im.engram.enabled()) return;
+    engram_drop(im);              // what a cancelled prompt left behind
+    if (im.eng_ahead) {
+        Ds41Engram::cancel(im.eng_ahead);
+        std::string e;
+        im.engram.wait(im.eng_ahead, e);
+        im.eng_ahead.reset();
+    }
+    im.engram.direct_again();     // no read is under way: this prompt's reads are judged on their own
+    // no batch is using a buffer now: the reads go into the one the last batch used (a batch's rows are 48 KB a token in RAM, so
+    // a prompt of one batch must not need the second buffer), which is the buffer engram_next does not count as current
+    std::vector<std::vector<float>> * const cur = im.eng_cur;
+    im.eng_cur = cur == &im.eng_rows ? &im.eng_rows2 : &im.eng_rows;
+    engram_next(tids, n, pos0);
+    if (!im.eng_ahead) im.eng_cur = cur;
+}
+
 bool Ds41Dense::begin(const int * tids, int n, int pos0) {
     Impl & im = *p_;
-    if (n < 1 || n > im.NC || pos0 < 0 || pos0 + n > im.cfg.ctx_max) { im.err = "bad pass"; return false; }
+    std::vector<float> rows;   // STRATA_ROUTE_BIAS_ROWS: taken first, so that no way out of here leaves them for a later pass
+    rows.swap(im.rr_next);
+    if (n < 1 || n > im.NC || pos0 < 0 || pos0 + n > im.kv_limit()) { im.err = "bad pass"; return false; }
     im.x3_fail = false;   // STRATA_X3: a failure of an earlier pass was reported by that pass
     x3_flush_pending();   // (the previous pass's pending graph, if it ended without a head)
     if (im.x3_fail) { im.x3_fail = false; return false; }
     x3_stats_pass(n);
+    im.tg.clear();        // STRATA_READ_TOGETHER: a pass is one prompt's
     im.pos0 = pos0;
     im.n = n;
+    im.rr_n = rr_take(im, std::move(rows), n, pos0);   // STRATA_ROUTE_BIAS_ROWS
     im.sink_mid_n = 0;
     if (!im.upload_inputs(tids, n, pos0)) return false;
     span_pass_caps(im, pos0, n, im.pass_cap);
@@ -2941,10 +3688,15 @@ bool Ds41Dense::begin(const int * tids, int n, int pos0) {
 
 // ================================================================== the layer-major prompt batch
 
+static bool batch_init(Ds41Dense::Impl & im, int B);
 bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
+    p_->rr_next.clear();
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
-    if (B < 1 || B > im.cfg.prompt_batch || B > im.NC || pos0 < 0 || pos0 + B > im.cfg.ctx_max) { im.err = "bad batch"; return false; }
+    if (B < 1 || B > im.cfg.prompt_batch || B > im.NC || pos0 < 0 || pos0 + B > im.kv_limit()) { im.err = "bad batch"; return false; }
+    im.tg.clear();   // STRATA_READ_TOGETHER: this batch is one prompt's
+    im.rr_next.clear();
+    im.rr_n = 0;     // STRATA_ROUTE_BIAS_ROWS: never a prompt's batch
     if (!im.upload_inputs(tids, B, pos0)) return false;
     im.pos0 = pos0; im.batch_pos0 = pos0; im.batch = B; im.n = B; im.col0 = 0;
     im.sink_mid_n = 0;
@@ -2954,7 +3706,12 @@ bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
     for (int64_t i = 0; i < nb; ++i)
         span_pass_caps(im, pos0 + (int) (i * im.S), (int) std::min<int64_t>(im.S, (int64_t) B - i * im.S),
                        im.span_cap[(size_t) i].data());
-    // the batch's initial state, one sub-batch at a time (x_state = embd, pre_state = one-hot)
+    return batch_init(im, B);
+}
+
+// the batch's initial state, one sub-batch at a time (x_state = embd, pre_state = one-hot)
+static bool batch_init(Ds41Dense::Impl & im, int B) {
+    const int64_t nb = (B + im.S - 1) / im.S;
     std::vector<uint8_t> meta(ggml_tensor_overhead() * 256 + ggml_graph_overhead_custom(64, false));
     for (int64_t i = 0; i < nb; ++i) {
         const int64_t c0 = i * im.S, sn = std::min<int64_t>(im.S, (int64_t) B - c0);
@@ -2976,16 +3733,16 @@ bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
 // (attn_router_span): a piece at an unaligned column gets the pass_cap of its own end position.
 static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
     if (col0 < 0 || n < 1 || im.S < 1 || (int64_t) col0 + n > im.batch) { im.err = "bad span"; return false; }
-    if (col0 % im.S == 0) {
+    if (col0 % im.S == 0 && im.tg.empty()) {
         const size_t si = (size_t) (col0 / im.S);
         if (si >= im.span_cap.size()) { im.err = "bad span"; return false; }
         im.pass_cap[0] = im.span_cap[si][0];
         im.pass_cap[1] = im.span_cap[si][1];
         im.pass_cap[2] = im.span_cap[si][2];
     } else {
-        span_pass_caps(im, im.batch_pos0 + col0, n, im.pass_cap);
+        span_pass_caps(im, (int) im.pos_of(col0), n, im.pass_cap);
     }
-    const int64_t pbase = (int64_t) im.batch_pos0 + col0;
+    const int64_t pbase = im.pos_of(col0);
     static const bool memo_on = !(std::getenv("STRATA_SPAN_MEMO") && std::getenv("STRATA_SPAN_MEMO")[0] == '0');
     if (memo_on && im.span_memo_pos0 == (int64_t) im.batch_pos0 && im.span_memo_col0 == col0 && im.span_memo_n == n) return true;
     im.span_memo_pos0 = (int64_t) im.batch_pos0;
@@ -3003,13 +3760,7 @@ static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
         dset(im.i_widx, widx.data(), (size_t) col0 * im.SWA * 4, widx.size() * 4);
     }
     {
-        std::vector<int32_t> si((size_t) (2 * n));
-        auto row = [&](int64_t q) { return (int32_t) (q >= pbase ? 2 + (q - pbase) : q % 2); };
-        for (int t = 0; t < n; ++t) {
-            const int64_t p = pbase + t, g0 = (p / 2) * 2;
-            si[(size_t) (2 * t)] = row(g0);
-            si[(size_t) (2 * t + 1)] = row(p >= g0 + 1 ? g0 + 1 : g0);
-        }
+        const std::vector<int32_t> si = ds41_state_ring::read_rows(im.SR, pbase, n);
         dset(im.i_sidx, si.data(), (size_t) col0 * 2 * 4, si.size() * 4);
     }
     {
@@ -3020,9 +3771,7 @@ static bool upload_span(Ds41Dense::Impl & im, int col0, int n) {
     }
     if (im.TR > 0) tail_slots(im, pbase, n);
     {
-        const int64_t k = std::min<int64_t>(n, 2);
-        std::vector<int32_t> ss((size_t) k);
-        for (int64_t j = 0; j < k; ++j) ss[(size_t) j] = (int32_t) ((pbase + n - k + j) % 2);
+        const std::vector<int32_t> ss = ds41_state_ring::write_slots(im.SR, pbase, n);
         dset(im.i_sslot, ss.data(), 0, ss.size() * 4);
     }
     return true;
@@ -3041,26 +3790,34 @@ static constexpr int kMinSpan = 16;
 // position.  Spans walk a layer's columns in order and write the ring in the same graph (build_attn / build_attn_kv_only's
 // late set_rows), so the ring now holds exactly the window rows below pc_pos, at their slots (q % RAW).
 static void prefix_capture_at(Ds41Dense::Impl & im, int il, int col0, int n) {
-    if (im.pc_pos < 0 || (int64_t) im.batch_pos0 + col0 + n != im.pc_pos || (size_t) il >= im.pc.size()) return;
-    const auto & L = im.ly[(size_t) il];
-    auto & c = im.pc[(size_t) il];
-    dsync_be(im.backend);
-    c.raw.resize(ggml_nbytes(L.raw));
-    dget(L.raw, c.raw.data(), 0, c.raw.size());
-    if (L.st_kv) {
-        c.st_kv.resize(ggml_nbytes(L.st_kv));
-        dget(L.st_kv, c.st_kv.data(), 0, c.st_kv.size());
-        c.st_sc.resize(ggml_nbytes(L.st_sc));
-        dget(L.st_sc, c.st_sc.data(), 0, c.st_sc.size());
+    if (!im.captures(col0)) return;
+    const int64_t end = im.pos_of(col0) + n;
+    for (int k = 0; k < 3; ++k) {
+        if (im.pc_pos[k] < 0 || end != im.pc_pos[k] || (size_t) il >= im.pc[k].size()) continue;
+        const auto & L = im.ly[(size_t) il];
+        auto & c = im.pc[k][(size_t) il];
+        dsync_be(im.backend);
+        c.raw.resize(ggml_nbytes(L.raw));
+        dget(L.raw, c.raw.data(), 0, c.raw.size());
+        if (L.st_kv) {
+            c.st_kv.resize(ggml_nbytes(L.st_kv));
+            dget(L.st_kv, c.st_kv.data(), 0, c.st_kv.size());
+            c.st_sc.resize(ggml_nbytes(L.st_sc));
+            dget(L.st_sc, c.st_sc.data(), 0, c.st_sc.size());
+        }
+        c.got = true;
     }
-    c.got = true;
 }
 static bool span_kv_one(Ds41Dense::Impl & im, int il, int col0, int n);
 static bool span_attn_one(Ds41Dense::Impl & im, int il, int col0, int n);
 static bool run_spans(Ds41Dense::Impl & im, int il, int col0, int n, const std::function<bool(int, int)> & one) {
     int64_t w = im.span_max > 0 ? std::min<int64_t>(im.span_max, n) : n;
     for (int c = col0; c < col0 + n; ) {
-        const int m = (int) std::min<int64_t>(w, (int64_t) col0 + n - c);
+        int m = (int) std::min<int64_t>(w, (int64_t) col0 + n - c);
+        // STRATA_SHARED_PREFIX_FINE: a span ends at each armed position (armed on a sub-batch boundary: nothing to split)
+        if (!im.captures(c)) {}   // STRATA_READ_TOGETHER: another prompt's columns
+        else if (im.pc_armed() && il <= im.last_kv) m = (int) prefix_fine::span(im.pos_of(c), m, im.pc_pos, 3);
+        else if (im.pc_pos[2] >= 0) m = (int) prefix_fine::span(im.pos_of(c), m, im.pc_pos + 2, 1);
         im.alloc_failed = false;
         if (one(c, m)) { c += m; continue; }
         if (!im.alloc_failed || m <= kMinSpan) return false;
@@ -3087,16 +3844,16 @@ static bool span_kv_one(Ds41Dense::Impl & im, int il, int col0, int n) {
     ggml_cgraph * gk = build_attn_kv_only(im, gck, il, n, col0);
     const bool okk = im.compute(gk, false);
     ggml_free(gck);
-    if (okk && im.pc_pos >= 0) prefix_capture_at(im, il, col0, n);   // STRATA_SHARED_PREFIX
+    if (okk && im.pc_armed()) prefix_capture_at(im, il, col0, n);   // STRATA_SHARED_PREFIX
     return okk;
 }
 
-// route meter: columns col0..col0+n-1 of the host ids against the exact top-k read beside them
-static void meter_add(Ds41Dense::Impl & im, int64_t col0, int64_t n) {
+// route meter: n rows of host ids against the exact top-k (and its weights) read beside them
+static void meter_add(Ds41Dense::Impl & im, const int32_t * ids, const int32_t * xids, const float * xwts, int64_t n) {
     const int64_t K = im.NU;
-    for (int64_t t = col0; t < col0 + n; ++t) {
-        const int32_t * c = im.host_ids.data() + t * K, * x = im.host_xids.data() + t * K;
-        const float * w = im.host_xwts.data() + t * K;
+    for (int64_t t = 0; t < n; ++t) {
+        const int32_t * c = ids + t * K, * x = xids + t * K;
+        const float * w = xwts + t * K;
         for (int64_t j = 0; j < K; ++j) {
             bool kept = false;
             for (int64_t i = 0; i < K && !kept; ++i) kept = c[i] == x[j];
@@ -3105,6 +3862,45 @@ static void meter_add(Ds41Dense::Impl & im, int64_t col0, int64_t n) {
         im.rm_slots += K;
         ++im.rm_rows;
     }
+}
+
+// attn_router's readbacks (rows 0..n - 1), queued on the dense stream behind the attention graph; the caller then waits
+// for the stream or an event, and reads them with route_read_take
+static void route_read_issue(Ds41Dense::Impl & im, int64_t n) {
+    const int mode = route_mode(im, n);
+    if (mode) {
+        if (!im.rpk_said[mode]) {
+            im.rpk_said[mode] = true;
+            if (mode == 1) std::fprintf(stderr, "ds41_dense: STRATA_ROUTE_PACK: the routing readback is one copy into pinned memory "
+                                                "(first pass: %lld rows, %zu bytes)\n", (long long) n, im.rpk.bytes(n, im.o_xids != nullptr));
+            else std::fprintf(stderr, "ds41_dense: STRATA_ROUTE_ZC: the graph writes the routing readback into pinned memory for passes "
+                                      "of %lld to %lld rows (first pass: %lld rows)\n", (long long) im.rpk_zc, (long long) RoutePack::kRows, (long long) n);
+        }
+        if (mode == 1) ggml_backend_tensor_get_async(im.backend, im.o_fn, im.rpk_p, 0, im.rpk.bytes(n, im.o_xids != nullptr));
+        return;   // (2: the attention graph's last kernel writes it)
+    }
+    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data(), 0, (size_t) (im.D * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data(), 0, (size_t) (im.NU * n) * 4);
+    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data(), 0, (size_t) (im.NU * n) * 4);
+    if (im.o_xids) {   // the smart router's exact picks, for the route meter
+        ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
+        ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
+    }
+}
+
+// ... after that wait: the routing into the caller's arrays; *fn_host stays valid until the next layer's readback (the
+// tier copies the rows it needs before its call returns)
+static void route_read_take(Ds41Dense::Impl & im, int64_t n, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev) {
+    const bool pk = route_mode(im, n) != 0;
+    const int32_t * h_ids = pk ? (const int32_t *) (im.rpk_p + im.rpk.off(RoutePack::IDS, n)) : im.host_ids.data();
+    const float * h_wts = pk ? (const float *) (im.rpk_p + im.rpk.off(RoutePack::WTS, n)) : im.host_wts.data();
+    if (im.o_xids)
+        meter_add(im, h_ids, pk ? (const int32_t *) (im.rpk_p + im.rpk.off(RoutePack::XIDS, n)) : im.host_xids.data(),
+                  pk ? (const float *) (im.rpk_p + im.rpk.off(RoutePack::XWTS, n)) : im.host_xwts.data(), n);
+    std::memcpy(ids, h_ids, (size_t) (im.NU * n) * 4);
+    std::memcpy(wts, h_wts, (size_t) (im.NU * n) * 4);
+    *fn_host = pk ? (const float *) im.rpk_p : im.host_fn.data();
+    if (fn_dev) *fn_dev = im.o_fn;
 }
 
 bool Ds41Dense::attn_router_span(int il, int col0, int n) {
@@ -3124,7 +3920,20 @@ static bool span_attn_one(Ds41Dense::Impl & im, int il, int col0, int n) {
     im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
     ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
     ggml_context * gc = ggml_init(p);
+#if defined(GGML_FLASH_ATTN_BLOCK_HEADS)
+    if (!im.cpu) im.attn_heads = attn_heads::for_span(attn_heads::from_env(), n, im.pos_of(col0) + n,
+                                                         im.tg.empty() ? im.prompt_end : im.tg_who[(size_t) together::at(im.tg, col0)->who].kernel_end);
+#else
+    if (attn_heads::from_env()) {
+        static bool warned = false;
+        if (!warned) std::fprintf(stderr, "ds41: STRATA_ATTN_HEADS ignored - this ggml has no ggml_flash_attn_ext_set_block_heads "
+                                          "(rebuild against tools/xolotl/ggml/xolotl-ggml.patch)\n");
+        warned = true;
+    }
+#endif
+    if (first_row_own(im, il, col0)) first_row_upload(im, il);   // STRATA_SINK_GUARD_PROMPT
     ggml_cgraph * gf = build_attn(im, gc, il, n, col0);
+    im.attn_heads = 0;
     lap(0);
     g_dprof_slot = 0;
     const bool ok = im.compute(gf, false);
@@ -3143,9 +3952,15 @@ static bool span_attn_one(Ds41Dense::Impl & im, int il, int col0, int n) {
         ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data() + (size_t) col0 * im.NU, (size_t) col0 * im.NU * 4, (size_t) n * im.NU * 4);
     }
     dsync_be(im.backend);
-    if (im.o_xids) meter_add(im, col0, n);
+    if (im.o_xids) meter_add(im, im.host_ids.data() + (size_t) col0 * im.NU, im.host_xids.data() + (size_t) col0 * im.NU,
+                             im.host_xwts.data() + (size_t) col0 * im.NU, n);
     lap(4);
-    if (im.pc_pos >= 0) prefix_capture_at(im, il, col0, n);   // STRATA_SHARED_PREFIX
+    if (im.pc_armed()) prefix_capture_at(im, il, col0, n);   // STRATA_SHARED_PREFIX
+    if (im.cap_attn && im.cap_fn && im.ly[(size_t) il].capture) {   // --focus-capture
+        im.cap_host.resize((size_t) (im.D * n));
+        dget(im.cap_attn, im.cap_host.data(), 0, im.cap_host.size() * 4);
+        im.cap_fn(il, (int64_t) im.batch_pos0 + col0, n, im.cap_host.data());
+    }
     return true;
 }
 
@@ -3178,18 +3993,34 @@ bool Ds41Dense::record_event(void * cuda_event) {
     return true;
 }
 
+bool Ds41Dense::late_on() const { return p_->lt_post != nullptr; }
+
+void * Ds41Dense::late_state(const float *& post, const float *& comb, float *& hap) {
+    x3_flush_pending();   // STRATA_X3: nothing should be pending between a layer's routing and its finish
+    Impl & im = *p_;
+    if (!im.lt_post || im.cpu || im.n < 1 || im.n > im.kRowBias) { im.err = "STRATA_LATE: no state kept for this pass"; return nullptr; }
+    if (!im.lt_ev) im.lt_ev = ggml_backend_event_new(ggml_backend_get_device(im.backend));
+    if (!im.lt_ev) { im.err = "STRATA_LATE: event"; return nullptr; }
+    ggml_backend_event_record(im.lt_ev, im.backend);   // behind this layer's attention graph, which writes all three
+    post = (const float *) im.lt_post->data;
+    comb = (const float *) im.lt_comb->data;
+    hap = (float *) im.hap->data;
+    return im.lt_ev->context;
+}
+
 float * Ds41Dense::routed_dev() { return p_->cpu || !p_->routed ? nullptr : (float *) p_->routed->data; }
 
 bool Ds41Dense::finish_span(int il, int col0, int n) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     (void) il;
-    if (col0 < 0 || n < 1 || im.S < 1 || col0 % im.S != 0 || (int64_t) col0 + n > im.batch) { im.err = "bad span"; return false; }
+    // (col0 need not be on a sub-batch boundary: the span's columns are read and written in place, STRATA_ENC_CUT_STEP)
+    if (col0 < 0 || n < 1 || im.S < 1 || n > im.S || (int64_t) col0 + n > im.batch) { im.err = "bad span"; return false; }
     const double tf0 = g_dprof_on ? dprof_now() : 0;
     std::vector<uint8_t> meta(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
     ggml_init_params p = { meta.size(), meta.data(), true };
     ggml_context * gc = ggml_init(p);
-    ggml_cgraph * gf = build_finish(im, gc, n, col0);
+    ggml_cgraph * gf = build_finish(im, gc, il, n, col0);
     if (g_dprof_on) g_dprof[5] += dprof_now() - tf0;
     g_dprof_slot = 0;
     const bool ok = im.compute(gf, false);
@@ -3290,48 +4121,44 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     ggml_cgraph * gf = nullptr;
     ggml_context * gc = nullptr;
     bool cached = n == 1;
+    const bool own0 = first_row_own(im, il, 0);   // STRATA_SINK_GUARD_PROMPT: the pass at position 0 has graphs of its own
+    if (own0) {
+        x3_flush_pending();   // (so nothing is merged into them)
+        first_row_upload(im, il);
+    }
     const bool x3_noshexp = n == 1 ? split : late;
+    const int rmode = route_mode(im, n);   // STRATA_ROUTE_PACK / STRATA_ROUTE_ZC
     Impl::MGraph * x3g = (n == 1 || pass_graphs_on(n))   // STRATA_X3: the pending begin / finish + this attention
         ? x3_take(im, kX3Attn + (x3_noshexp ? 2 : 0), il, cap, n, [&](ggml_context * c, ggml_tensor **, ggml_cgraph * g) {
-              build_attn(im, c, il, n, 0, x3_noshexp, g); })
+              build_attn(im, c, il, n, 0, x3_noshexp, g, rmode); })
         : nullptr;
     if (x3g) {
         gf = x3g->gf;
         cached = true;
         if (n == 1) im.shexp_pending = split;
     } else if (cached) {
-        const Impl::GKey key { il, split ? 8 : 1, cap, 1 };   // the split graph is its own cache entry
+        const Impl::GKey key { il, rr_kind(im) + (own0 ? (split ? 31 : 30) : split ? 8 : 1), cap, 1 };   // the split graph is its own cache entry
         auto it = im.graphs.find(key);
-        if (it == im.graphs.end()) it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1, 0, split)).first;
+        if (it == im.graphs.end()) it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1, 0, split, nullptr, rmode)).first;
         gf = it->second;
         im.shexp_pending = split;
     } else if (pass_graphs_on(n)) {
-        gf = pass_graph(im, { il, 1, cap, n }, [&](ggml_context * c, ggml_tensor **) { return build_attn(im, c, il, n, 0, late); }).gf;
+        gf = pass_graph(im, { il, rr_kind(im) + (own0 ? 30 : 1), cap, n }, [&](ggml_context * c, ggml_tensor **) { return build_attn(im, c, il, n, 0, late, nullptr, rmode); }).gf;
         cached = true;
     } else {
         im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
         ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
         gc = ggml_init(p);
-        gf = build_attn(im, gc, il, n, 0, late);
+        gf = build_attn(im, gc, il, n, 0, late, nullptr, rmode);
     }
     const bool ok = x3g ? x3_run(im, *x3g, false) : im.compute(gf, cached, false);   // STRATA_DENSE_ASYNC: the readbacks' wait below is the only one
     if (gc) ggml_free(gc);
     if (!ok) return false;
     // one sync for the three readbacks (was one per tensor_get: 3 x 40 stream syncs per decode token)
-    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data(), 0, (size_t) (im.D * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data(), 0, (size_t) (im.NU * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data(), 0, (size_t) (im.NU * n) * 4);
-    if (im.o_xids) {
-        ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
-        ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
-    }
+    route_read_issue(im, n);
     dsync_be(im.backend);
     if (late && !shexp_late_launch(im, il, n)) return false;   // behind the readback; the caller's tier work runs beside it
-    if (im.o_xids) meter_add(im, 0, n);
-    std::memcpy(ids, im.host_ids.data(), (size_t) (im.NU * n) * 4);
-    std::memcpy(wts, im.host_wts.data(), (size_t) (im.NU * n) * 4);
-    *fn_host = im.host_fn.data();
-    if (fn_dev) *fn_dev = im.o_fn;
+    route_read_take(im, n, ids, wts, fn_host, fn_dev);
     return true;
 }
 
@@ -3346,16 +4173,16 @@ bool Ds41Dense::predict(int il, int * top_ids, int n_top) {
         for (int i = 0; i < n_top; ++i) top_ids[i] = buf[i];
         return true;
     }
-    const Impl::GKey key { il, 3, 0, 1 };
+    const Impl::GKey key { il, 3 + rr_kind(im), 0, 1 };
     auto it = im.graphs.find(key);
     if (it == im.graphs.end()) {
         ggml_tensor * o = nullptr;
         ggml_cgraph * gf = build_predict(im, im.gctx, il, &o);
         it = im.graphs.emplace(key, gf).first;
-        im.predict_out[il] = o;
+        im.predict_out[rr_key(im, il)] = o;
     }
     if (!im.compute(it->second, true, false)) return false;
-    read_pred_rows(im, im.predict_out[il], 1, buf);   // the device view, or STRATA_ZC_PRED's host floats
+    read_pred_rows(im, im.predict_out[rr_key(im, il)], 1, buf);   // the device view, or STRATA_ZC_PRED's host floats
     for (int i = 0; i < n_top; ++i) top_ids[i] = buf[i];
     return true;
 }
@@ -3371,15 +4198,15 @@ bool Ds41Dense::predict_multi(int il, int * top_ids) {
         read_pred_rows(im, g->out, n, top_ids);
         return true;
     }
-    const Impl::GKey key { il, 3, 0, (int) n };   // one graph per (layer, pass width): verify passes reuse a few widths
+    const Impl::GKey key { il, 3 + rr_kind(im), 0, (int) n };   // one graph per (layer, pass width): verify passes reuse a few widths
     auto it = im.graphs.find(key);
     ggml_tensor * o = nullptr;
     if (it == im.graphs.end()) {
         ggml_cgraph * gf = build_predict(im, im.gctx, il, &o, n);
         it = im.graphs.emplace(key, gf).first;
-        im.predict_out_n[{ il, (int) n }] = o;
+        im.predict_out_n[{ rr_key(im, il), (int) n }] = o;
     }
-    o = im.predict_out_n[{ il, (int) n }];
+    o = im.predict_out_n[{ rr_key(im, il), (int) n }];
     if (!im.compute(it->second, true, false)) return false;
     // argsort_top_k is a VIEW of the full argsort: row t starts at t * nb[1] (NE ids apart) - read_pred_rows reads the
     // span that covers every row's first 16.  (Until 2026-10-21 this read 16 * n contiguous ids: rows 1.. were row 0's
@@ -3395,8 +4222,8 @@ bool Ds41Dense::predict_multi2(int il, int * top_ids, int * next_ids) {
     if (n < 1 || il + 1 >= (int) im.ly.size()) return false;
     // the two outputs live in predict_out_n under keys no layer uses (-(il + 1) and -(il + 1) - 1000), so they follow
     // that map through the world swaps and clears like predict_multi's own
-    const Impl::GKey key { il, 11, 0, (int) n };
-    const std::pair<int, int> k1 { -(il + 1), (int) n }, k2 { -(il + 1) - 1000, (int) n };
+    const Impl::GKey key { il, 11 + rr_kind(im), 0, (int) n };
+    const std::pair<int, int> k1 { rr_key(im, -(il + 1)), (int) n }, k2 { rr_key(im, -(il + 1) - 1000), (int) n };
     auto it = im.graphs.find(key);
     if (it == im.graphs.end()) {
         ggml_tensor * o1 = nullptr, * o2 = nullptr;
@@ -3422,17 +4249,18 @@ bool Ds41Dense::finish(int il, const float * routed_sum) {
     bool cached = n == 1;
     std::vector<uint8_t> meta;
     if (cached) {
-        auto it = im.graphs.find({ -1, 2, 0, 1 });
-        if (it == im.graphs.end()) it = im.graphs.emplace(Impl::GKey { -1, 2, 0, 1 }, build_finish(im, im.gctx, 1)).first;
+        const Impl::GKey key { finish_key(im, il), 2, 0, 1 };
+        auto it = im.graphs.find(key);
+        if (it == im.graphs.end()) it = im.graphs.emplace(key, build_finish(im, im.gctx, il, 1)).first;
         gf = it->second;
     } else if (pass_graphs_on(n)) {
-        gf = pass_graph(im, { -1, 2, 0, n }, [&](ggml_context * c, ggml_tensor **) { return build_finish(im, c, n); }).gf;
+        gf = pass_graph(im, { finish_key(im, il), 2, 0, n }, [&](ggml_context * c, ggml_tensor **) { return build_finish(im, c, il, n); }).gf;
         cached = true;
     } else {
         meta.resize(ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false));
         ggml_init_params p = { meta.size(), meta.data(), true };
         gc = ggml_init(p);
-        gf = build_finish(im, gc, n);
+        gf = build_finish(im, gc, il, n);
     }
     const bool ok = im.compute(gf, cached, false);   // STRATA_DENSE_ASYNC: the next graph / read waits for it
     if (gc) ggml_free(gc);
@@ -3444,18 +4272,19 @@ bool Ds41Dense::finish_predict(int il, const float * routed_sum, int next_il, in
     Impl & im = *p_;
     (void) il;
     if (im.n != 1 || n_top < 1 || n_top > 16 || next_il < 0 || next_il >= (int) im.ly.size()) return false;
+    if (im.i_gate && next_il != il + 1) return false;   // (the graph takes layer next_il - 1's factor)
     if (routed_sum) dset(im.routed, routed_sum, 0, (size_t) im.D * 4);
-    const Impl::GKey key { next_il, 5, 0, 1 };
+    const Impl::GKey key { next_il, 5 + rr_kind(im), 0, 1 };
     auto it = im.graphs.find(key);
     if (it == im.graphs.end()) {
         ggml_tensor * o = nullptr;
         ggml_cgraph * gf = build_finish_predict(im, im.gctx, next_il, &o);
         it = im.graphs.emplace(key, gf).first;
-        im.fpredict_out[next_il] = o;
+        im.fpredict_out[rr_key(im, next_il)] = o;
     }
     if (!im.compute(it->second, true, false)) return false;
     int32_t buf[16];
-    dread(im, im.fpredict_out[next_il], buf, sizeof(buf));
+    dread(im, im.fpredict_out[rr_key(im, next_il)], buf, sizeof(buf));
     for (int i = 0; i < n_top; ++i) top_ids[i] = buf[i];
     return true;
 }
@@ -3465,6 +4294,7 @@ bool Ds41Dense::finish_predict_launch(int il, const float * routed_sum, int next
     Impl & im = *p_;
     (void) il;
     if (im.n != 1 || im.cpu || next_il < 0 || next_il >= (int) im.ly.size()) return false;
+    if (im.i_gate && next_il != il + 1) return false;   // (the graph takes layer next_il - 1's factor)
     if (!im.pred_host) {
 #ifdef DS41_HAVE_CUDA
         im.pred_host_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), 4096);
@@ -3478,16 +4308,16 @@ bool Ds41Dense::finish_predict_launch(int il, const float * routed_sum, int next
         if (!im.pred_ev) { im.err = "prediction event"; return false; }
     }
     if (routed_sum) dset(im.routed, routed_sum, 0, (size_t) im.D * 4);
-    const Impl::GKey key { next_il, 5, 0, 1 };   // the same cached graph as finish_predict
+    const Impl::GKey key { next_il, 5 + rr_kind(im), 0, 1 };   // the same cached graph as finish_predict
     auto it = im.graphs.find(key);
     if (it == im.graphs.end()) {
         ggml_tensor * o = nullptr;
         ggml_cgraph * gf = build_finish_predict(im, im.gctx, next_il, &o);
         it = im.graphs.emplace(key, gf).first;
-        im.fpredict_out[next_il] = o;
+        im.fpredict_out[rr_key(im, next_il)] = o;
     }
     if (!im.compute(it->second, true, false)) return false;
-    ggml_backend_tensor_get_async(im.backend, im.fpredict_out[next_il], im.pred_host, 0, 16 * sizeof(int32_t));
+    ggml_backend_tensor_get_async(im.backend, im.fpredict_out[rr_key(im, next_il)], im.pred_host, 0, 16 * sizeof(int32_t));
     ggml_backend_event_record(im.pred_ev, im.backend);
     im.pred_n = 16;
     return true;
@@ -3519,26 +4349,32 @@ bool Ds41Dense::attn_router_launch(int il) {
     Impl & im = *p_;
     const int64_t n = im.n;
     if (n != 1 && !pass_graphs_on(n)) { im.err = "attn_router_launch: a multi-row pass needs STRATA_PASS_GRAPHS"; return false; }
+    const int rmode = route_mode(im, n);   // STRATA_ROUTE_PACK / STRATA_ROUTE_ZC
     im.shexp_pending = false;
     if (!im.sink_host.empty()) sink_mid_tap(im, il);   // STRATA_SINK_TRACE: the state layer il - 1 left
     if (im.ly[(size_t) il].eslot >= 0) x3_flush_pending();   // STRATA_X3: the card runs the pending graph meanwhile
     if (im.ly[(size_t) il].eslot >= 0 && !engram_ready(im, (int) im.ly[(size_t) il].eslot)) return false;
     const int64_t r = im.ly[(size_t) il].ratio;
     const int64_t cap = r ? im.pass_cap[r] : 0;
+    const bool own0 = first_row_own(im, il, 0);   // STRATA_SINK_GUARD_PROMPT, as attn_router
+    if (own0) {
+        x3_flush_pending();
+        first_row_upload(im, il);
+    }
     {   // STRATA_X3: the pending begin / finish + this attention (attn_router's merged graph for the same width)
         const bool no_shexp = n > 1 && shexp_late_on() && !im.cpu;
         if (Impl::MGraph * g = x3_take(im, kX3Attn + (no_shexp ? 2 : 0), il, cap, n, [&](ggml_context * c, ggml_tensor **, ggml_cgraph * gf) {
-                build_attn(im, c, il, n, 0, no_shexp, gf); }))
+                build_attn(im, c, il, n, 0, no_shexp, gf, rmode); }))
             return x3_run(im, *g, false);
     }
     if (n > 1) {   // the same cached pass graph attn_router uses
         const bool late = shexp_late_on() && !im.cpu;
-        return im.compute(pass_graph(im, { il, 1, cap, n }, [&](ggml_context * c, ggml_tensor **) { return build_attn(im, c, il, n, 0, late); }).gf,
+        return im.compute(pass_graph(im, { il, rr_kind(im) + (own0 ? 30 : 1), cap, n }, [&](ggml_context * c, ggml_tensor **) { return build_attn(im, c, il, n, 0, late, nullptr, rmode); }).gf,
                           true, false);
     }
-    const Impl::GKey key { il, 1, cap, 1 };   // the same cached graph attn_router uses
+    const Impl::GKey key { il, rr_kind(im) + (own0 ? 30 : 1), cap, 1 };   // the same cached graph attn_router uses
     auto it = im.graphs.find(key);
-    if (it == im.graphs.end()) it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1)).first;
+    if (it == im.graphs.end()) it = im.graphs.emplace(key, build_attn(im, im.gctx, il, 1, 0, false, nullptr, rmode)).first;
     return im.compute(it->second, true, false);
 }
 
@@ -3570,14 +4406,14 @@ static bool pred_launch(Ds41Dense::Impl & im, int il, ggml_tensor ** po) {
         if (!x3_run(im, *g, false)) return false;
     } else {
         // the graph predict / predict_multi use for this width
-        const Ds41Dense::Impl::GKey key { il, 3, 0, (int) n };
+        const Ds41Dense::Impl::GKey key { il, 3 + rr_kind(im), 0, (int) n };
         auto it = im.graphs.find(key);
         if (it == im.graphs.end()) {
             ggml_cgraph * gf = build_predict(im, im.gctx, il, &o, n);
             it = im.graphs.emplace(key, gf).first;
-            if (n == 1) im.predict_out[il] = o; else im.predict_out_n[{ il, (int) n }] = o;
+            if (n == 1) im.predict_out[rr_key(im, il)] = o; else im.predict_out_n[{ rr_key(im, il), (int) n }] = o;
         }
-        o = n == 1 ? im.predict_out[il] : im.predict_out_n[{ il, (int) n }];
+        o = n == 1 ? im.predict_out[rr_key(im, il)] : im.predict_out_n[{ rr_key(im, il), (int) n }];
         if (!im.compute(it->second, true, false)) return false;
     }
     *po = o;
@@ -3639,20 +4475,10 @@ bool Ds41Dense::attn_router_collect(int il, int * ids, float * wts, const float 
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     const int64_t n = im.n;
-    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data(), 0, (size_t) (im.D * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data(), 0, (size_t) (im.NU * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data(), 0, (size_t) (im.NU * n) * 4);
-    if (im.o_xids) {   // as attn_router: the smart router's exact picks, for the route meter
-        ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
-        ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
-    }
+    route_read_issue(im, n);
     dsync_be(im.backend);
     if (n > 1 && shexp_late_on() && !im.cpu && !shexp_late_launch(im, il, n)) return false;   // (attn_router's, on this path)
-    if (im.o_xids) meter_add(im, 0, n);
-    std::memcpy(ids, im.host_ids.data(), (size_t) (im.NU * n) * 4);
-    std::memcpy(wts, im.host_wts.data(), (size_t) (im.NU * n) * 4);
-    *fn_host = im.host_fn.data();
-    if (fn_dev) *fn_dev = im.o_fn;
+    route_read_take(im, n, ids, wts, fn_host, fn_dev);
     return true;
 }
 
@@ -3676,7 +4502,9 @@ bool Ds41Dense::attn_router_collect(int il, int * ids, float * wts, const float 
 // allocated or synced behind the gate), the same buffers, the same kernels in the same order.  The host-side order of
 // readbacks is unchanged too: layer l's router readback is consumed before the tier call that opens the gate, and the
 // pre-launched layer l + 1 work writes only device buffers until its own readbacks are issued (collect_issue(l + 1),
-// after the tier call).  The prefetch of layer l + 1 still waits for prediction(l + 1)'s readback (behind the gate).
+// after the tier call) - except with STRATA_ROUTE_ZC, whose attention graph writes the pinned block layer l's tier call
+// reads (rpk_p): the closed gate keeps it out until that call has returned, and a gate that opened early fails the pass.
+// The prefetch of layer l + 1 still waits for prediction(l + 1)'s readback (behind the gate).
 // Never a hang: a host stream sync while armed opens the gate early and fails the pass (x3b_sync_hit), and the default
 // spin gate gives up after STRATA_X3B_TIMEOUT_MS (default 2000) and fails the pass (x3b_check).
 static bool x3b_env_on() {
@@ -3756,18 +4584,14 @@ bool Ds41Dense::attn_router_collect_issue(int il) {
         if (!im.rb_ev) { im.err = "readback event"; return false; }
     }
     // attn_router_collect's readbacks, in its order, then an event instead of the stream sync
-    ggml_backend_tensor_get_async(im.backend, im.o_fn, im.host_fn.data(), 0, (size_t) (im.D * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_ids, im.host_ids.data(), 0, (size_t) (im.NU * n) * 4);
-    ggml_backend_tensor_get_async(im.backend, im.o_wts, im.host_wts.data(), 0, (size_t) (im.NU * n) * 4);
-    if (im.o_xids) {
-        ggml_backend_tensor_get_async(im.backend, im.o_xids, im.host_xids.data(), 0, (size_t) (im.NU * n) * 4);
-        ggml_backend_tensor_get_async(im.backend, im.o_xwts, im.host_xwts.data(), 0, (size_t) (im.NU * n) * 4);
-    }
+    route_read_issue(im, n);
     ggml_backend_event_record(im.rb_ev, im.backend);
     // the late shared expert: behind the readbacks on the stream, as in attn_router_collect
     if (n > 1 && shexp_late_on() && !shexp_late_launch(im, il, n)) return false;
     return true;
 }
+
+void * Ds41Dense::routing_event() const { return p_->cpu || !p_->rb_ev ? nullptr : p_->rb_ev->context; }
 
 bool Ds41Dense::attn_router_collect_wait(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev) {
     (void) il;
@@ -3775,11 +4599,7 @@ bool Ds41Dense::attn_router_collect_wait(int il, int * ids, float * wts, const f
     const int64_t n = im.n;
     if (!im.rb_ev) { im.err = "attn_router_collect_wait: nothing issued"; return false; }
     ggml_backend_event_synchronize(im.rb_ev);   // the readbacks only - not what was queued behind them
-    if (im.o_xids) meter_add(im, 0, n);
-    std::memcpy(ids, im.host_ids.data(), (size_t) (im.NU * n) * 4);
-    std::memcpy(wts, im.host_wts.data(), (size_t) (im.NU * n) * 4);
-    *fn_host = im.host_fn.data();
-    if (fn_dev) *fn_dev = im.o_fn;
+    route_read_take(im, n, ids, wts, fn_host, fn_dev);
     return true;
 }
 
@@ -3795,7 +4615,7 @@ int Ds41Dense::x3b_prelaunch(int il, int spec_il) {
     // only what launches without a host wait: async dense launches, cached graphs, nothing pending, the pass's
     // prediction already collected, no Engram wait in front of the next attention
     if (n < 1 || nx >= (int) im.ly.size() || !dense_async() || !(n == 1 || pass_graphs_on(n)) || im.x3_pend ||
-        !im.pm_host || im.pm_rows > 0 || im.ly[(size_t) nx].eslot >= 0)
+        !im.pm_host || im.pm_rows > 0 || im.ly[(size_t) nx].eslot >= 0 || first_row_own(im, nx, 0))
         return 0;
     // STRATA_X3B_SKIP_ENGRAM=1 (default off since 11-18): not at an Engram layer itself.  Measured: with layers 1 / 14
     // skipped the stall moved to layer 2 - it was the pass's first gate after a batch prompt, not the Engram layer (the
@@ -3828,13 +4648,13 @@ int Ds41Dense::x3b_prelaunch(int il, int spec_il) {
     const int first = spec ? spec_il : nx;
     if (x3_on(im)) {
         merged[nneed] = true;
-        need[nneed++] = mg({ first, kX3Pred + 1, 0, n });
+        need[nneed++] = mg({ first, kX3Pred + 1 + rr_kind(im), 0, n });
     } else {
         need[nneed++] = n == 1 ? pg({ -1, 2, 0, 1 }) : mg({ -1, 2, 0, n });
-        need[nneed++] = pg({ first, 3, 0, (int) n });
+        need[nneed++] = pg({ first, 3 + rr_kind(im), 0, (int) n });
     }
-    if (spec) need[nneed++] = pg({ nx, 3, 0, (int) n });
-    need[nneed++] = n == 1 ? pg({ nx, 1, cap, 1 }) : mg({ nx, 1, cap, n });
+    if (spec) need[nneed++] = pg({ nx, 3 + rr_kind(im), 0, (int) n });
+    need[nneed++] = n == 1 ? pg({ nx, 1 + rr_kind(im), cap, 1 }) : mg({ nx, 1 + rr_kind(im), cap, n });
     // ... and ggml-cuda must REPLAY each of them (a plain cudaGraphLaunch).  Measured: with readiness alone, a graph's
     // 2nd launch at an allocation - ggml-cuda's warmup end: stream capture, cudaGraphInstantiate - or the first launch
     // after its 10 s eviction ran inside the armed window; a spin gate timed out about once per request (a driver call
@@ -3879,6 +4699,30 @@ int Ds41Dense::x3b_prelaunch(int il, int spec_il) {
     if (!predict_multi_launch(nx) || !attn_router_launch(nx)) return -1;
     return spec ? 2 : 1;
 #endif
+}
+
+bool Ds41Dense::ahead_launch(int il) {
+    Impl & im = *p_;
+    const int64_t n = im.n;
+    im.xs_rows = 0;
+    if (n < 1 || im.cpu || im.x3_pend || im.shexp_pending || x3b_on() || il < 1 || il >= (int) im.ly.size()) return false;
+    if (!pinned_ids(im, im.xs_host_buf, im.xs_host, im.xs_ev)) return false;
+    const Impl::GKey key { il, 12 + rr_kind(im), 0, n };
+    const std::pair<int, int> ok { rr_key(im, -(il + 1) - 2000), (int) n };   // (as predict_multi2's outputs: a key no layer uses)
+    auto it = im.graphs.find(key);
+    if (it == im.graphs.end()) {
+        ggml_tensor * o = nullptr;
+        ggml_cgraph * gf = build_predict_ahead(im, im.gctx, il, &o, n);
+        it = im.graphs.emplace(key, gf).first;
+        im.predict_out_n[ok] = o;
+    }
+    if (!im.compute(it->second, true, false)) return false;
+    return pred_readback(im, im.predict_out_n[ok], im.xs_host, im.xs_ev, im.xs_rows, im.xs_rs, im.xs_zc);
+}
+
+void * Ds41Dense::ahead_event() {
+    Impl & im = *p_;
+    return im.xs_ev && im.xs_rows > 0 ? im.xs_ev->context : nullptr;
 }
 
 bool Ds41Dense::x3b_spec_wait(int * top_ids) {
@@ -4022,8 +4866,9 @@ bool Ds41Dense::finish_predict_ahead(int il, const float * routed_sum, int next_
     (void) il;
     if (ahead <= 0 || !ahead_ids) return finish_predict(il, routed_sum, next_il, top_ids, n_top);
     if (im.n != 1 || n_top < 1 || n_top > 16 || next_il < 0 || next_il >= (int) im.ly.size()) return false;
+    if (im.i_gate && next_il != il + 1) return false;   // (the graph takes layer next_il - 1's factor)
     if (routed_sum) dset(im.routed, routed_sum, 0, (size_t) im.D * 4);
-    const Impl::GKey key { next_il, 6, ahead, 1 };
+    const Impl::GKey key { next_il, 6 + rr_kind(im), ahead, 1 };
     auto it = im.graphs.find(key);
     if (it == im.graphs.end()) {
         ggml_tensor * o = nullptr;
@@ -4031,10 +4876,10 @@ bool Ds41Dense::finish_predict_ahead(int il, const float * routed_sum, int next_
         ggml_cgraph * gf = build_finish_predict(im, im.gctx, next_il, &o, ahead, &ao);
         it = im.graphs.emplace(key, gf).first;
         ao.insert(ao.begin(), o);   // [0] = next_il's prediction, [1 + a] = next_il + 1 + a's
-        im.fpredict_ahead[{ next_il, ahead }] = ao;
+        im.fpredict_ahead[{ rr_key(im, next_il), ahead }] = ao;
     }
     if (!im.compute(it->second, true, false)) return false;
-    const auto & ao = im.fpredict_ahead[{ next_il, ahead }];   // [0] = the output, then one entry per extra row
+    const auto & ao = im.fpredict_ahead[{ rr_key(im, next_il), ahead }];   // [0] = the output, then one entry per extra row
     // argsort_top_k is a VIEW of the full argsort: row r starts at r * nb[1] (NE ids apart), not r * 16 - one copy of
     // the span covering every row's first 16
     const int rows = (int) ao.size();
@@ -4095,6 +4940,20 @@ bool Ds41Dense::read_state(std::vector<float> & x, std::vector<float> & pre) {
     return true;
 }
 
+const float * Ds41Dense::read_state_async(int slot) {
+    Impl & im = *p_;
+    if (!im.tpin || slot < 0 || slot > 2 || im.n < 1 || im.n > Impl::kTapRows) return nullptr;
+    x3_flush_pending();   // STRATA_X3: the finish that writes this state launches first
+    static const bool said = (std::fprintf(stderr, "ds41_dense: STRATA_TAP_ASYNC: in use\n"), true);
+    (void) said;
+    // on the dense stream: behind that finish and ahead of the next layer's hc_pre, which overwrites the state
+    float * dst = (float *) ggml_backend_buffer_get_base(im.tpin) + (size_t) (slot * Impl::kTapRows * im.HC * im.D);
+    ggml_backend_tensor_get_async(im.backend, im.x_state, dst, 0, (size_t) (im.D * im.HC * im.n) * 4);
+    return dst;
+}
+
+void Ds41Dense::tap_wait() { dsync_be(p_->backend); }
+
 bool Ds41Dense::read_state_cols(int c0, int n, std::vector<float> & x) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
@@ -4109,14 +4968,17 @@ std::string Ds41Dense::vram_ledger() const {
     const Impl & im = *p_;
     auto gib = [](size_t b) { return (double) b / 1073741824.0; };
     auto dev = [](ggml_backend_buffer_t b) { return b && !ggml_backend_buffer_is_host(b) ? ggml_backend_buffer_get_size(b) : (size_t) 0; };
-    size_t w = 0;
+    size_t w = 0, kv = dev(im.sbuf);
     for (auto b : im.w.bufs) w += dev(b);
+#ifdef DS41_HAVE_VMM
+    if (im.kv_pos > 0) kv += (size_t) im.kv_range.mapped_count() * (size_t) strata::core::vmm_granularity();
+#endif
     const size_t gd = im.allo_dec.a ? ggml_gallocr_get_buffer_size(im.allo_dec.a, 0) : 0;
     const size_t gp = im.allo_pass.a ? ggml_gallocr_get_buffer_size(im.allo_pass.a, 0) : 0;
     char line[320];
     std::snprintf(line, sizeof line, "dense weights %.2f, KV state %.2f, columns %.2f (NC %lld), inputs %.2f, graphs dec %.2f + "
-                  "pass %.2f = %.2f GiB", gib(w), gib(dev(im.sbuf)), gib(dev(im.nbuf)), (long long) im.NC, gib(dev(im.ibuf)),
-                  gib(gd), gib(gp), gib(w + dev(im.sbuf) + dev(im.nbuf) + dev(im.ibuf) + gd + gp));
+                  "pass %.2f = %.2f GiB", gib(w), gib(kv), gib(dev(im.nbuf)), (long long) im.NC, gib(dev(im.ibuf)),
+                  gib(gd), gib(gp), gib(w + kv + dev(im.nbuf) + dev(im.ibuf) + gd + gp));
     return line;
 }
 
@@ -4159,7 +5021,7 @@ static void tail_rearm(Ds41Dense::Impl & im, int64_t upto, bool reset) {
     dsync_be(im.backend);
 }
 
-bool Ds41Dense::snapshot(int pos) {
+bool Ds41Dense::snapshot(int pos, int64_t ring_top) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     for (auto & L : im.ly) {
@@ -4169,6 +5031,7 @@ bool Ds41Dense::snapshot(int pos) {
     dsync_be(im.backend);
     im.snap_pos = pos;
     im.snap_floor = im.win_floor;
+    im.snap_top = std::max<int64_t>(ring_top, (int64_t) pos - 1);
     if (im.TR > 0) {   // STRATA_SNAP_TAIL: the tail ring's exact rows below pos, to host memory
         // a buffer nobody else holds is reused; one a park / SavedConv shares stays theirs
         std::shared_ptr<SnapTail> st = im.snap_tail && im.snap_tail.use_count() == 1 ? im.snap_tail : std::make_shared<SnapTail>();
@@ -4269,6 +5132,32 @@ bool Ds41Dense::snap_tail_resume(int64_t rs) {
     return true;
 }
 
+bool Ds41Dense::live_tail_resume(int64_t rs) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    if (im.TR <= 0 || rs < 2 || (rs & 1) || !ds41_ring::tail_holds(im.ttag, rs, im.SWA)) return false;
+    // The rows [rs - SWA + 1, rs) of every layer from the tail ring (slot q % TR) into the window ring (slot q % RAW): the
+    // bytes the same graphs wrote into both when position q was last fed.  As in snap_tail_resume, nothing else is needed.
+    const size_t rb = im.ly[0].raw->nb[1];
+    std::vector<uint8_t> buf((size_t) im.SWA * rb);
+    dsync_be(im.backend);
+    for (int64_t q = std::max<int64_t>(0, rs - im.SWA + 1); q < rs; ) {
+        int64_t e = q + 1;   // consecutive in both rings
+        while (e < rs && (e % im.RAW) != 0 && (e % im.TR) != 0) ++e;
+        const size_t sr = (size_t) (q % im.RAW), s0 = (size_t) (q % im.TR), cnt = (size_t) (e - q);
+        for (auto & L : im.ly) {
+            dget(L.tring, buf.data(), s0 * rb, cnt * rb);
+            dset(L.raw, buf.data(), sr * rb, cnt * rb);
+        }
+        q = e;
+    }
+    dsync_be(im.backend);
+    return true;
+}
+
+int64_t Ds41Dense::snap_top() const { return p_->snap_pos < 0 ? -1 : p_->snap_top; }
+int64_t Ds41Dense::parked_top() const { return p_->parked_pos < 0 ? -1 : p_->parked_top; }
+
 int Ds41Dense::snapshot_pos() const { return p_->snap_pos; }
 
 // The snapshot rings + rows [0, positions] of the position-indexed caches (and their spare rows), copied to host
@@ -4290,7 +5179,7 @@ static void collect_conv_rows(Ds41Dense::Impl & im, int64_t positions, std::vect
             if (!t || positions <= 0) continue;
             const int64_t rows = t->ne[1];
             const int64_t n = std::min<int64_t>(rows - 1, positions + 1);
-            put(t, 0, (size_t) n * t->nb[1]);
+            put(t, 0, im.kv_fit(t, 0, (size_t) n * t->nb[1]));
             put(t, (size_t) (rows - 1) * t->nb[1], t->nb[1]);   // the spare row (open compressor groups write it)
         }
     }
@@ -4304,6 +5193,7 @@ bool Ds41Dense::park(int64_t positions) {
     collect_conv_rows(im, positions, im.parked);
     im.parked_pos = im.snap_pos;
     im.parked_floor = im.snap_floor;
+    im.parked_top = im.snap_top;
     im.parked_tail = im.snap_tail;   // STRATA_SNAP_TAIL: shared, host memory already
     return true;
 }
@@ -4312,6 +5202,7 @@ struct Ds41Dense::SavedConv {
     std::vector<Impl::ParkedRows> rows;
     int snap_pos = -1;
     int64_t snap_floor = -1;   // STRATA_ENC_BOUND: the window floor the snapshot was taken with
+    int64_t snap_top = -1;     // the highest position its window ring holds (snapshot())
     size_t bytes = 0;
     std::shared_ptr<SnapTail> tail;   // STRATA_SNAP_TAIL: the snapshot's window tail (shared; counted in bytes)
 };
@@ -4325,6 +5216,7 @@ std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::save_conv(int64_t positions) {
     collect_conv_rows(im, positions, s->rows);
     s->snap_pos = im.snap_pos;
     s->snap_floor = im.snap_floor;
+    s->snap_top = im.snap_top;
     for (const auto & r : s->rows) s->bytes += r.b.size();
     if (im.TR > 0 && im.snap_tail && im.snap_tail->pos == im.snap_pos) {
         s->tail = im.snap_tail;
@@ -4333,16 +5225,40 @@ std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::save_conv(int64_t positions) {
     return s;
 }
 
+std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::save_state(int pos, int64_t ring_top) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    if (pos < 1) return nullptr;
+    dsync_be(im.backend);
+    auto s = std::make_shared<SavedConv>();
+    for (auto & L : im.ly) {   // the live rings, under the snapshot rings' names: load_conv() writes them there
+        const std::pair<ggml_tensor *, ggml_tensor *> rr[3] = { { L.raw, L.raw_snap }, { L.st_kv, L.st_kv_snap }, { L.st_sc, L.st_sc_snap } };
+        for (const auto & pr : rr) {
+            if (!pr.first || !pr.second) continue;
+            Impl::ParkedRows r{ pr.second, 0, std::vector<uint8_t>(ggml_nbytes(pr.first)) };
+            dget(pr.first, r.b.data(), 0, r.b.size());
+            s->rows.push_back(std::move(r));
+        }
+    }
+    collect_conv_rows(im, pos, s->rows, false);
+    s->snap_pos = pos;
+    s->snap_floor = im.win_floor;
+    s->snap_top = std::max<int64_t>(ring_top, (int64_t) pos - 1);
+    for (const auto & r : s->rows) s->bytes += r.b.size();
+    return s;
+}
+
 bool Ds41Dense::load_conv(const SavedConv & s) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     if (s.snap_pos < 0) return false;
     dsync_be(im.backend);
-    for (const auto & r : s.rows) dset(r.t, r.b.data(), r.off, r.b.size());
+    for (const auto & r : s.rows) if (const size_t n = im.kv_fit(r.t, r.off, r.b.size())) dset(r.t, r.b.data(), r.off, n);
     dsync_be(im.backend);
     im.snap_pos = s.snap_pos;
     // its rows are the live ones now: the floor comes with them (restore() sets the same again)
     im.snap_floor = s.snap_floor;
+    im.snap_top = s.snap_top;
     im.win_floor = s.snap_floor;
     if (im.TR > 0) {   // STRATA_SNAP_TAIL: its tail is the snapshot's; the live tail ring holds another conversation
         im.snap_tail = s.tail;
@@ -4353,31 +5269,328 @@ bool Ds41Dense::load_conv(const SavedConv & s) {
 
 size_t Ds41Dense::saved_bytes(const SavedConv & s) { return s.bytes; }
 
+// ================================================================== STRATA_READ_TOGETHER: one batch, several prompts
+
+// Prompt who's rows of source layer l's compressed KV / indexer keys: [first, first + count), and the spare row (index R)
+struct TogetherSpan { int64_t first, count, R; };
+static TogetherSpan together_span(const Ds41Dense::Impl & im, int l, int who) {
+    const auto & L = im.ly[(size_t) l];
+    const int64_t r = std::max<int64_t>(1, L.ratio), R = L.comp->ne[1] - 1, a = im.tg_common / r;
+    return { a, std::max<int64_t>(0, std::min(R, im.tg_who[(size_t) who].end / r + 1) - a), R };
+}
+
+// Source layer l's rows become prompt who's: the owner's go to host memory first
+static void together_own(Ds41Dense::Impl & im, int l, int who) {
+    int & own = im.tg_owner[(size_t) l];
+    if (own == who) return;
+    auto & L = im.ly[(size_t) l];
+    for (int k = 0; k < 2; ++k) {
+        ggml_tensor * t = k ? L.idxk : L.comp;
+        const size_t rb = t->nb[1];
+        {
+            auto & h = im.tg_who[(size_t) own].ly[(size_t) l];
+            auto & rows = k ? h.idxk : h.comp;
+            auto & spare = k ? h.idxk1 : h.comp1;
+            const TogetherSpan s = together_span(im, l, own);
+            rows.resize((size_t) s.count * rb);
+            spare.resize(rb);
+            if (s.count > 0) dget(t, rows.data(), (size_t) s.first * rb, rows.size());
+            dget(t, spare.data(), (size_t) s.R * rb, rb);
+        }
+        const auto & h = im.tg_who[(size_t) who].ly[(size_t) l];
+        const auto & rows = k ? h.idxk : h.comp;
+        const auto & spare = k ? h.idxk1 : h.comp1;
+        const TogetherSpan s = together_span(im, l, who);
+        if (!rows.empty()) dset(t, rows.data(), (size_t) s.first * rb, rows.size());
+        if (!spare.empty()) dset(t, spare.data(), (size_t) s.R * rb, rb);
+    }
+    own = who;
+}
+
+// Layer l's rings: from / to a prompt's host copy
+static void together_rings(Ds41Dense::Impl & im, int l, int who, bool take) {
+    auto & L = im.ly[(size_t) l];
+    auto & h = im.tg_who[(size_t) who].ly[(size_t) l];
+    const std::pair<ggml_tensor *, std::vector<uint8_t> *> rr[3] = { { L.raw, &h.raw }, { L.st_kv, &h.st_kv }, { L.st_sc, &h.st_sc } };
+    for (const auto & p : rr) {
+        if (!p.first) continue;
+        if (take) {
+            p.second->resize(ggml_nbytes(p.first));
+            dget(p.first, p.second->data(), 0, p.second->size());
+        } else if (p.second->size() == ggml_nbytes(p.first)) dset(p.first, p.second->data(), 0, p.second->size());
+    }
+}
+
+void Ds41Dense::together_drop() {
+    Impl & im = *p_;
+    if (im.tg.empty() && im.tg_who.empty()) return;
+    im.tg.clear();
+    im.tg_who.clear();
+    im.tg_owner.clear();
+    im.span_memo_pos0 = -1;
+    std::fill(im.ttag.begin(), im.ttag.end(), (int64_t) -1);   // STRATA_SNAP_TAIL: the tail ring holds rows of all the prompts
+}
+
+bool Ds41Dense::together_begin(const std::vector<TogetherPrompt> & ps) {
+    x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
+    Impl & im = *p_;
+    im.tg.clear();
+    im.tg_who.clear();
+    auto no = [&](const char * why) { im.err = why; im.tg.clear(); im.tg_who.clear(); return false; };
+    if (ps.size() < 2 || ps.size() > (size_t) together::kMax || im.n_vis > 0 || !im.i_wmask_hi) return no("not a batch of several prompts");
+    for (const TogetherPrompt & p : ps) if (p.ids && (int64_t) p.ids->size() > im.kv_limit()) return no("a prompt past the KV's part on the card (STRATA_KV_START)");
+    std::vector<together::Part> parts;
+    std::vector<const std::vector<int> *> ids;
+    std::vector<int64_t> from;
+    for (const TogetherPrompt & p : ps) {
+        if (!p.ids || !p.base || p.from < 2 || (p.from & 1) || p.base->snap_pos != p.from || (int64_t) p.ids->size() <= p.from ||
+            (int64_t) p.ids->size() > im.cfg.ctx_max) return no("a prompt without a usable start");
+        parts.push_back({ p.from, (int) ((int64_t) p.ids->size() - p.from), p.cut });
+        ids.push_back(p.ids);
+        from.push_back(p.from);
+    }
+    const std::vector<together::Seg> segs = together::layout(parts);
+    if (segs.empty()) return no("bad cut");
+    const int B = segs.back().col + segs.back().n;
+    if (B > im.cfg.prompt_batch || B > im.NC) return no("more tokens than the batch's columns");
+    im.tg_common = together::common(ids, from);
+    im.tg_cut = 0;
+    for (const together::Part & p : parts) im.tg_cut += p.cut;
+    im.tg_owner.assign(im.ly.size(), 0);   // the live rows are the first prompt's start
+    im.tg_who.resize(ps.size());
+    for (size_t i = 0; i < ps.size(); ++i) {
+        Impl::TogetherOne & w = im.tg_who[i];
+        w.ids = ps[i].ids; w.from = ps[i].from; w.end = (int64_t) ps[i].ids->size(); w.floor = ps[i].floor; w.kernel_end = ps[i].kernel_end;
+        w.base = ps[i].base;
+        w.ly.resize(im.ly.size());
+        // its start: the rings (kept under the snapshot rings' names), and its rows from the common position on
+        std::map<const ggml_tensor *, std::pair<int, int>> what;   // tensor -> layer, role
+        for (size_t l = 0; l < im.ly.size(); ++l) {
+            const auto & L = im.ly[l];
+            const ggml_tensor * ts[5] = { L.raw_snap, L.st_kv_snap, L.st_sc_snap, L.comp, L.idxk };
+            for (int k = 0; k < 5; ++k) if (ts[k]) what[ts[k]] = { (int) l, k };
+        }
+        for (const Impl::ParkedRows & r : w.base->rows) {
+            const auto it = what.find(r.t);
+            if (it == what.end()) continue;
+            const int l = it->second.first, k = it->second.second;
+            Impl::TogetherRows & h = w.ly[(size_t) l];
+            if (k < 3) { (k == 0 ? h.raw : k == 1 ? h.st_kv : h.st_sc) = r.b; continue; }
+            if (i == 0) continue;   // (in place already)
+            const size_t rb = r.t->nb[1];
+            if (r.off > 0) { (k == 3 ? h.comp1 : h.idxk1) = r.b; continue; }
+            const TogetherSpan s = together_span(im, l, (int) i);
+            const size_t a = (size_t) s.first * rb, n = std::min(r.b.size() > a ? r.b.size() - a : 0, (size_t) s.count * rb);
+            (k == 3 ? h.comp : h.idxk).assign(r.b.begin() + (std::ptrdiff_t) std::min(a, r.b.size()), r.b.begin() + (std::ptrdiff_t) (std::min(a, r.b.size()) + n));
+        }
+        for (size_t l = 0; l < im.ly.size(); ++l)
+            if (w.ly[l].raw.empty() || (i > 0 && im.ly[l].comp && (w.ly[l].comp1.empty() || w.ly[l].idxk1.empty()))) return no("a start without all its rows");
+        // every ring whole: one that is not would leave the prompt before it in place
+        for (size_t l = 0; l < im.ly.size(); ++l) {
+            const auto & L = im.ly[l];
+            const std::pair<const ggml_tensor *, size_t> rr[3] = { { L.raw, w.ly[l].raw.size() }, { L.st_kv, w.ly[l].st_kv.size() }, { L.st_sc, w.ly[l].st_sc.size() } };
+            for (const auto & r : rr) if (r.first && r.second != ggml_nbytes(r.first)) return no("a start whose rings have another size");
+        }
+    }
+    std::vector<int> tids((size_t) B);
+    for (const together::Seg & s : segs)
+        std::copy_n(ps[(size_t) s.who].ids->begin() + (std::ptrdiff_t) s.pos, s.n, tids.begin() + s.col);
+    im.tg = segs;
+    im.rr_next.clear();
+    im.rr_n = 0;   // STRATA_ROUTE_BIAS_ROWS: never a prompt's batch
+    const int pos0 = (int) ps[0].from;
+    im.pos0 = pos0; im.batch_pos0 = pos0; im.batch = B; im.n = B; im.col0 = 0;
+    im.sink_mid_n = 0;
+    if (!im.upload_inputs(tids.data(), B, pos0) || !batch_init(im, B)) {
+        const std::string e = im.err;
+        together_drop();
+        im.err = e;
+        return false;
+    }
+    return true;
+}
+
+bool Ds41Dense::together_layer(int il) {
+    Impl & im = *p_;
+    if (im.tg.empty() || il < 0 || (size_t) il >= im.ly.size()) { im.err = "no batch of several prompts"; return false; }
+    const auto & L = im.ly[(size_t) il];
+    const int src = L.ratio ? (int) L.kvl : -1, M = (int) im.tg_who.size();
+    const int first = src >= 0 ? im.tg_owner[(size_t) src] : 0;   // the prompt whose rows are in place goes first
+    for (int k = 0; k < M; ++k) {
+        const int who = (first + k) % M;
+        together_rings(im, il, who, false);
+        if (src >= 0) together_own(im, src, who);
+        for (const together::Seg & s : im.tg) {
+            const bool head = s.col < im.tg_cut;
+            if (s.who != who || (head && il > im.last_kv)) continue;
+            for (int c = 0; c < s.n; c += (int) im.S) {
+                const int m = (int) std::min<int64_t>(im.S, s.n - c);
+                if (!(head && il == im.last_kv ? attn_router_span_kv(il, s.col + c, m) : attn_router_span(il, s.col + c, m))) return false;
+            }
+        }
+        dsync_be(im.backend);
+        together_rings(im, il, who, true);
+    }
+    return true;
+}
+
+bool Ds41Dense::together_finish(std::vector<std::shared_ptr<SavedConv>> & out) {
+    Impl & im = *p_;
+    out.assign(im.tg_who.size(), nullptr);
+    if (im.tg.empty()) return false;
+    dsync_be(im.backend);
+    bool ok = true;
+    for (int who = (int) im.tg_who.size() - 1; who >= 0; --who) {   // the first prompt last: its state stays live
+        for (int l = 0; l < (int) im.ly.size(); ++l) {
+            together_rings(im, l, who, false);
+            if (im.ly[(size_t) l].comp) together_own(im, l, who);
+        }
+        im.win_floor = im.tg_who[(size_t) who].floor;
+        if (who > 0) { out[(size_t) who] = save_state((int) im.tg_who[(size_t) who].end); ok = ok && out[(size_t) who]; }
+    }
+    dsync_be(im.backend);
+    together_drop();
+    return ok;
+}
+
+std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::with_rings(std::shared_ptr<SavedConv> rows, const SavedConv & rings) {
+    if (!rows) return nullptr;
+    rows->rows.erase(std::remove_if(rows->rows.begin(), rows->rows.end(), [&](const Impl::ParkedRows & r) {
+        return std::any_of(rings.rows.begin(), rings.rows.end(), [&](const Impl::ParkedRows & x) { return x.t == r.t; }); }), rows->rows.end());
+    rows->rows.insert(rows->rows.end(), rings.rows.begin(), rings.rows.end());
+    rows->snap_pos = rings.snap_pos;
+    rows->snap_floor = rings.snap_floor;
+    rows->snap_top = rings.snap_top;
+    rows->tail = rings.tail;
+    rows->bytes = rows->tail ? rows->tail->bytes : 0;
+    for (const auto & r : rows->rows) rows->bytes += r.b.size();
+    return rows;
+}
+
+const void * Ds41Dense::saved_tail(const SavedConv & s, size_t & bytes) {
+    bytes = s.tail ? s.tail->bytes : 0;
+    return s.tail.get();
+}
+
+int64_t Ds41Dense::saved_top(const SavedConv & s) const { return s.snap_top; }
+
+// STRATA_PROMPT_DISK: the tensors a SavedConv's rows can name, by role (take_prefix_capture / collect_conv_rows).  The
+// numbers are in the files: change one and raise ds41pd::kVersion.
+static constexpr uint32_t kSavedRoles = 5;
+static ggml_tensor * saved_role(const Ds41Dense::Impl & im, uint32_t layer, uint32_t role) {
+    if (layer >= im.ly.size()) return nullptr;
+    const auto & L = im.ly[layer];
+    switch (role) {
+        case 0: return L.raw_snap;
+        case 1: return L.st_kv_snap;
+        case 2: return L.st_sc_snap;
+        case 3: return L.comp;
+        case 4: return L.idxk;
+        default: return nullptr;
+    }
+}
+
+int64_t Ds41Dense::saved_floor(const SavedConv & s) { return s.snap_floor; }
+
+uint64_t Ds41Dense::saved_tensor_bytes(uint32_t layer, uint32_t role) const {
+    const ggml_tensor * t = saved_role(*p_, layer, role);
+    return t ? (uint64_t) ggml_nbytes(t) : 0;
+}
+
+uint64_t Ds41Dense::layout_digest() const {
+    const Impl & im = *p_;
+    ds41pd::Hasher h;
+    h.add_u64(im.ly.size());
+    for (uint32_t l = 0; l < (uint32_t) im.ly.size(); ++l)
+        for (uint32_t r = 0; r < kSavedRoles; ++r) {
+            const ggml_tensor * t = saved_role(im, l, r);
+            h.add_u64(t ? 1 : 0);
+            if (!t) continue;
+            h.add_u64((uint64_t) t->type);
+            for (int d = 0; d < 4; ++d) { h.add_u64((uint64_t) t->ne[d]); h.add_u64((uint64_t) t->nb[d]); }
+        }
+    return h.done();
+}
+
+bool Ds41Dense::saved_rows(const SavedConv & s, std::vector<ds41pd::RowView> & out) const {
+    // a file holds no ring top: only a state whose window ring ends at its own position is written (the usual case)
+    if (s.snap_top > (int64_t) s.snap_pos - 1) return false;
+    const Impl & im = *p_;
+    out.clear();
+    if (s.tail || s.snap_pos < 0) return false;
+    std::map<const ggml_tensor *, std::pair<uint32_t, uint32_t>> names;
+    for (uint32_t l = 0; l < (uint32_t) im.ly.size(); ++l)
+        for (uint32_t r = 0; r < kSavedRoles; ++r)
+            if (const ggml_tensor * t = saved_role(im, l, r)) names[t] = { l, r };
+    for (const auto & r : s.rows) {
+        const auto it = names.find(r.t);
+        if (it == names.end()) { out.clear(); return false; }
+        out.push_back({ it->second.first, it->second.second, (uint64_t) r.off, r.b.data(), (uint64_t) r.b.size() });
+    }
+    return true;
+}
+
+std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::saved_from_rows(int pos, int64_t floor, std::vector<ds41pd::Row> && rows) const {
+    auto s = std::make_shared<SavedConv>();
+    for (auto & r : rows) {
+        ggml_tensor * t = saved_role(*p_, r.layer, r.role);
+        const uint64_t nb = t ? (uint64_t) ggml_nbytes(t) : 0;
+        if (!t || r.off > nb || r.b.size() > nb - r.off) return nullptr;
+        s->bytes += r.b.size();
+        s->rows.push_back({ t, (size_t) r.off, std::move(r.b) });
+    }
+    s->snap_pos = pos;
+    s->snap_floor = floor;
+    s->snap_top = (int64_t) pos - 1;   // saved_rows() writes no other
+    return s;
+}
+
 int64_t Ds41Dense::saved_tail_from(const SavedConv & s) const {
     const Impl & im = *p_;
     if (im.TR <= 0 || !s.tail || s.tail->pos != s.snap_pos) return -1;
     return tail_from(im, s.tail.get());
 }
 
-void Ds41Dense::arm_prefix_capture(int64_t pos) {
+void Ds41Dense::arm_prefix_capture(int64_t pos, int64_t pos2, int64_t top) {
     Impl & im = *p_;
-    im.pc_pos = pos > 0 ? pos : -1;
-    if (im.pc_pos < 0) { im.pc.clear(); im.pc.shrink_to_fit(); return; }
-    im.pc.assign(im.ly.size(), Impl::PrefixRings{});
+    const int64_t want[3] = { pos, pos2, top };
+    for (int k = 0; k < 3; ++k) {
+        im.pc_pos[k] = want[k] > 0 ? want[k] : -1;
+        if (im.pc_pos[k] < 0) { im.pc[k].clear(); im.pc[k].shrink_to_fit(); }
+        else im.pc[k].assign(im.ly.size(), Impl::PrefixRings{});
+    }
 }
 
-std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::take_prefix_capture(int64_t pos, bool need_all) {
+std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::take_top_capture(int64_t pos, int64_t floor, int64_t ring_top) {
+    Impl & im = *p_;
+    if (im.pc_pos[2] != pos || im.win_floor != floor) {
+        im.pc_pos[2] = -1;
+        im.pc[2].clear();
+        im.pc[2].shrink_to_fit();
+        return nullptr;
+    }
+    // (the others are taken by now: the one free slot below is the top's)
+    im.pc_pos[1] = im.pc_pos[2];
+    im.pc[1] = std::move(im.pc[2]);
+    im.pc_pos[2] = -1;
+    im.pc[2].clear();
+    return take_prefix_capture(pos, true, ring_top);
+}
+
+std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::take_prefix_capture(int64_t pos, bool need_all, int64_t ring_top) {
     Impl & im = *p_;
     std::shared_ptr<SavedConv> s;
-    bool ok = pos > 0 && (pos & 1) == 0 && im.pc_pos == pos && im.pc.size() == im.ly.size();
+    const int k = im.pc_pos[1] == pos ? 1 : 0;
+    auto & pc = im.pc[k];
+    bool ok = pos > 0 && (pos & 1) == 0 && im.pc_pos[k] == pos && pc.size() == im.ly.size();
     for (size_t l = 0; ok && l < im.ly.size(); ++l)
-        if (!im.pc[l].got && ((int) l <= im.last_kv || need_all)) ok = false;
+        if (!pc[l].got && ((int) l <= im.last_kv || need_all)) ok = false;
     if (ok) {
         dsync_be(im.backend);
         s = std::make_shared<SavedConv>();
         for (size_t l = 0; l < im.ly.size(); ++l) {
             auto & L = im.ly[l];
-            auto & c = im.pc[l];
+            auto & c = pc[l];
             if (c.got) {   // the rings at pos, into the snapshot rings (load_conv writes them there; restore() makes them live)
                 s->rows.push_back({ L.raw_snap, 0, std::move(c.raw) });
                 if (L.st_kv) {
@@ -4399,10 +5612,13 @@ std::shared_ptr<Ds41Dense::SavedConv> Ds41Dense::take_prefix_capture(int64_t pos
         }
         collect_conv_rows(im, pos, s->rows, false);   // rows [0, pos] of the position-indexed caches + their spare rows
         s->snap_pos = (int) pos;
+        s->snap_top = std::max<int64_t>(ring_top, pos - 1);
         s->snap_floor = -1;   // the resuming read sets its own (ds41_generate.cpp: tail_point)
         for (const auto & r : s->rows) s->bytes += r.b.size();
     }
-    arm_prefix_capture(-1);
+    im.pc_pos[k] = -1;   // the other position stays armed: it is taken by its own call
+    pc.clear();
+    pc.shrink_to_fit();
     return s;
 }
 
@@ -4410,7 +5626,7 @@ void Ds41Dense::set_history(const int * ids, int64_t n, int64_t pos0) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
     if (!im.engram.enabled() || n <= 0) return;
-    if (!engram_ready(im)) return;   // a still-pending batch first (none between requests)
+    engram_drop(im);
     for (int64_t i = 0; i < n; ++i) im.engram.set_token(pos0 + i, ids[i]);
 }
 
@@ -4419,9 +5635,10 @@ bool Ds41Dense::unpark() {
     Impl & im = *p_;
     if (im.parked_pos < 0) return false;
     dsync_be(im.backend);
-    for (auto & r : im.parked) dset(r.t, r.b.data(), r.off, r.b.size());
+    for (auto & r : im.parked) if (const size_t n = im.kv_fit(r.t, r.off, r.b.size())) dset(r.t, r.b.data(), r.off, n);
     dsync_be(im.backend);
     im.snap_pos = im.parked_pos;
+    im.snap_top = im.parked_top;
     im.snap_floor = im.parked_floor;   // as load_conv: the parked rows are live again, their floor with them
     im.win_floor = im.parked_floor;
     if (im.TR > 0) {   // STRATA_SNAP_TAIL: as load_conv
@@ -4438,6 +5655,7 @@ void Ds41Dense::drop_park() {
     p_->parked.shrink_to_fit();
     p_->parked_pos = -1;
     p_->parked_floor = -1;
+    p_->parked_top = -1;
     p_->parked_tail.reset();
 }
 

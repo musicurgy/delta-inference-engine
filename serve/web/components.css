@@ -120,7 +120,7 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-toggle[aria-checked="true"]::after{transform:translateX(16px)}
 
 /* toast / alert */
-.st-toast{display:flex;align-items:flex-start;gap:12px;padding:14px 16px;border-radius:var(--st-r-md);background:var(--st-surface);border:1px solid var(--st-line);box-shadow:var(--st-sh-pop);font-size:var(--st-fs-md);color:var(--st-ink-soft);max-width:420px}
+.st-toast{display:flex;align-items:flex-start;gap:12px;padding:14px 16px;border-radius:var(--st-r-md);background:var(--st-surface);border:1px solid var(--st-line);box-shadow:var(--st-sh-pop);font-size:var(--st-fs-md);color:var(--st-ink-soft);max-width:420px;overflow-wrap:anywhere}
 .st-toast__title{font-weight:700;color:var(--st-ink)}
 .st-toast--info .st-icon{color:var(--st-info)}
 .st-toast--success .st-icon{color:var(--st-accent)}

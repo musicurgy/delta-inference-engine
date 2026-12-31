@@ -101,5 +101,16 @@
 .phone-fw .st-btn { height: 36px; }
 .phone-card pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .autopause { margin-top: var(--st-s-1); }
+.web-card { display: flex; flex-direction: column; gap: var(--st-s-2); }
+.web-card p { margin: 0; }
+.web-row { display: flex; flex-direction: column; gap: var(--st-s-1); font-size: var(--st-fs-sm); }
+.web-row .st-input { height: 38px; width: 100%; max-width: 360px; }
+.version-row .st-btn { flex: none; }
+.version-row p { margin: var(--st-s-2) 0 0; }
+.version-row p:empty { display: none; }
+.web-note { margin: 0; padding: 0 var(--st-s-2); }
+#web-btn[aria-pressed="true"] { color: var(--st-accent-text); background: var(--st-accent-tint); }
+.web-check { display: flex; gap: var(--st-s-2); align-items: flex-start; font-size: var(--st-fs-sm); }
+.web-actions { display: flex; flex-wrap: wrap; gap: var(--st-s-3); align-items: center; }
 .mode-label { margin-right: 2px; }
 @media (max-width: 640px) { .phone-grid { grid-template-columns: 1fr; } }

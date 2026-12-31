@@ -419,6 +419,8 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ ? base_ + data_start_ + t.offset : nullptr; }
     /// Whether the file is still mapped (release_mapping() not called).
     bool mapped() const { return base_ != nullptr; }
+    /// The view of the whole file (file_size() bytes), nullptr once released.
+    const uint8_t* mapping() const { return base_; }
     /// Closes the view, the mapping and the file handle and keeps the parsed header: tensors(), metadata(),
     /// data_start(), file_size() and path() stay valid, tensor_data() returns nullptr from then on.  Idempotent.
     /// Why: NTFS serialises the unbuffered reads of a file while a view of it exists (Siege-Ladder 3aa63fac78,

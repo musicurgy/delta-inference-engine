@@ -2,14 +2,15 @@
 """setup_space.py MODEL_FOLDER - will what setup-ds41-models.bat still has to do fit on that drive?
 
 The steps that are not done yet run one after another; each leaves some files and needs more while it runs (the drafter:
-its three source shards and the repacked copy, then both are removed).  The peak over that sequence (a download in
-progress counts as far as it got) is compared with the drive's free space.  Exit 0 if it fits, 1 with an explanation if
+its three source shards and the repacked copy, then both are removed).  The peak over that sequence (a file that was
+cut off counts nothing: the Hugging Face downloader starts it again under a new name) is compared with the drive's free space.  Exit 0 if it fits, 1 with an explanation if
 not - so the setup stops before a download fills the drive (the Hugging Face downloader only warns).
 DS41_SKIP_SPACE_CHECK=1 skips the check.
 
     setup_space.py --drafter-plan MODEL_FOLDER   prints what the drafter step will do: none / make / upgrade / opt-in
-                                                 (first-start.bat asks; setup-ds41-models.bat follows the same rules)"""
-import glob
+                                                 (first-start.bat asks; setup-ds41-models.bat follows the same rules)
+    setup_space.py --pictures MODEL_FOLDER       the same check for the pictures' file alone (Enable Pictures.bat)
+    setup_space.py --voice MODEL_FOLDER          and for the speech models (Enable Voice.bat)"""
 import os
 import shutil
 import subprocess
@@ -41,11 +42,6 @@ def size(p):
         return os.path.getsize(p)
     except OSError:
         return 0
-
-
-def partial(folder):
-    """bytes of unfinished Hugging Face downloads under folder (they are resumed, not started again)"""
-    return sum(size(p) for p in glob.glob(os.path.join(folder, ".cache", "huggingface", "download", "*.incomplete")))
 
 
 def imatrix_usable():
@@ -99,52 +95,86 @@ def drafter_plan(m):
     return "opt-in"
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def picked_model(m):
+    """the path of the model model-choice.txt names when it is there, else None.  The file is UTF-8: a .bat file cannot
+    find a name with letters outside A-Z in it, so the setup scripts ask here before they call the model missing"""
+    try:
+        with open(os.path.join(ROOT, "model-choice.txt"), encoding="utf-8-sig") as f:
+            pick = f.readline().strip().strip('"')
+    except (OSError, UnicodeError):
+        return None
+    p = os.path.join(m, pick)                    # (an absolute path stays itself)
+    return p if pick and os.path.exists(p) and not ckpt.shards_missing(p) else None
+
+
+def picked_note(m):
+    """one line for the first start: why the model model-choice.txt names cannot be used"""
+    try:
+        with open(os.path.join(ROOT, "model-choice.txt"), encoding="utf-8-sig") as f:
+            pick = f.readline().strip().strip('"')
+    except (OSError, UnicodeError):
+        return "model-choice.txt cannot be read"
+    p = os.path.join(m, pick)
+    if not pick:
+        return "model-choice.txt names no model"
+    if not os.path.exists(p):
+        return f"the model picked before (model-choice.txt) is not there any more: {p}"
+    gone = ckpt.shards_missing(p)
+    return (f"the model picked before is only partly there: {len(gone)} of its files are missing in "
+            f"{os.path.dirname(p)} ({gone[0]}{', ...' if len(gone) > 1 else ''})")
+
+
 def main():
     if sys.argv[1:2] == ["--drafter-plan"]:
         print(drafter_plan(sys.argv[2]))
         return 0
-    m = sys.argv[1]
+    if sys.argv[1:2] == ["--picked"]:            # the picked model is there: exit 0 (first-start.bat, setup-ds41-models.bat)
+        if picked_model(sys.argv[2]):
+            return 0
+        note = f"  {picked_note(sys.argv[2])}"
+        enc = sys.stdout.encoding or "ascii"          # (a name the console cannot show must not stop the check)
+        print(note.encode(enc, "replace").decode(enc))
+        return 1
+    only = sys.argv[1] if sys.argv[1] in ("--pictures", "--voice") else ""
+    m = sys.argv[2 if only else 1]
     os.makedirs(m, exist_ok=True)
     steps = []   # (what, GB more while it runs, GB more once done), in the setup's order
     # an install from before 2026-10-27 (the slim copy + DeepSeek's Engram shards) needs no main model
     old = os.path.exists(os.path.join(m, "ds4-q2-slim.gguf")) and \
         os.path.exists(os.path.join(m, "engram", "model-00048-of-00048.safetensors"))
     # nor does a model Choose Model.bat picked that is there (model-choice.txt: an Unsloth GGUF carries its own Engram)
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    try:
-        with open(os.path.join(root, "model-choice.txt"), encoding="utf-8-sig") as f:
-            pick = f.readline().strip().strip('"')
-    except OSError:
-        pick = ""
-    if pick and os.path.exists(pick if os.path.isabs(pick) else os.path.join(m, pick)):
+    if picked_model(m):
         old = True
-    # the drafter first (setup-ds41-models.bat builds it before the main model's download); none under 14 GB of VRAM
-    if drafter_plan(m) in ("make", "upgrade"):   # "opt-in": nothing is done unless asked
+    # the drafter first (setup-ds41-models.bat builds it before the main model's download); none under 12 GB of VRAM
+    if not only and drafter_plan(m) in ("make", "upgrade"):   # "opt-in": nothing is done unless asked
         if os.path.exists(os.path.join(m, SOURCE_NAME)):
             steps.append(("drafter", DRAFTER, DRAFTER - SIDECAR))
         else:
             steps.append(("drafter (while it is built)", MTP_SHARDS + SIDECAR, DRAFTER))
     # pictures (on unless vision-choice.txt / DS41_VISION says off), before the main model as well
     try:
-        with open(os.path.join(root, "vision-choice.txt"), encoding="utf-8-sig") as f:
+        with open(os.path.join(ROOT, "vision-choice.txt"), encoding="utf-8-sig") as f:
             vis = f.readline().strip().lower()
     except OSError:
         vis = ""
     vis = os.environ.get("DS41_VISION", "").strip().lower() or vis or "on"     # on by default since 0.94
-    if VISION_NAME and vis not in ("off", "0", "no", "none", "false", "disable", "disabled") and not os.path.exists(os.path.join(m, VISION_NAME + ".ok")):
+    if only != "--voice" and VISION_NAME and vis not in ("off", "0", "no", "none", "false", "disable", "disabled") and not os.path.exists(os.path.join(m, VISION_NAME + ".ok")):
         steps.append(("pictures (0.97 GB)", VISION, VISION))
     # voice (off unless voice-choice.txt / DS41_VOICE says cpu or gpu: Enable Voice.bat)
     try:
-        with open(os.path.join(root, "voice-choice.txt"), encoding="utf-8-sig") as f:
+        with open(os.path.join(ROOT, "voice-choice.txt"), encoding="utf-8-sig") as f:
             voc = f.readline().strip().lower()
     except OSError:
         voc = ""
     voc = os.environ.get("DS41_VOICE", "").strip().lower() or voc or "off"
-    if (voc == "cpu" or voc.startswith("gpu")) and not os.path.exists(
+    if only != "--pictures" and (voc == "cpu" or voc.startswith("gpu")) and not os.path.exists(
             os.path.join(m, "speech", "kokoro-multi-lang-v1_0", "model.onnx.ok")):
         steps.append(("voice (1.1 GB)", VOICE, VOICE))
-    if not old and Q2_NAME and not os.path.exists(os.path.join(m, Q2_NAME + ".ok")):
-        n = max(0.0, Q2 - size(os.path.join(m, Q2_NAME)) - partial(m))
+    if not only and not old and Q2_NAME and not os.path.exists(os.path.join(m, Q2_NAME + ".ok")):
+        n = max(0.0, Q2 - size(os.path.join(m, Q2_NAME)))
         steps.append(("main model (366 GB download)", n, n))
     if not steps:
         return 0

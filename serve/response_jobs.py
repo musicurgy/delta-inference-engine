@@ -170,7 +170,8 @@ class BackgroundJobs:
                         self._append(job, name, payload)
             except Exception as exc:
                 job["cancel"].set()
-                error = str(exc)
+                gave_up = getattr(exc, "gave_up", None)     # the restart guard's reason (server.died_message)
+                error = f"{exc}; {gave_up}" if gave_up else str(exc)
             finally:
                 timer.cancel()
                 timer.join()

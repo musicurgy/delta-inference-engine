@@ -14,7 +14,7 @@ config, for example llama.cpp's llama-server with Qwen3-Embedding-0.6B (`--embed
 
 - Off until used: the sidecar starts with the first request and stops after `idle_s` (600) without one.
 - Where it runs (`"gpu"`): "auto" (the default) takes a second NVIDIA card when the PC has one that the main model does
-  not use, else the CPU (at below-normal priority, so the model's expert threads keep theirs); a number names a card
+  not use, else the CPU (at normal priority: below that it never starts while the model writes); a number names a card
   (as nvidia-smi numbers them); "cpu" forces the CPU.  It never shares the main model's card unless told to.
 - The main model's queue is not involved: an embedding request does not wait for a chat answer, nor delay one.
 
@@ -28,20 +28,20 @@ import struct
 import subprocess
 import threading
 import time
-import urllib.error
 import urllib.request
+
+from serve import netguard
 
 HEALTH_TIMEOUT_S = 2.0
 FORWARD_TIMEOUT_S = 300.0
 DEFAULT_PORTS = {"embeddings": 5310, "rerank": 5320}
-BELOW_NORMAL = 0x00004000          # Windows BELOW_NORMAL_PRIORITY_CLASS
 
 
 def nvidia_gpus() -> list[int]:
     """The NVIDIA cards as nvidia-smi numbers them ([] when there is none or nvidia-smi is missing)."""
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True,
-                             text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return []
     return [int(x) for x in out.stdout.split() if x.strip().isdigit()] if out.returncode == 0 else []
@@ -101,8 +101,9 @@ class Sidecar:
             args = [self.cmd, *[a.format(port=self.port) for a in self.args]]
             print(f"[strata] starting the {self.kind} server ({self.model}) on {self.where()}, port {self.port}",
                   flush=True)
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | (BELOW_NORMAL if os.name == "nt" and
-                                                                   self.device is None else 0)
+            # normal priority on Windows: the engine runs above it, so its threads still come first; below normal a small
+            # server was not up after 35 s beside a writing engine (0.6 s at normal)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             from serve.winjob import start_contained   # ends with Strata, as the engine does
             try:
                 self.proc = start_contained(  # noqa: S603 - the command comes from the config
@@ -151,15 +152,17 @@ class Sidecar:
             self._stop_locked()
 
     def post(self, path: str, body: dict) -> tuple[int, dict]:
+        import http.client
         import json
         self.ensure()
         req = urllib.request.Request(self.base_url + path, data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=FORWARD_TIMEOUT_S) as r:  # noqa: S310
-                status, data = r.status, r.read()
-        except urllib.error.HTTPError as e:
-            status, data = e.code, e.read()
+            status, data, _ = netguard.whole_answer(req, FORWARD_TIMEOUT_S)
+        except (OSError, http.client.HTTPException) as e:
+            late = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+            return 504 if late else 502, {"error": {"type": "server_error", "message":
+                                                    f"the {self.kind} server gave no whole answer: {e}"}}
         finally:
             self.last_used = time.time()
         try:

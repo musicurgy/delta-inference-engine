@@ -346,6 +346,21 @@ class ToolLoop(unittest.TestCase):
         self.assertIn('"name": "fake__echo"', self.engine.prompt_text(0))
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_tool_choice_none_kept_runs_no_mcp_tool(self):
+        """"tool_choice_none": "keep": the MCP tools are listed and none runs, with or without tools of the request."""
+        own = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]
+        self.start(call_script("fake__echo", text="hi"), call_script("fake__echo", text="hi"))
+        self.svc.tool_choice_none = "keep"
+        for k, extra in enumerate(({}, {"tools": own})):
+            code, text = self.post({"strata_mcp": True, "tool_choice": "none", **extra})
+            cs = self.chunks(text)
+            self.assertEqual((code, cs[-1]["choices"][0]["finish_reason"]), (200, "stop"))
+            self.assertFalse([c for c in cs if "strata_mcp" in c or c["choices"][0]["delta"].get("tool_calls")])
+            self.assertIn('"name": "fake__echo"', self.engine.prompt_text(k))
+            self.assertIn("Do not call a tool", self.engine.prompt_text(k))
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
+
     def test_tool_error_is_a_result(self):
         self.start(call_script("fake__fail"), "</think>\n\nIt failed.")
         code, text = self.post({"strata_mcp": True})
@@ -432,7 +447,7 @@ class NoServers(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
             with urllib.request.urlopen(base + "/mcp", timeout=10) as r:
-                self.assertEqual(json.loads(r.read()), {"servers": [], "tools": 0})
+                self.assertEqual(json.loads(r.read()), {"servers": [], "tools": 0, "web_search": None})
             req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(
                 {"model": "m", "messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
                 headers={"Content-Type": "application/json"})

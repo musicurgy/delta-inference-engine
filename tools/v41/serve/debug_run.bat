@@ -7,8 +7,11 @@ setlocal
 cd /d "%~dp0..\..\.."
 set "OUT=%~1\console.txt"
 type nul > "%OUT%"
+rem Python writes to a file in Windows' code page: a letter of a folder's name that is not in it becomes a "?", not an error
+set PYTHONIOENCODING=:replace
 start "" /b powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0debug_tail.ps1" -File "%OUT%" -Done "%~1\run.done"
-call "%~dp0..\..\..\Start DeepSeek.bat" > "%OUT%" 2>&1
+rem (called by its place from here, not by its full path: "call" reads a line twice, and a % or ^ in the folder's name is lost)
+call ".\Start DeepSeek.bat" > "%OUT%" 2>&1
 echo.> "%~1\run.done"
 rem let the tail print the last lines before the window goes
 ping -n 2 127.0.0.1 > nul

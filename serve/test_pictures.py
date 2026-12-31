@@ -261,6 +261,14 @@ class Placement(unittest.TestCase):
         self.assertTrue(v["gpu"])
         self.assertNotIn("cuda_device", v)                  # the engine's environment: its own card
 
+    def test_section_says_what_is_missing(self):
+        v, said = self.section("cpu", None)
+        self.assertIsNone(v)
+        self.assertEqual(L.VISION_MISSING, ["PyTorch"])       # the config's "vision_missing": the server's answers name it
+        self.assertIn("Enable Pictures.bat", said)
+        self.section("cpu", "cpu")
+        self.assertEqual(L.VISION_MISSING, [])
+
     def test_section_off_and_unknown(self):
         self.assertIsNone(self.section("off", "cuda")[0])
         v, said = self.section("sideways", "cuda")
@@ -381,7 +389,8 @@ class Ds41Detail(unittest.TestCase):
             "def restart(): eng.up = True; eng.restarts += 1\n"
             "eng.restart, eng.alive = restart, lambda: eng.up\n"
             "svc = types.SimpleNamespace(vision=v, engine=eng, before_load=None, min_free_vram_mib=0,\n"
-            "                            restore_after_load=None, vram_reserve=None)\n"
+            "                            restore_after_load=None, vram_reserve=None,\n"
+            "                            status_lock=D.S.threading.Lock(), _note_death=lambda: False, _death_oom='')\n"
             "svc.loaded = lambda: eng.alive()\n"
             "svc._vision_down = lambda: D.S.Service._vision_down(svc)\n"
             "D.S.Service.ensure_loaded(svc)                          # the engine loads, pictures stay off\n"

@@ -18,6 +18,12 @@ if git -C "$DST" apply --reverse --check "$PATCH" 2>/dev/null; then
     echo "fetch-llama: $DST already carries xolotl-ggml.patch"
     exit 0
 fi
+# an older release's patch (or edits of your own) is in the tree: set it aside, nothing is lost - "git stash list" there shows it
+if [ -n "$(git -C "$DST" status --porcelain)" ]; then
+    git -C "$DST" -c user.name=fetch-llama -c user.email=fetch-llama@localhost stash push -q --include-untracked \
+        -m "before xolotl-ggml.patch"
+    echo "fetch-llama: the earlier changes in $DST were put aside (git -C $DST stash list)"
+fi
 git -C "$DST" checkout -q "$PIN"
 git -C "$DST" apply "$PATCH"
 echo "fetch-llama: $DST = llama.cpp $PIN + xolotl-ggml.patch"

@@ -258,6 +258,53 @@ bool cpu_gather_fast_here() {
     return here == 1;
 }
 
+bool cpu_perf_core_here() {
+    thread_local int here = -1;
+    if (here < 0) {
+        unsigned r[4];
+        cpuid_regs(0, 0, r);
+        const unsigned max_leaf = r[0];
+        bool ok = cpu_isa_cap() >= 3 && cpu_avx2_ok() && max_leaf >= 0x1A && r[1] == 0x756e6547u && r[3] == 0x49656e69u &&
+                  r[2] == 0x6c65746eu;   // "GenuineIntel"
+        if (ok) {
+            cpuid_regs(7, 0, r);
+            ok = ((r[3] >> 15) & 1u) != 0;   // hybrid
+        }
+        if (ok) {
+            cpuid_regs(0x1A, 0, r);
+            ok = (r[0] >> 24) == 0x40;
+        }
+        here = ok ? 1 : 0;
+    }
+    return here == 1;
+}
+
+namespace {
+std::atomic<int> g_iq_fast{-1};
+bool iq_fast_allowed() {
+#if defined(STRATA_ISA_FLOOR_AVX) || defined(STRATA_ISA_FLOOR_NONE)
+    return false;   // an older-CPU build's ggml-cpu runs its scalar dots: other bits than these rows
+#else
+    return cpu_avx2_ok() && !cpu_avx512_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+#endif
+}
+}  // namespace
+
+bool iq_fast_on() {
+    static const bool env = [] {
+        const char* e = std::getenv("STRATA_IQ_FAST");
+        const bool want = e != nullptr && e[0] == '1', ok = want && iq_fast_allowed();
+        if (want)
+            std::fprintf(stderr, "STRATA_IQ_FAST: %s\n", ok ? "i-quant expert rows on the faster AVX2 kernels, one token included (the same bits)"
+                                                           : "not used here (needs AVX2 without AVX-512, not an older-CPU build, and no STRATA_NO_IQ256)");
+        return ok;
+    }();
+    const int s = g_iq_fast.load(std::memory_order_relaxed);
+    return s >= 0 ? s == 1 : env;
+}
+
+void set_iq_fast(int on) { g_iq_fast.store(on > 0 ? (iq_fast_allowed() ? 1 : 0) : on, std::memory_order_relaxed); }
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (const char* v = std::getenv("STRATA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;

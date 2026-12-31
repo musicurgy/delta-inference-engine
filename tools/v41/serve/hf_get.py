@@ -7,7 +7,7 @@
           still turn off; closing a laptop lid or pressing the power button still sleeps it);
         * one progress line for the whole download: "142.0 of 365.7 GB (39%) - 45 MB/s - about 1 h 20 min left";
         * a download that stops moving (no new bytes on disk for DS41_STALL_MIN minutes, default 10) is ended and
-          started again - it resumes where it was; from the second problem on it runs without Hugging Face's Xet
+          started again - finished files are kept; from the second problem on it runs without Hugging Face's Xet
           transfer (HF_HUB_DISABLE_XET=1), the usual cure for Xet stalls;
         * a failed run is tried again after a pause (15 s, 30 s, 1, 2, 5 min) instead of stopping the setup;
         * "finished" with files still missing (it happens with Xet) counts as a failure and is tried again;
@@ -77,7 +77,8 @@ def notify(title: str, text: str) -> bool:
     env = {**os.environ, "DS41_TOAST_TITLE": title, "DS41_TOAST_TEXT": text}
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                            _TOAST_PS], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                            _TOAST_PS], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=20)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -284,7 +285,7 @@ def run(args: list[str], hf_cmd: list[str] | None = None, stall_s: float | None 
                 env["HF_HUB_DISABLE_XET"] = "1"
             if total:
                 print(f"Downloading {what} ({amount(total)}) - the PC stays awake meanwhile; if it stops, start "
-                      "again and it goes on where it was.", file=out, flush=True)
+                      "again: finished files are kept.", file=out, flush=True)
             else:
                 print(f"Downloading {what} - the PC stays awake meanwhile.", file=out, flush=True)
             proc = subprocess.Popen((hf_cmd or hf_command()) + ["download", *args], env=env, stdout=subprocess.DEVNULL)
@@ -318,7 +319,7 @@ def run(args: list[str], hf_cmd: list[str] | None = None, stall_s: float | None 
             if stalled:
                 _kill(proc)
                 problems += 1
-                print(f"The download has not moved for {duration(stall_s)}: starting it again (it resumes).",
+                print(f"The download has not moved for {duration(stall_s)}: starting it again (finished files are kept).",
                       file=out, flush=True)
                 if problems >= XET_OFF_AFTER and not xet_off:
                     xet_off = True
@@ -336,9 +337,9 @@ def run(args: list[str], hf_cmd: list[str] | None = None, stall_s: float | None 
                 rc = 1
             if failures >= len(backoff):
                 print("The download did not work after several tries (the reason is above).  Check the internet "
-                      "connection, then start again: it goes on where it was.", file=out, flush=True)
+                      "connection, then start again: finished files are kept.", file=out, flush=True)
                 if time.time() - t_start >= toast_after_s:
-                    notify("DeepSeek: the download stopped", "Start it again: it goes on where it was.")
+                    notify("DeepSeek: the download stopped", "Start it again: finished files are kept.")
                 return rc
             wait = backoff[failures]
             failures += 1

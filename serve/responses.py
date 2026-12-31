@@ -188,6 +188,8 @@ def input_messages(req: dict) -> list[dict]:
                 turn(content if isinstance(content, str) else "".join(
                     p.get("text", "") for p in content if p.get("type") == "text"))
             else:
+                if reasoning_given("".join(thinking)):
+                    turn()                           # an answer of thinking only: a turn, as on the chat route
                 open_turn = None
                 thinking.clear()
                 messages.append({"role": "system" if role == "developer" else role, "content": content})
@@ -268,8 +270,9 @@ def _order_tool_results(messages):
             c.pop("_call_id", None)
 
 
-def request_tools(req: dict):
-    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
+def request_tools(req: dict, keep_none: bool = False):
+    """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out).
+    `keep_none`: tool_choice "none" keeps the tools here (the caller lists them and reads no call)."""
     tools, names, skipped = [], {}, []
     given = req.get("tools") or []
     if not isinstance(given, list):
@@ -325,12 +328,12 @@ def request_tools(req: dict):
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
     choice = req.get("tool_choice")
-    if choice == "none":
+    if choice == "none" and not keep_none:
         return None, names, skipped
     return tools or None, names, skipped
 
 
-def _all_tools(req: dict) -> list:
+def all_tools(req: dict) -> list:
     given = req.get("tools") if isinstance(req.get("tools"), list) else []
     extra = [t for item in (req.get("input") if isinstance(req.get("input"), list) else [])
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
@@ -366,7 +369,7 @@ def strict_tools(req: dict) -> list:
     """C4: the function tools marked `"strict": true`, as {"name": prompt name, "parameters", "strict"} (namespaced
     members by "namespace.name")."""
     out = []
-    for tool in _all_tools(req):
+    for tool in all_tools(req):
         if tool.get("type") == "function" and tool.get("strict") is True:
             out.append({"name": tool.get("name"), "parameters": tool.get("parameters"), "strict": True})
         elif tool.get("type") == "namespace":
@@ -757,6 +760,9 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
+        if done.get("format"):
+            self.response["strata_format"] = done["format"]      # the schema was not enforced to the end
+        self.response.update(done.get("notes") or {})            # server.REPLY_NOTES
         if length:
             self.response["status"] = "incomplete"
             self.response["incomplete_details"] = {"reason": "max_output_tokens"}

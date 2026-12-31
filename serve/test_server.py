@@ -397,6 +397,15 @@ class ImageMarkers(unittest.TestCase):
                     self.assertIn(note, tok.decode(ids))
                     if svc.embeddings.path:
                         svc.embeddings.path.unlink(missing_ok=True)
+            # pictures on but not set up (a new .venv without PyTorch): the answers name what is missing and the repair
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            self.assertIn("pictures are off: run 'Enable Pictures.bat'", svc.pictures_note())
+            svc.vision_missing = "PyTorch"
+            m, _, _ = anthropic_to_messages({"messages": tool_msgs})
+            self.assertIn("not set up, missing: PyTorch.  Run 'Enable Pictures.bat'", tok.decode(svc.prepare(m, None, {})[0]))
+            m, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [good]}]})
+            with self.assertRaisesRegex(ValueError, "missing: PyTorch.*Enable Pictures.bat.*installs what is missing"):
+                svc.prepare(m, None, {})
             # a tool's picture at a URL is downloaded once (the check and the prompt share the bytes), and one that
             # cannot be fetched is a note too
             import serve.server as server
@@ -1502,6 +1511,18 @@ class ClientShapes(unittest.TestCase):
             {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}]})[0]
         self.assertEqual(msgs[0]["tool_calls"], [{"function": {"name": "f", "arguments": {}}}])
 
+    def test_anthropic_tool_use_without_name_is_invalid(self):
+        """The same for a tool_use block in an Anthropic history."""
+        from serve.frontend import anthropic_to_messages
+        for given in ({}, {"name": None}, {"name": 5}):
+            block = {"type": "tool_use", "id": "t1", "input": {}, **given}
+            with self.subTest(given=given), self.assertRaisesRegex(ValueError, r"messages\[1\]\.content\[0\]\.name"):
+                anthropic_to_messages({"messages": [{"role": "user", "content": "u"},
+                                                    {"role": "assistant", "content": [block]}]})
+        msgs = anthropic_to_messages({"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "f", "input": {}}]}]})[0]
+        self.assertEqual(msgs[1]["tool_calls"][0]["function"], {"name": "f", "arguments": {}})
+
     def test_tool_call_malformed_arguments_fallback(self):
         from serve.frontend import openai_to_messages
         bad_call = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{malformed_json"}}]
@@ -1568,6 +1589,46 @@ class SamplingKeys(unittest.TestCase):
         for bad in (2, -1, 0.5, "1", None, "auto"):
             self.assertFalse([x for x in self.keys(strata_tune={"aux_cpus": bad}) if x.startswith("aux_cpus=")], bad)
         self.assertFalse([x for x in self.keys(temperature=0) if x.startswith("aux_cpus=")])
+
+    def test_focus_strength_for_one_request(self):
+        for v, want in ((0, "focus=0.0"), (0.5, "focus=0.5"), (2, "focus=2.0")):
+            self.assertIn(want, self.keys(strata_tune={"focus": v}))
+        for bad in (-0.1, 2.1, True, "1", None, float("nan"), float("inf"), 10 ** 400):
+            self.assertFalse([k for k in self.keys(strata_tune={"focus": bad}) if k.startswith("focus")], bad)
+        self.assertFalse([k for k in self.keys(temperature=0) if k.startswith("focus")])
+        both = self.keys(strata_tune={"focus": 0.3, "focus2": 0.5})
+        self.assertTrue("focus=0.3" in both and "focus2=0.5" in both)
+        self.assertEqual([k for k in self.keys(strata_tune={"focus2": 1}) if k.startswith("focus")], ["focus2=1.0"])
+        self.assertFalse([k for k in self.keys(strata_tune={"focus2": 3}) if k.startswith("focus")])
+
+    def test_lenient_drafts_for_one_request(self):
+        for key in ("accept_lenient", "accept_lenient_answer"):
+            for v, want in ((0, "0.0"), (0.5, "0.5"), (1, "1.0")):
+                self.assertEqual([k for k in self.keys(strata_tune={key: v}) if k.startswith("accept_")], [f"{key}={want}"])
+            for bad in (-0.1, 1.1, True, "0.5", None, float("nan"), float("inf"), 10 ** 400):
+                self.assertFalse([k for k in self.keys(strata_tune={key: bad}) if k.startswith("accept_")], bad)
+        self.assertFalse([k for k in self.keys(temperature=1) if k.startswith("accept_")])
+
+    def test_light_experts_on_the_drive_for_one_request(self):
+        for v, want in ((0, "0.0"), (0.13, "0.13")):
+            self.assertEqual([k for k in self.keys(strata_tune={"experts_skip_drive": v}) if k.startswith("experts_")], [f"experts_skip_drive={want}"])
+        for bad in (-0.1, 1, 1.1, True, "0.1", None, float("nan"), float("inf"), 10 ** 400):
+            self.assertFalse([k for k in self.keys(strata_tune={"experts_skip_drive": bad}) if k.startswith("experts_")], bad)
+        self.assertFalse([k for k in self.keys(temperature=1) if k.startswith("experts_")])
+
+    def test_settings_that_outlive_the_request_need_the_switch(self):
+        # 1.0: the engine keeps these six until they are changed again, for every later request too
+        import serve.server as S
+        tune = {"d3_spec": 4, "d3_spec_ahead": 2, "d3_pf": 1, "pf_p": 0.5, "bias_refresh": 1, "bias_top": 8}
+        with mock.patch.object(S, "LIVE_KNOBS", False), mock.patch("builtins.print") as say:
+            for _ in range(2):
+                self.assertEqual(self.keys(strata_tune={**tune, "route_bias": 0.5}), ["route_bias=0.5"])
+        self.assertLessEqual(say.call_count, 1)                     # said once
+        with mock.patch.object(S, "LIVE_KNOBS", True):
+            self.assertEqual(sorted(k.split("=")[0] for k in self.keys(strata_tune=tune)), sorted(tune))
+        for env, cfg, want in ((None, {}, False), ("1", {}, True), ("0", {"live_engine_knobs": True}, True),
+                               (None, {"live_engine_knobs": True}, True), (None, {"live_engine_knobs": "yes"}, False)):
+            self.assertIs(S.live_knobs(cfg, {} if env is None else {"STRATA_LIVE_KNOBS": env}), want)
 
     def test_checkpoint_key(self):
         self.assertIn("ckpt=0", self.keys(temperature=0, strata_checkpoint=False))
@@ -2274,7 +2335,7 @@ class RepeatStop(unittest.TestCase):
         done, log = self.run_reply("ok " + "!" * 1000 + " never")
         self.assertEqual(done["finish"], "length")
         self.assertEqual(done["completion_tokens"], 3 + 256)
-        self.assertIn("repeated one token ('!') 256 times", log)
+        self.assertIn("repeated one token (id ", log)
 
     def test_short_runs_and_off(self):
         done, _ = self.run_reply("=" * 255 + " fine")
@@ -4335,8 +4396,7 @@ class ForcedToolChoice(unittest.TestCase):
 
     def test_values_it_cannot_honour_act_as_auto(self):
         """Not a 400: an odd tool_choice is logged and the model decides."""
-        named = lambda n: {"type": "function", "function": {"name": n}}  # noqa: E731
-        for choice, tools in ((named("nope"), self.TOOLS), ({"type": "function"}, self.TOOLS),
+        for choice, tools in (({"type": "function"}, self.TOOLS), ({"type": "function", "function": {"name": 3}}, self.TOOLS),
                               ("required", None), ({"type": "banana"}, self.TOOLS), ("sometimes", self.TOOLS)):
             with self.subTest(choice=choice, tools=bool(tools)):
                 self.engine.prompts = []
@@ -4344,6 +4404,46 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(code, 200, b)
                 self.assertEqual(b["choices"][0]["message"]["content"], CallingEngine.ANSWER)
                 self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_a_name_that_is_not_a_tool_is_refused(self):
+        """A typing error looked like the model refusing to call: a 400 that names the function, before the model runs."""
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        user = [{"role": "user", "content": "2+2?"}]
+        apis = {"/v1/chat/completions": ("messages", lambda n: {"type": "function", "function": {"name": n}},
+                                         [{"type": "function", "function": {"name": "search", "parameters": params}}]),
+                "/v1/messages": ("messages", lambda n: {"type": "tool", "name": n},
+                                 [{"name": "search", "input_schema": params}]),
+                "/v1/responses": ("input", lambda n: {"type": "function", "name": n},
+                                  [{"type": "function", "name": "search", "parameters": params}])}
+        for path, (field, choice, tools) in apis.items():
+            for have in (tools, []):
+                for stream in (False, True):
+                    with self.subTest(path=path, tools=bool(have), stream=stream):
+                        self.engine.prompts = []
+                        body = {"model": "m", "max_tokens": 400, field: user, "tools": have, "stream": stream,
+                                "tool_choice": choice("serach")}
+                        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={
+                            "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                        with self.assertRaises(urllib.error.HTTPError) as e:
+                            urllib.request.urlopen(req, timeout=30)
+                        with e.exception as r:
+                            text = json.loads(r.read())["error"]["message"]
+                        self.assertEqual(r.code, 400)
+                        self.assertIn("tool_choice", text)
+                        self.assertIn("serach", text)
+                        self.assertEqual("search" in text, bool(have))      # the names it could have meant
+                        self.assertEqual(self.engine.prompts, [])
+
+    def test_a_named_tool_the_server_left_out_is_not_a_mistake(self):
+        """Claude Code's WebSearch forces its web_search tool: without a search backend the server leaves the tool out
+        (said in the log), and the model answers as before."""
+        body = {"model": "m", "max_tokens": 400, "messages": [{"role": "user", "content": "2+2?"}],
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "tool_choice": {"type": "tool", "name": "web_search"}}
+        req = urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(json.loads(r.read())["stop_reason"], "end_turn")
 
     def test_the_flat_shape_names_a_function(self):
         code, b = self.openai(tool_choice={"type": "function", "name": "search"})
@@ -4355,8 +4455,7 @@ class ForcedToolChoice(unittest.TestCase):
             "type": "object", "properties": {"q": {"type": "string"}}}}, {"name": "done", "input_schema": {
                 "type": "object", "properties": {}}}]
         for choice, want in (({"type": "any"}, "tool_use"), ({"type": "tool", "name": "search"}, "tool_use"),
-                             ({"type": "auto"}, "end_turn"), ({"type": "none"}, "end_turn"),
-                             ({"type": "tool", "name": "nope"}, "end_turn")):
+                             ({"type": "auto"}, "end_turn"), ({"type": "none"}, "end_turn")):
             for stream in (False, True):
                 with self.subTest(choice=choice, stream=stream):
                     self.engine.prompts = []
@@ -5306,6 +5405,22 @@ class StopStrings(unittest.TestCase):
                         self.assertEqual(text, self.ANSWER)
                         self.assertEqual(finish, "stop" if api == "openai" else "end_turn")
                         self.assertIsNone(seq)
+
+    def test_a_stop_string_on_the_last_token_allowed(self):
+        """max_tokens ends the reply on the token that completes the stop string: "stop", not "length" - also when the
+        parser still held the text's end ("<t" may begin "<tool_call>")."""
+        for stop, end in (("END", "alpha END"), ("<t", "a <t")):
+            for tools in (None, [{"name": "f", "parameters": {"type": "object", "properties": {}}}]):
+                with self.subTest(stop=stop, tools=bool(tools)):
+                    tok = ByteTokenizer()
+                    svc = Service(MockEngine(tok, end + "zz", max_context=CTX), tok,
+                                  ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                    items = list(svc.run(tok.encode("hi"), False, tools, len(end), {"stop": [stop]}, threading.Event()))
+                    done = next(x for kind, x in items if kind == "done")
+                    text = "".join(x.text for kind, x in items if kind == "event" and x.kind == "content")
+                    self.assertEqual((text, done["finish"], done.get("stop_sequence")), (end[:-len(stop)], "stop", stop))
+                    items = list(svc.run(tok.encode("hi"), False, tools, len(end), {"stop": ["none"]}, threading.Event()))
+                    self.assertEqual(next(x for kind, x in items if kind == "done")["finish"], "length")
 
     def test_bad_values_are_a_400(self):
         for api, extra in (("openai", {"stop": ["a", "b", "c", "d", "e"]}), ("openai", {"stop": 5}),

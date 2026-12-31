@@ -205,9 +205,28 @@ public:
     /// caller join that phase, then runs the intermediate quantization and the down phase as run_split_multi_native
     /// does.  Same tasks, same row ranges, same kernels: the result is the same bytes.  A batch run_split_multi_native
     /// would split (more than kMaxSplitMulti experts, or mixed geometry) runs whole in start.  `jobs`, their
-    /// activations and their outputs stay untouched by the caller until finish returns.
+    /// activations and their outputs stay untouched by the caller until finish returns.  Any other call that needs the
+    /// pool finishes a started batch first.
     void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+    /// between the two: every task of the started phase is done (finish would not wait for it)
+    bool split_done() const { return pend_n_ <= 0 || done_.load(std::memory_order_acquire) >= (uint32_t) mtasks_; }
+    /// STRATA_POOL_DEP=1 (Strata edef565b9 / 902ea2328; opt-in here, read once in the constructor): a native layer
+    /// call runs as ONE batch (mode 7) instead of the gate/up phase, the host's quantization and the down phase with a
+    /// barrier between them.  The batch's tasks are each expert's gate/up row ranges (expert-major), then each expert's
+    /// down row ranges; a down task waits only for its own expert's gate/up tasks, and the first thread that gets there
+    /// quantizes that expert's intermediate once.  The rows are computed by the same kernels from the same bytes as the
+    /// two-phase batch (native_rows / dep_quant are its code), so the outputs are its bits (test_ds41_pooldep).  Every
+    /// gate/up task has a lower index than every down task and claims hand indices out in order, so a waiting down task
+    /// waits for a running task: no deadlock.  Not taken for a batch with a LoRA or a banded format (row_align > 1).
+    /// set_pool_dep overrides the switch (tests); dep_batches counts the batches that took it.
+    void set_pool_dep(bool on) { dep_on_ = on; }
+    /// STRATA_LATE: note when the last task of a one-batch (mode 7) call ended; last_end_ms is on std::chrono::steady_clock's
+    /// time since its epoch (0: not noted).  Between batches only.
+    void stamp_end(bool on) { stamp_ = on; last_end_us_.store(0, std::memory_order_relaxed); }
+    double last_end_ms() const { return (double) last_end_us_.load(std::memory_order_acquire) / 1000.0; }
+    bool pool_dep() const { return dep_on_; }
+    int64_t dep_batches = 0;
     static constexpr int kMaxSplitMulti = 96;
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -334,6 +353,25 @@ private:
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;
+    // STRATA_POOL_DEP (see set_pool_dep): per expert of the current mode-7 batch, its gate/up tasks still running
+    // and its intermediate's quantization state (0 not started, 1 running, 2 done)
+    struct alignas(64) DepExpert {
+        std::atomic<int32_t> gu_left{0};
+        std::atomic<int32_t> quant{0};
+    };
+    std::unique_ptr<DepExpert[]> dep_;
+    bool dep_on_ = false;
+    bool stamp_ = false;                          // stamp_end
+    std::atomic<int64_t> last_end_us_{0};
+    bool pend_dep_ = false;                       // the started batch (start_split_multi_native) is a mode-7 batch
+    int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the batch's experts and tasks per expert in each half
+    bool dep_ok(const NativeFmt& f, int nb) const;
+    int dep_setup(const NativeFmt& f, int nb);     // the counters and the split; returns the batch's task count
+    void dep_task(int i);
+    void dep_quant(int e);
+    /// rows [r0, r1) of expert e of the current native batch: its gate/up rows (gu) or its down rows - the mode-5 / 6
+    /// body, shared by both paths so they run the same kernels
+    void native_rows(bool gu, int e, int r0, int r1);
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
+import serve.server as server_mod
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, EngineDied, MockEngine, Service, serve
 
@@ -169,6 +170,50 @@ class Monitor(unittest.TestCase):
         self.assertEqual(self.request("/api/requests?id=" + summary["id"])[0], 401)
         detail = self.request("/api/requests?id=" + summary["id"], headers=auth)[1]
         self.assertNotIn("secret", json.dumps(detail))
+
+    def test_another_keys_text_is_not_shown(self):
+        self.svc.api_key = ["key-a", "key-b"]
+        body = json.dumps({"messages": [{"role": "user", "content": "private words"}], "max_tokens": 20,
+                           "model": "my-diary"}).encode()
+
+        def ask(path, key, data=None):
+            r = urllib.request.Request(self.base + path, data, {"Content-Type": "application/json",
+                                                                "Authorization": "Bearer " + key})
+            with urllib.request.urlopen(r, timeout=10) as f:
+                return json.loads(f.read())
+        ask("/v1/chat/completions", "key-a", body)
+        own, other = (ask("/api/requests", k)["requests"][0] for k in ("key-a", "key-b"))
+        rid = own["id"]
+        self.assertIn("private words", ask("/api/requests?id=" + rid, "key-a")["input"])
+        self.assertNotIn("other_key", own)
+        self.assertEqual((other["id"], other["other_key"], other["path"]), (rid, True, "/v1/chat/completions"))
+        for seen in (other, ask("/api/requests?id=" + rid, "key-b")):
+            for key in ("input", "output", "reasoning", "response", "error", "model", "_owner"):
+                self.assertNotIn(key, seen)
+        self.assertGreater(other["usage"]["completion_tokens"], 0)      # how busy the server is stays visible
+
+    def test_the_setup_tab_gives_the_callers_own_key(self):
+        class Setup:
+            on = True
+
+            def get(self):
+                return {"phone": {"on": self.on, "key": "key-a" if self.on else ""}}
+
+            def post(self, svc, req):
+                return {"restarting": True, "api_key": "key-a"}
+
+        def ask(key, data=None):
+            r = urllib.request.Request(self.base + "/setup", data, {"Content-Type": "application/json", **(
+                {"Authorization": "Bearer " + key} if key else {})})
+            with urllib.request.urlopen(r, timeout=10) as f:
+                return json.loads(f.read())
+        with mock.patch.object(server_mod, "SETUP", Setup()):
+            self.assertEqual(ask(None)["phone"]["key"], "key-a")        # no key set: the owner at this PC, as before
+            self.assertEqual(ask(None, b'{"phone": true}')["api_key"], "key-a")
+            self.svc.api_key = ["key-a", "key-b"]
+            for key in ("key-a", "key-b"):
+                self.assertEqual(ask(key)["phone"]["key"], key)
+                self.assertEqual(ask(key, b'{"phone": true}')["api_key"], key)
 
     def test_capture_is_bounded_and_eviction_returns_404(self):
         huge = "x" * 262200

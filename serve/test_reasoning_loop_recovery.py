@@ -87,6 +87,19 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(reasoning_repeat_coverage(counted), 0)
         self.assertEqual(reasoning_repeat_coverage('58747693387' * 100), 0)   # a tail too short to judge
 
+    def test_recover_is_refused_aloud_where_it_cannot_work(self):
+        from unittest import mock
+        from serve.server import loop_recovery
+        with mock.patch('builtins.print') as say:
+            for value, want in ((False, False), ('stop', 'stop'), ('recover', 'recover'), (True, 'recover')):
+                self.assertEqual(loop_recovery(value), want)
+            self.assertEqual((loop_recovery('stop', works=False), loop_recovery(False, works=False)), ('stop', False))
+            say.assert_not_called()
+            self.assertIs(loop_recovery('recover', works=False), False)
+            self.assertIn('does nothing with this model', say.call_args[0][0])
+        with self.assertRaises(SystemExit):
+            loop_recovery('yes')
+
     def test_user_instruction_is_never_rewritten(self):
         ids = self.tok.encode('<|im_start|>user\n' + HIGH_EFFORT, parse_special=True)
         self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))

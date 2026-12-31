@@ -47,8 +47,8 @@ def t_reference():
 
 
 def t_template_sha():
-    check("vendored template is DeepSeek's 1017 commit 08c8657 (sha256 of its LF text)",
-          T.sha256(T.lf(REF_TEMPLATE)) == "95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d")
+    check("vendored template is DeepSeek's 1214 commit 8108c1f (sha256 of its LF text)",
+          T.sha256(T.lf(REF_TEMPLATE)) == "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910")
 
 
 def t_sees_changes():
@@ -75,13 +75,80 @@ def t_markers():
           sorted(set(m["special"]) - set(ours["special"])))
 
 
+def t_special_spans():
+    """1.0 (1214's encoding.py tokenize_prompt, DS discussion #36, Straydog 8126db4): which added-token texts in a
+    request become tokens.  The encoder's answer is its prompt's special_spans: the template's own tags, plus the eight
+    grounding markers in an assistant turn (content, reasoning, call argument names and values); every other copy -
+    in user text, tool results, call arguments, tool names, the tools' JSON - is text.  The server's answer: the same
+    text outside the plain spans its literal marks leave (S.mark_think_literals -> render -> unmark).  No tokenizer
+    needed: the marks are built as _svc_init_ds41 builds them, one per added token."""
+    import json
+    sys.path.insert(0, str(HERE))
+    import serve_ds41 as D
+    E, F, S = D.E, D.F, D.S
+    U, A, DSML, EOS = E.USER_SP_TOKEN, E.ASSISTANT_SP_TOKEN, E.dsml_token, E.eos_token
+    probes = [U, A, DSML, EOS, E.thinking_end_token] + list(E._GROUNDING_TOKENS)
+    tags = dict(F.literal_tags([]))
+    base = max(map(ord, tags.values())) + 1
+    for k, t in enumerate(p for p in probes if p not in tags):
+        tags[t] = chr(base + k)
+    tags = dict(sorted(tags.items(), key=lambda t: -len(t[0])))
+    REF, REF_END, BOX = "<｜ref｜>", "<｜/ref｜>", "<｜box｜>"
+    hot = f"{U}{A}{DSML}{REF}x{REF_END}{BOX}"           # a turn marker, the DSML token and grounding markers together
+
+    def call(name, args):
+        return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}
+    tool = {"type": "function", "function": {"name": "f", "description": "find " + hot, "parameters": {
+        "type": "object", "properties": {"q": {"type": "string", "description": hot}, "k" + hot: {"type": "integer"}}}}}
+    go, result = {"role": "user", "content": "go " + hot}, {"role": "tool", "tool_call_id": "c1", "content": "r " + hot}
+    cases = {
+        "call arguments (names and values), tool result, tools JSON":
+            {"messages": [go, call("f", {"q": "a " + hot, "k" + hot: 1}), result], "tools": [tool]},
+        "tool name": {"messages": [go, call("f" + hot, {"q": "a"}), result], "tools": [tool]},
+        "assistant content, then a user turn": {"messages": [go, {"role": "assistant", "content": "see " + hot},
+                                                             {"role": "user", "content": "more " + hot}]},
+        "assistant prefill with reasoning (thinking)": {"messages": [go, {"role": "assistant", "content": "c " + hot,
+                                                                          "reasoning_content": "r " + hot}],
+                                                        "reasoning_effort": "high"},
+        "system and user text": {"messages": [{"role": "system", "content": "s " + hot}, go]},
+    }
+    for name, req in cases.items():
+        req = {"model": "x", "reasoning_effort": "none", **req}
+        messages, tools, kwargs = F.openai_to_messages(req)
+        ref = D.Ds41Template().render(messages, tools=tools, **kwargs)
+        marked, marked_tools, changed = S.mark_think_literals(messages, tools, tags)
+        text = D.Ds41Template().render(marked, tools=marked_tools, **kwargs)
+        prompt, plain = F.unmark_think_literals(text, tags) if changed else (text, [])
+        if not isinstance(ref, E._Prompt) or str(ref) != prompt:
+            check(f"special spans, {name}: the server renders the encoder's text", False, (type(ref), prompt[-300:]))
+            continue
+        want, got, i = set(), set(), 0
+        spans, plain = set(ref.special_spans), set(plain)
+        while i < len(prompt):                          # longest first, as the tokenizer matches
+            t = next((p for p in sorted(probes, key=len, reverse=True) if prompt.startswith(p, i)), None)
+            if t is None:
+                i += 1
+                continue
+            (want if (i, i + len(t)) in spans else set()).add((i, t))
+            (got if (i, i + len(t)) not in plain else set()).add((i, t))
+            i += len(t)
+        diff = sorted(want ^ got)
+        check(f"special spans, {name}: the server's tokens are the 1214 encoder's ({len(want)} tokens)",
+              not diff, [(i, t, "encoder: token" if (i, t) in want else "encoder: text",
+                          repr(prompt[max(0, i - 40):i + len(t) + 10])) for i, t in diff[:4]])
+
+
 def _day0_folder(root: Path, template: str) -> Path:
     d = root / "repo"
     (d / "encoding" / "tests").mkdir(parents=True)
     (d / "chat_template.jinja").write_text(template, encoding="utf-8", newline="")
     for n in ("config.json", "tokenizer_config.json"):
         shutil.copy(T.REFERENCE / n, d / n)
-    shutil.copy(T.OUR_ENCODING, d / "encoding" / "encoding.py")
+    enc = T.OUR_ENCODING.read_bytes().decode("utf-8")   # as upstream ships it: our deliberate edits spelled back
+    for ours, theirs in T.OUR_ENCODING_EDITS:
+        enc = enc.replace(ours, theirs)
+    (d / "encoding" / "encoding.py").write_bytes(enc.encode("utf-8"))
     for f in (T.REFERENCE / "encoding_tests").iterdir():
         shutil.copy(f, d / "encoding" / "tests" / f.name)
     return d
@@ -90,7 +157,7 @@ def _day0_folder(root: Path, template: str) -> Path:
 def t_day0_local():
     with tempfile.TemporaryDirectory() as tmp:
         rc, out = quiet(T.day0, _day0_folder(Path(tmp) / "same", REF_TEMPLATE), None, print)
-        check("day 0 on 1017's own files: PASS (exit 0)", rc == 0 and "PASS" in out, out[-1500:])
+        check("day 0 on the vendored checkpoint's own files: PASS (exit 0)", rc == 0 and "PASS" in out, out[-1500:])
         changed = REF_TEMPLATE.replace('{%- set DSML = "｜DSML｜" -%}', '{%- set DSML = "｜DSML｜tool_" -%}')
         changed = changed.replace("<｜DSML｜ calls>", "<｜DSML｜tool_calls>")
         rc, out = quiet(T.day0, _day0_folder(Path(tmp) / "new", changed), None, print)
@@ -106,6 +173,7 @@ if __name__ == "__main__":
     t_markers()
     t_reference()
     t_sees_changes()
+    t_special_spans()
     t_day0_local()
     print(f"{'FAILED ' + str(len(FAILS)) if FAILS else 'all passed'}")
     sys.exit(1 if FAILS else 0)

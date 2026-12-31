@@ -170,6 +170,18 @@ try {
         } catch { $t = "(could not be read: $($_.Exception.Message))" }
         if ($profilePath) { $t = $t.Replace($profilePath, "<profile>").Replace($profilePath.Replace("\", "/"), "<profile>") }
         if ($user -and $user.Length -ge 3) { $t = [regex]::Replace($t, [regex]::Escape($user), "<user>", "IgnoreCase") }
+        # keys out of the configs: the phone switch's API key and web search keys ("..._api_key": "..." or a list)
+        # and a user:password in an address (https://user:pass@host/: a SearXNG behind a login)
+        $t = [regex]::Replace($t, '(https?://)[^/@\s"]+@', '$1<removed>@')
+        # and the tokens of MCP servers (GITHUB_PERSONAL_ACCESS_TOKEN, BRAVE_API_KEY, Authorization: Bearer ..., ?token=),
+        # upper-case ..._KEY names too (NOTION_KEY, AWS_ACCESS_KEY_ID; not the config's own model_key).
+        # Numbers stay readable (reasoning_budget_tokens, STRATA_ROUTE_PER_TOKEN: "1"), and so does "tokenizer"
+        $t = [regex]::Replace($t, '("[^"\r\n]*(?:token(?!iz|[a-z_]*"\s*:\s*"[\d.]{0,7}")|secret|password|authorization|api[_-]?key|(?-i:_KEY(?![A-Z_]*"\s*:\s*"[\d.]{0,7}")))[^"\r\n]*"\s*:\s*)("(?:[^"\\]|\\.)*"|\[\s*"[^\]]*\])', '$1"<removed>"', "IgnoreCase")
+        $t = [regex]::Replace($t, '\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}', '$1<removed>', "IgnoreCase")
+        $t = [regex]::Replace($t, '([?&][^=&\s"]*(?:token|key|secret|password)=)[^&\s"''#]+', '$1<removed>', "IgnoreCase")
+        # STRATA_DEBUG=1 (off by default) prints a piece of the last message and the whole answer: not in the report
+        $t = [regex]::Replace($t, '(?m)(\[strata\] raw: ).*$', '$1<removed>')
+        $t = [regex]::Replace($t, '(?m)(\[strata\] req .* last=).*$', '$1<removed>')
         $w = New-Object IO.StreamWriter($za.CreateEntry($f.Name).Open(), (New-Object Text.UTF8Encoding($true)))
         try { $w.Write($t) } finally { $w.Close() }
     }
@@ -177,6 +189,7 @@ try {
 Write-Host ""
 Write-Host "Debug report ready: $zip"
 Write-Host "Send that file with a short note of what went wrong.  It holds no prompts or answers; your Windows user name"
-Write-Host "is replaced by <user>.  You can open it to check before you send it."
+Write-Host "is replaced by <user>.  You can open it to check before you send it: do so if you use MCP servers."
+Write-Host "Names like token, secret and api_key are blanked, other names and arguments are not."
 if (-not $env:DS41_DEBUG_QUIET) { Start-Process explorer.exe -ArgumentList "/select,`"$zip`"" }   # (tests: no window)
 exit 0

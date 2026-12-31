@@ -17,8 +17,8 @@
     "made-up 1201 row against every row here)."
   ],
   "schema": 1,
-  "default": "1017",
-  "order": ["1017", "v41"],
+  "default": "1214",
+  "order": ["1214", "1017", "v41"],
   "checkpoints": {
     "1017": {
       "label": "DeepSeek V4.1 Flash 1017",
@@ -67,6 +67,64 @@
       "match": ["(?<![0-9])1017(?![0-9])", "^ds4-q2-slim\\.gguf$", "^ds41-gsq-[a-z0-9_]+\\.gguf$", "^engram-hot-2g\\.bin$",
                 "^drafter-imatrix\\.bin$"],
       "meta_match": ["DeepSeek-V4\\.1-Flash-1017(?![0-9])"]
+    },
+    "1214": {
+      "label": "DeepSeek V4.1 Flash 1214",
+      "arch": "deepseek41",
+      "status": "preview",
+      "_note": "Added 2026-12-14, the day DeepSeek published it.  Same config.json, tokenizer.json, tensor names and shard layout as 1017 (MTP in 44-46, Engram in 47-48); every weight differs.  Main model: Unsloth's GGUF (not out yet on day 0).  Its own rank file (12-15: per-layer share over the decode corpus; the top 1,300 share 85.5% with 1017's; 12-18 rank-1214-alloc.bin: the same order with the VRAM head re-cut per layer - slot counts fitted on 1214's LRU reuse in a 16K-token decode corpus, +1.7 points of VRAM hits, placement only) and drafter expert counts; no drafter imatrix yet (the drafter's experts are requantised uniformly).  Pictures (12-18): 1214's vision tower is its own (all 266 tensors differ from 1017's, cosine ~0.99); DeepSeek-V4.1-Flash-1214-Vision.gguf is Unsloth's 1214 mmproj-BF16.gguf renamed into the sidecar format by tools/v41/vision/mmproj_to_sidecar.py (bit-identical to DeepSeek's 1214 weights on the 17 tensors checked; the same converter turns Unsloth's 1017 mmproj into nazeshinjite's 1017 sidecar byte for byte).  On Hugging Face (12-21) as nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF, revision 6b1a570a: all 266 tensors identical to ours (only our converted_from key differs), so setup downloads it like 1017's.  Speed mode (12-21): flat route bias 0.20 while thinking, 0.10 for the answer (STRATA_ANSWER_ROUTE_BIAS, its file part 0), light-expert skip 0.10, no margin - 39.7 tok/s on the README card (1017: 42.7), 64/99 on the bake-off (margin 0.05: 62 / 60 at 37.0).",
+      "fingerprint": "01d826e0c876224a",
+      "deepseek": {
+        "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+        "weights_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+        "shards": 48,
+        "shard_pattern": "model-{n:05d}-of-{total:05d}.safetensors",
+        "index": "model.safetensors.index.json",
+        "small_files": ["model.safetensors.index.json", "config.json", "tokenizer.json", "tokenizer_config.json"],
+        "small_dir": "deepseek-1214",
+        "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+        "mtp_prefix": "mtp.",
+        "mtp_shards_hint": ["model-00044-of-00048.safetensors", "model-00045-of-00048.safetensors",
+                            "model-00046-of-00048.safetensors"],
+        "engram_shards_hint": ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]
+      },
+      "models": {
+        "ds4_q2": null,
+        "unsloth": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+                    "files_of": {"UD-IQ3_XXS": {
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf": [5782365, "0e0633854de0e88cb0f48ee72d33ae0c09f504c166f7dddef5f939b9e9c44441"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00002-of-00007.gguf": [48879762784, "d07e3f2fba34c984166fcda12a608beb288ed916074472dca0a97c281bcc41fc"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00003-of-00007.gguf": [48980484448, "640787145b3e72dc72a62a892c361c59d2e30a26c917515c026f193869288634"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00004-of-00007.gguf": [48920697696, "e2efae90d0bb34865e55dbd07037159c03b330d25ec14cf693a06599a1b27658"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00005-of-00007.gguf": [49790587232, "49e275de97a810c0be971e3bb6feaa2673e5d0cefe4a109c1bd959f234938078"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00006-of-00007.gguf": [36874497632, "047624042041842af8c8fcb2cf3a4767fefbfc09e24b24f0868341002c152019"],
+                                      "DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00007-of-00007.gguf": [161284798692, "29919a8dc586c5b77b19fbab931847087581124de2a846922104721fbd1ab3bb"]}},
+                    "_revision_note": "12-21: the commit the 1.0 numbers were measured on (our UD-IQ2_XXS / UD-IQ1_M downloads: .cache metadata d84dcdef, every shard's SHA-256 = this commit's); pinned until a re-upload is measured"},
+        "gsq": null,
+        "exl3": {}
+      },
+      "derived": {
+        "drafter_source": "V41-1214-MTP.gguf",
+        "drafter_uniform": "V41-1214-MTP-iq2xxs.gguf",
+        "drafter": "V41-1214-MTP-iq2xxs-imx.gguf",
+        "drafter_imatrix": null,
+        "rank": "data/ds41/rank-1214-alloc.bin",
+        "keep": "tools/v41/serve/dspark_expert_counts_1214.txt",
+        "vision": "DeepSeek-V4.1-Flash-1214-Vision.gguf",
+        "vision_repo": "nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF",
+        "vision_revision": "6b1a570acfdd71991806c86901cfa8cc8b516bf6",
+        "_vision_revision_note": "12-22: the commit the vision file was checked at (DeepSeek-V4.1-Flash-1214-Vision.gguf SHA-256 3e31d657...); pinned like the Unsloth files",
+        "engram_hot": "engram-hot-2g-1214.bin",
+        "engram_dir": "engram-1214",
+        "tokenizer_dir": "tokenizer"
+      },
+      "model_id_prefix": "deepseek-v4.1-flash-1214",
+      "route_bias": 0.10,
+      "speed_env": {"STRATA_EXPERTS_SKIP_W": 0.10, "STRATA_ANSWER_ROUTE_BIAS": 0.10, "STRATA_ANSWER_ROUTE_BIAS_FILE": 0},
+      "engine_env": {"STRATA_SINK_GUARD": 1},
+      "match": ["(?<![0-9])1214(?![0-9])"],
+      "meta_match": ["DeepSeek-V4\\.1-Flash-1214(?![0-9])"]
     },
     "v41": {
       "label": "DeepSeek V4.1 Flash base 0910",

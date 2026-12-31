@@ -20,7 +20,8 @@ SLOW_PLANS = {"381b4222-f694-41f0-9685-ff5bb260df2e": "Balanced", "a1841308-3541
 
 def run(cmd):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, errors="replace").stdout
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                              errors="replace").stdout
     except (OSError, subprocess.SubprocessError):
         return ""
 

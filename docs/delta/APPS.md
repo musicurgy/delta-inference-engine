@@ -31,7 +31,7 @@ compact your conversation early.
   ```bat
   set ANTHROPIC_BASE_URL=http://127.0.0.1:8080
   set ANTHROPIC_AUTH_TOKEN=local
-  set ANTHROPIC_MODEL=deepseek-v4.1-flash-1017
+  set ANTHROPIC_MODEL=deepseek-v4.1-flash-1214
   set CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
   claude
   ```
@@ -50,7 +50,7 @@ compact your conversation early.
         "name": "Delta (local)",
         "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
         "models": {
-          "deepseek-v4.1-flash-1017": {
+          "deepseek-v4.1-flash-1214": {
             "name": "DeepSeek V4.1 Flash",
             "limit": { "context": 1000000, "output": 32768 }
           }
@@ -61,8 +61,38 @@ compact your conversation early.
   ```
 
 - **Cline, Aider, Continue, Open WebUI and other OpenAI-compatible apps:** base URL `http://127.0.0.1:8080/v1`, any API
-  key, model name `deepseek-v4.1-flash-1017`.  Where the app asks for a context window, enter `1000000`.
+  key, model name `deepseek-v4.1-flash-1214`.  Where the app asks for a context window, enter `1000000`.
+- **Apps that only offer Ollama** (new in 1.0, made for apps such as VS Code Copilot's Ollama provider; not tried with a
+  real app yet): enter `http://127.0.0.1:8080` as the Ollama address, without `/v1`.  An app with no field for an API key
+  can connect only while the server has none set (**Use from your phone** sets one).  See
+  [Ollama's API](../DETAILS.md#ollamas-api-apichat-apigenerate).
+- **Text completion** (`/v1/completions`, new in 1.0, made for code completion in editors and text-completion apps; not
+  tried with a real app yet): base URL `http://127.0.0.1:8080/v1`.  See
+  [text completions](../DETAILS.md#text-completions-v1completions).
+- **Your own scripts and batch jobs:** see [Using the API from a program](API.md): many questions about one text, how
+  large `max_tokens` must be, and examples in Python and curl.
 - **Codex CLI:** see [the Responses API](../DETAILS.md#the-responses-api-and-codex-cli).
+- **Repetition, frequency and presence penalties are off** (new in 1.0, not measured yet).  Many apps send small values by
+  default, which can spoil long texts and code, so `repetition_penalty`, `frequency_penalty` and `presence_penalty` are
+  accepted but do nothing until you turn them on: `"sampling_penalties": true` in the config or
+  `STRATA_SAMPLING_PENALTIES=1`.  The server window says so once.  See [DETAILS](../DETAILS.md) for what they count.
+  Temperature, top-p, top-k and min-p work.
+- **Thinking time in agents:** 1214 can think for a long time on routine tool turns.  Lower `reasoning_effort` first
+  (`medium`; in one test it wrote 9.5% fewer tokens with 65 of 65 questions still right, `low` 11% with 64 of 66).  Apps that allow extra fields can also send `"reasoning_budget_tokens": 4000` to `8000` (a
+  suggestion from a user of another engine, not our measurement).  The built-in cap is 32,768 thinking tokens, about 13
+  minutes at 41 tok/s.  Set `max_tokens` to at least 4/3 of the budget (small budgets: 512 more than the budget) plus the answer: a quarter of
+  it is kept for the answer, and a budget that does not fit is cut (the reply then has `strata_thinking_budget`).  Do not use a 4,000 cap for hard one-shot maths or code: our median reply is already that long.
+- **Long lists that loop** (1.0, off by default): `"answer_loop_stop": true` in a request ends a reply that writes the same list
+  over and over, or one line whose line number in a file counts on (`strata_answer_loop` in the reply).  Asking for an exact number of entries and a fitting `max_tokens` helps too.
+- **Going on with an answer that was cut** (`finish_reason` `"length"`): send the same messages again with the text so far as the
+  last message (`{"role": "assistant", "content": "<the text so far>"}`) and thinking off (`"reasoning_effort": "none"`).  The reply is
+  only the rest: put it right behind that text, with nothing in between.  Tried live once, with a short list that was joined
+  correctly.  Do not do this with an answer that had started to repeat itself: the repeats in front of it invite more.  Cut it back to before the
+  first repeat or ask again.
+- **Speed or accuracy per request** (1.0): add `"route_bias"` to a request, a number from 0 to 1 (Ollama: in `options`).
+  0 is exact and the slowest, 0.05 is closer to the exact model than 0.10, 0.2 is faster and less accurate.  Without it
+  the server's own setting is used (0.10 for 1214).  It holds for that request only, for its thinking and its answer.
+  Anything else than a number from 0 to 1 gets a 400.  Chat Completions and Completions say the bias used in `timings`.
 
 - **Conversation cache:** the server keeps up to 16 conversations in memory (about 20 MB per 10k tokens; 8 before
   0.95; `DS41_CACHE_SLOTS` sets it).  Each keeps its last 1024 window rows, so an edited last message or a new
@@ -70,12 +100,16 @@ compact your conversation early.
   switches between conversations, or makes a side request between turns, resumes each one in a second or two instead
   of reading its whole prompt again (measured: 16-18 s per switch before, 1-3 s now; a 9-turn session alternating two
   ~8k-token conversations: 95 s before, 49 s now).
+- **New sessions with the same instructions** (1.0): a new session or sub-agent whose instructions and tools were read
+  before starts near the end of them (measured with a ~15K-token block and 130 GiB of experts in RAM: first token after
+  3.8 s instead of 14.3; with 90 GiB, 6-8 s instead of 16-20).  They must be the same up to near their end: a date or
+  folder that changes early in them means a full read.  Not for requests with pictures; up to 4 blocks are kept.
 - **Follow-up messages** only read what is new. In thinking mode, the next turn no longer re-reads the history. A
   follow-up of a few hundred to 2,000 new tokens (a tool result, a pasted file) keeps most of the GPU's expert cache
   instead of emptying and refilling it, which saves 0.6-0.9 s per turn.
 - **Tool calls** (OpenAI `tools`, including a forced `tool_choice`: `"required"` or a named function) and **JSON
   output** (`response_format` `json_object` / `json_schema`) work through the OpenAI-compatible API. Requests sent at
-  the same time are answered one after another.
+  the same time take turns ([Several users at once](../DETAILS.md#several-users-at-once)).
 - **Pictures** are on. The first start downloads DeepSeek's vision encoder (0.97 GB, checked) and PyTorch (124 MB).
   In the chat page, attach, drop or paste a picture, or use the screen and camera buttons; apps send one through the
   OpenAI (`image_url`) or Anthropic (`image`) API. Pictures never take VRAM from the model's card:

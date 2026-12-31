@@ -31,10 +31,16 @@ import time
 import urllib.error
 import urllib.request
 
+from serve import netguard
 from serve.winjob import start_contained
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
+
+
+NOTIFY_S = 10.0          # a message that gets no answer: the time to hand it over
+CLOSE_S = 3.0            # the goodbye to a server at an address
+POST_GRACE_S = 5.0       # a POST whose caller gave up ends this much later
 
 
 class McpError(RuntimeError):
@@ -58,9 +64,10 @@ class _Slot:
         self.error = None
 
 
-def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
-    """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
-    deadline = time.monotonic() + timeout
+def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str, since: float | None = None):
+    """Wait for a response, checking the chat's stop button and the deadline a few times a second (`since`: when the
+    timeout began)."""
+    deadline = (time.monotonic() if since is None else since) + timeout
     while not slot.done.wait(0.05):
         if cancel is not None and cancel.is_set():
             raise McpCancelled("stopped")
@@ -178,14 +185,30 @@ class StdioTransport:
             slot.msg = m
             slot.done.set()
 
-    def _send(self, msg: dict):
+    def _send(self, msg: dict, timeout: float = NOTIFY_S, cancel=None):
+        """Write one message.  A server that has stopped reading its stdin fills the pipe, and a write to it waits for ever:
+        so it runs on its own thread, and a server that takes no request for `timeout` s is ended (the next call starts it
+        again).  Not for a notification or an answer to its ping: it may be busy with a long call and read them later."""
         data = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
+        sent = _Slot()
+
+        def write():
+            try:
+                with self.write_lock:
+                    self.proc.stdin.write(data)
+                    self.proc.stdin.flush()
+                sent.msg = {}
+            except (OSError, ValueError):
+                sent.error = McpError(f"the server stopped{self._tail()}")
+            finally:
+                sent.done.set()
+        threading.Thread(target=write, daemon=True).start()
         try:
-            with self.write_lock:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
-        except (OSError, ValueError):
-            raise McpError(f"the server stopped{self._tail()}") from None
+            _wait(sent, timeout, cancel, "sending to the server")
+        except McpTimeout:
+            if "id" in msg and "method" in msg:
+                self._kill_tree(self.proc)
+            raise
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
         if not self.alive():
@@ -196,16 +219,22 @@ class StdioTransport:
             rid = self.next_id
             self.pending[rid] = slot
         try:
-            self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-            return _wait(slot, timeout, cancel, method)
+            since = time.monotonic()
+            self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, timeout, cancel)
+            return _wait(slot, timeout, cancel, method, since)
         except (McpTimeout, McpCancelled) as e:
             with self.lock:
                 self.pending.pop(rid, None)
-            try:                                         # tell the server to stop working on it
-                self.notify("notifications/cancelled", {"requestId": rid, "reason": str(e)})
-            except McpError:
-                pass
+            # tell the server to stop working on it (on a thread: a full pipe would hold the stop button)
+            threading.Thread(target=self._quiet_notify, args=("notifications/cancelled",
+                                                              {"requestId": rid, "reason": str(e)}), daemon=True).start()
             raise
+
+    def _quiet_notify(self, method, params):
+        try:
+            self.notify(method, params)
+        except McpError:
+            pass
 
     def notify(self, method: str, params: dict | None = None):
         self._send({"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})})
@@ -279,10 +308,24 @@ class HttpTransport:
         return h
 
     def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None):
+        """One POST, in at most `timeout` s in all (urlopen's own limit is for each read)."""
+        try:
+            with netguard.Deadline(timeout):
+                self._exchange(msg, rid, timeout, slot)
+        except TimeoutError as e:
+            err = McpError(f"could not reach {self.url}: {e}")
+            if slot is None:
+                raise err from None
+            slot.error = err
+        finally:
+            if slot is not None:
+                slot.done.set()
+
+    def _exchange(self, msg: dict, rid, timeout: float, slot: _Slot | None):
         try:
             req = urllib.request.Request(self.url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
                                          headers=self._headers(), method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.build_opener(*netguard.handlers(None)).open(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
                     self.session = r.headers["Mcp-Session-Id"]
                 if slot is None:                         # a notification: 202, nothing to read
@@ -317,9 +360,6 @@ class HttpTransport:
             if slot is None:
                 raise err from None
             slot.error = err
-        finally:
-            if slot is not None:
-                slot.done.set()
 
     @staticmethod
     def _from_events(r, rid):
@@ -349,7 +389,7 @@ class HttpTransport:
         slot = _Slot()
         # the POST runs on its own thread so the stop button and the deadline are noticed while it waits
         threading.Thread(target=self._post, args=({"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
-                                                  rid, timeout + 5, slot), daemon=True).start()
+                                                  rid, timeout + POST_GRACE_S, slot), daemon=True).start()
         try:
             return _wait(slot, timeout, cancel, method)
         except (McpTimeout, McpCancelled) as e:
@@ -365,14 +405,14 @@ class HttpTransport:
 
     def notify(self, method: str, params: dict | None = None):
         self._post({"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})},
-                   None, 10, None)
+                   None, NOTIFY_S, None)
 
     def close(self):
         if not self.session:
             return
         try:                                             # end the session on the server (it may not allow that)
             req = urllib.request.Request(self.url, headers=self._headers(), method="DELETE")
-            urllib.request.urlopen(req, timeout=3).close()
+            netguard.whole_answer(req, CLOSE_S)
         except (OSError, ValueError):
             pass
 
@@ -413,9 +453,12 @@ class McpServer:
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
+            end = time.monotonic() + timeout             # for the whole list
             for _ in range(100):                         # pages; a server that never stops paging is cut off
+                if time.monotonic() > end:
+                    raise McpTimeout(f"tools/list timed out after {timeout:g} s")
                 try:
-                    page = t.request("tools/list", {"cursor": cursor} if cursor else {}, timeout)
+                    page = t.request("tools/list", {"cursor": cursor} if cursor else {}, max(0.1, end - time.monotonic()))
                 except McpError as e:
                     if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
                         break

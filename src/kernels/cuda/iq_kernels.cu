@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <utility>
 #include <cstdlib>
+#include <stdexcept>
 #include <type_traits>
 
 namespace strata::kernels {
@@ -1665,6 +1666,8 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     }
 }
 
+#include "fork/fork_down72.cuh"   // Delta: STRATA_DOWN72, four rows per warp at n_ff 2304
+
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
 // value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
 __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
@@ -2906,6 +2909,7 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out) {
+    if (!g_old_kernels && launch_down72<TD>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -3702,7 +3706,28 @@ int exp_mode_type(int t, int em0) {
     return per_type[t] == 1 ? em0 : per_type[t] - 2;
 }
 #endif
-int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only
+int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
+
+void native_expert_set_down72(int on) { g_down72 = on; }
+// Delta: STRATA_GU2=1|2, two gate/up rows per warp at n_embd 5120 (native_gu2.cu; CUDA only, off by default)
+static int g_gu2 = -1;   // native_expert_set_gu2 (the bench); -1 = STRATA_GU2
+void native_expert_set_gu2(int variant) { g_gu2 = variant; }
+static int gu2_variant() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GU2");
+        return v != nullptr && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? v[0] - '0' : 0;
+    }();
+    return g_gu2 < 0 ? env : g_gu2;
+}
+#if !defined(__HIPCC__)
+bool native_gu2_launch(int variant, const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, int64_t grid_groups,
+                       const void* x_q8_1, float* gate, float* up, void* stream);
+#endif
+bool native_expert_down72_covers(int d_type, int64_t n_ff) {
+    return !g_old_kernels && n_ff == DOWN72_FF &&
+           (d_type == 10 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 19 || d_type == 22);   // kDown72
+}
 
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
@@ -3896,6 +3921,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         else { std::fprintf(stderr, "native_expert_grouped: gate %d / up %d\n", L.gu_type, L.up_type); std::exit(1); }
     } else if (prom_gu(L, gy, prom_large, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up)) {
         // PROM prompt-batch kernel (fork slice xk-kernels); the SwiGLU + q8_1 pass below is the caller's
+#if !defined(__HIPCC__)
+    } else if (gu2_variant() != 0 && !g_old_kernels &&
+               native_gu2_launch(gu2_variant(), L, grp_ptr, grp_start, n_groups, ent_tok, gy, X, gate, up, stream)) {
+        // STRATA_GU2: launched there
+#endif
     } else
     switch (L.gu_type) {
 #define STRATA_GU(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
@@ -3908,6 +3938,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     check("native_expert_grouped/gu");
+    if (g_exp_phase == 3) return;
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
     // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
@@ -3926,7 +3957,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/swiglu");
     }
-    if (g_exp_phase == 1) return;
+    if (g_exp_phase == 1 || g_exp_phase == 3) return;   // 3: mode 8 has fused gate/up with what follows it
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS

@@ -7,7 +7,9 @@
 //         this CPU runs, 1..8 tokens, each token's rows bit for bit the scalar variant's rows for that token alone (so
 //         also the same at every width, #152); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
 //         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes the multi-token kernel from
-//         one token on (native_gu_mt_min), each token's rows the same alone and in a group.
+//         one token on (native_gu_mt_min), each token's rows the same alone and in a group.  And STRATA_IQ_DOWN_MT's
+//         rows (iq256_exact_rows: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_S) at n_embd 5120 / n_ff 2304: every variant and
+//         the engine's own entry points, 1..8 tokens, ggml-cpu's vec_dot bit for bit.
 //     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
 //         ms per expert on one thread: each variant, ggml-cpu's per-token dot, and the engine's dispatch
 //         (native_gu_rows, native_down_rows / q2_rows_any) over --mb MB of expert blobs - far more than an L3 holds, so
@@ -100,6 +102,7 @@ std::string variant_name(int v) {
     if (v == 0) return "scalar";
     std::string s;
     if (v & cpu::kIq256Gather) s += "gather";
+    if (v & cpu::kIq256Gather2) s += s.empty() ? "gather2" : "+gather2";
     if (v & cpu::kIq256Vnni) s += s.empty() ? "vnni" : "+vnni";
     return s;
 }
@@ -369,6 +372,121 @@ int check_engine_width(int type) {
 }
 #endif
 
+#if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
+// STRATA_IQ_DOWN_MT: iq256_exact_rows must give ggml-cpu's own vec_dot bits at every group width, because the engine
+// takes ggml's dot for a token alone and these rows from two tokens on.  Gate-shaped (n_embd values a row) and down-shaped
+// (n_ff) rows of the 5120 / 2304 experts, block scales of both signs, and one token that is mostly zero blocks.
+int check_exact(int type) {
+#if defined(STRATA_IQ_PARITY_OLD_CPU)
+    std::printf("  %-8s exact rows: not used in an older-CPU build\n", type_name(type));
+    return 0;
+#else
+    if (cpu::cpu_avx512_ok()) {
+        std::printf("  %-8s exact rows: not used on an AVX-512 CPU\n", type_name(type));
+        return 0;
+    }
+    constexpr int64_t H = 5120, FF = 2304;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(type, type, H, FF, f, err)) {
+        std::printf("  %-8s %s\n", type_name(type), err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> blob(f.bytes);
+    uint64_t seed = 0xe8ac0000ull + (uint64_t) type;
+    fill_blob(blob.data(), f, seed);
+    const size_t bs = ggml_type_size((ggml_type) type);
+    for (size_t o = 0; o + bs <= f.bytes; o += bs) blob[o + 1] ^= (uint8_t) (mix(seed) & 0x80);   // the fp16 scale's sign
+    std::mt19937 rng(41u + (unsigned) type);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<std::vector<uint8_t>> ga(kMaxT, std::vector<uint8_t>(cpu::kNativeActBytes)),
+                                      da(kMaxT, std::vector<uint8_t>(cpu::kNativeHBytes));
+    const void* gp[kMaxT];
+    const void* dp[kMaxT];
+    std::vector<float> x((size_t) H);
+    for (int t = 0; t < kMaxT; ++t) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = t == 5 && (i < 300 || i >= 900) ? 0.f : nd(rng);
+        cpu::native_quant_act(f, x.data(), ga[(size_t) t].data());
+        cpu::native_quant_h(f, x.data(), da[(size_t) t].data());
+        gp[t] = ga[(size_t) t].data();
+        dp[t] = da[(size_t) t].data();
+    }
+    const ggml_vec_dot_t dot = traits_cpu(type)->vec_dot;
+    int failures = 0;
+    for (int down = 0; down < 2; ++down) {
+        const size_t R = (size_t) (down ? H : FF), rb = down ? f.d_row : f.gu_row;
+        const int n = (int) (down ? FF : H);
+        const uint8_t* w = blob.data() + (down ? f.down_off : 0);
+        const void* const* act = down ? dp : gp;
+        std::vector<float> ref(kMaxT * R), o(kMaxT * R);
+        for (int t = 0; t < kMaxT; ++t)
+            for (size_t r = 0; r < R; ++r) dot(n, &ref[t * R + r], 0, w + r * rb, 0, act[t], 0, 1);
+        std::vector<int> how = subsets(gu_variants());
+        // -1: the engine's native_down_rows, with the switch on (STRATA_NO_IQ256 turns it off: ggml's dot against itself)
+        if (down && !std::getenv("STRATA_NO_IQ256")) how.push_back(-1);
+        else if (down) std::printf("  %-8s exact rows, down, engine: NOT CHECKED (STRATA_NO_IQ256 is set)\n", type_name(type));
+        for (int v : how) {
+            size_t differ = 0;
+            for (int nt = 1; nt <= kMaxT; ++nt) {
+                float* op[kMaxT];
+                for (int t = 0; t < nt; ++t) op[t] = &o[t * R];
+                std::fill(o.begin(), o.end(), -7.f);
+                if (v < 0) cpu::native_down_rows(f, blob.data(), act, nt, op, 0, (int) R);
+                else cpu::iq256_exact_rows_v(v, type, w, rb, n, act, nt, op, 0, (int) R);
+                for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &ref[t * R], R);
+            }
+            std::printf("  %-8s exact rows, %s, %-12s 1..8 tokens: %zu differ from ggml's bits\n", type_name(type),
+                        down ? "down" : "gate", v < 0 ? "engine" : variant_name(v).c_str(), differ);
+            if (differ) ++failures;
+        }
+    }
+    if (!std::getenv("STRATA_NO_IQ256")) {   // STRATA_IQ_FAST through the engine's entries: on against off at every width
+        cpu::set_iq_fast(1);
+        const bool runs = cpu::iq_fast_on();
+        for (int down = 0; down < 2; ++down) {
+            const size_t R = (size_t) (down ? H : FF);
+            std::vector<float> off(kMaxT * R), on(kMaxT * R);
+            size_t differ = 0;
+            for (int nt = 1; nt <= kMaxT; ++nt) {
+                for (int fast = 0; fast < 2; ++fast) {
+                    cpu::set_iq_fast(fast);
+                    std::vector<float>& to = fast ? on : off;
+                    std::fill(to.begin(), to.end(), fast ? -7.f : -8.f);
+                    float* op[kMaxT];
+                    for (int t = 0; t < nt; ++t) op[t] = &to[t * R];
+                    if (down) cpu::native_down_rows(f, blob.data(), dp, nt, op, 0, (int) R);
+                    else cpu::native_gu_rows(f, blob.data(), gp, nt, op, 0, (int) R);
+                }
+                for (int t = 0; t < nt; ++t) differ += rows_differ(&on[t * R], &off[t * R], R);
+            }
+            std::printf("  %-8s STRATA_IQ_FAST, %s, engine 1..8 tokens: %zu differ from the switch off%s\n", type_name(type),
+                        down ? "down" : "gate/up", differ, runs ? "" : " (NOT CHECKED: it does not run here)");
+            if (differ) ++failures;
+        }
+        cpu::set_iq_fast(-1);
+    }
+    if (type == 19 && !std::getenv("STRATA_NO_IQ256")) {   // IQ1_S gate/up through the engine's entry: a group against each token alone (ggml's path)
+        const size_t R = (size_t) FF;
+        std::vector<float> one(kMaxT * R), o(kMaxT * R);
+        size_t differ = 0;
+        for (int t = 0; t < kMaxT; ++t) {
+            float* p = &one[t * R];
+            cpu::native_gu_rows(f, blob.data(), &gp[t], 1, &p, 0, (int) R);
+        }
+        for (int nt = 2; nt <= kMaxT; ++nt) {
+            float* op[kMaxT];
+            for (int t = 0; t < nt; ++t) op[t] = &o[t * R];
+            cpu::native_gu_rows(f, blob.data(), gp, nt, op, 0, (int) R);
+            for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &one[t * R], R);
+        }
+        std::printf("  %-8s exact rows, gate/up, engine 2..8 tokens: %zu differ from the token alone\n", type_name(type), differ);
+        if (differ) ++failures;
+    }
+    return failures;
+#endif
+}
+#endif
+
 // ---- bench
 struct Method {
     std::string name;
@@ -546,6 +664,12 @@ int main(int argc, char** argv) {
     for (int type : {20, 42}) failures += check_down(type);
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_engine_width(type);
+#if defined(_WIN32)   // read once by the engine's entry points, which check_exact is the first to need it in
+    _putenv_s("STRATA_IQ_DOWN_MT", "1");
+#else
+    setenv("STRATA_IQ_DOWN_MT", "1", 1);
+#endif
+    for (int type : {16, 17, 18, 22, 19}) failures += check_exact(type);
 #endif
     std::printf("iq_avx2_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

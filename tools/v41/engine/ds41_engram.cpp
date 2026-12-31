@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "ds41_sys.hpp"
+#include "ds41_unmap.hpp"   // ds41_p3_unmap: the engine keeps no shard mapped
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -94,6 +95,13 @@ constexpr int64_t kMxfp8Block = 33;
 // 256 values a block) - Unsloth's UD-IQ2_XXS / UD-Q2_K_XL per_layer_token_embd (upstream PR #84, NektoDron)
 constexpr int kQ5K = 13;
 constexpr int64_t kQ5KBlock = 176;
+// Q6_K (ggml block_q6_K: 128 bytes of low nibbles, 64 of high bit pairs, 16 int8 scales, fp16 d; 256 values a block) and
+// Q8_0 (block_q8_0: fp16 d, 32 int8; 32 values a block) - Unsloth's UD-IQ3_XXS / UD-IQ3_S (Q6_K) and 1214's UD-Q3_K_XL /
+// UD-Q4_K_XL (Q8_0) per_layer_token_embd.  Read only with STRATA_ENGRAM_Q6Q8=1 (engram_q6q8).
+constexpr int kQ6K = 14;
+constexpr int64_t kQ6KBlock = 210;
+constexpr int kQ80 = 8;
+constexpr int64_t kQ80Block = 34;
 const int8_t kIq4nlValues[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
 float fp16_to_f32(uint16_t h) {
@@ -222,6 +230,81 @@ static bool engram_direct_gguf() {
     return on;
 }
 
+bool Ds41Engram::early_env() {
+    const char * e = std::getenv("STRATA_ENGRAM_EARLY");
+    return e && e[0] == '1';
+}
+
+void Ds41Engram::direct_took(int64_t us) {
+    const int64_t sum = direct_us_.fetch_add(us) + us;
+    if (direct_n_.fetch_add(1) + 1 < 1024) return;
+    direct_n_.store(0);        // (a few reads of other threads may fall between the two: it is only an average)
+    direct_us_.store(0);
+    if (sum / 1024 <= kDirectSlowUs * nthreads_) return;
+    std::lock_guard<std::mutex> lk(direct_mu_);
+    if (direct_off_.load() || !open_buffered()) return;
+    direct_off_.store(true);   // (after the handles: a reader that sees it uses them)
+    std::fprintf(stderr, "engram: unbuffered reads take %.1f ms each - buffered until the next prompt (STRATA_ENGRAM_EARLY)\n", (double) sum / 1024e3);
+}
+
+void Ds41Engram::direct_again() {
+    if (!early_) return;
+    direct_n_.store(0);
+    direct_us_.store(0);
+    if (!direct_off_.load()) return;
+    close_buffered();
+    direct_off_.store(false);
+}
+
+// The buffered handles of the tables that have unbuffered ones: closed when open() is done, open while direct_off_.
+bool Ds41Engram::open_buffered() {
+    for (Table & t : tables_)
+        for (int k = 0; k < 2; ++k) {
+            int & fd = k ? t.fd_s : t.fd_w;
+            const std::string & p = k ? t.path_s : t.path_w;
+            if (fd >= 0 || p.empty()) continue;
+            fd = ds41_sys::open(p.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            ds41_sys::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+        }
+    return true;
+}
+
+void Ds41Engram::close_buffered() {
+    std::vector<std::string> files;
+    for (Table & t : tables_)
+        for (int k = 0; k < 2; ++k) {
+            int & fd = k ? t.fd_s : t.fd_w;
+            if (fd < 0 || t.dfd_w < 0 || (k && t.dfd_s < 0)) continue;
+            ds41_sys::close(fd);
+            fd = -1;
+            files.push_back(k ? t.path_s : t.path_w);
+        }
+    ds41_unbuffered_touch(files);   // (what Windows kept of a file goes when it is opened unbuffered and no other handle is left)
+}
+
+// fn(i) for every i in [0, n), on the caller and up to 7 more threads.  Not the reader pool: its queue may be full of an
+// earlier batch's reads, and this must not wait for them.
+template <class F>
+static void on_threads(int64_t n, const F & fn) {
+    std::atomic<int64_t> next { 0 };
+    auto run = [&] { for (int64_t i; (i = next.fetch_add(1)) < n;) fn(i); };
+    const int64_t nt = std::min<int64_t>(std::min<int64_t>(n, 8), std::max<int64_t>(1, (int64_t) std::thread::hardware_concurrency() / 2));
+    std::vector<std::thread> th;
+    for (int64_t i = 1; i < nt; ++i) {
+        try { th.emplace_back(run); } catch (const std::system_error &) { break; }   // (no thread to be had: fewer)
+    }
+    run();
+    for (auto & t : th) t.join();
+}
+
+// STRATA_ENGRAM_Q6Q8=1: also read Q6_K and Q8_0 tables (off: refused by name, as before).  The launcher reads the same
+// switch (gguf_head.engram_types).
+static bool engram_q6q8() {
+    const char * env = std::getenv("STRATA_ENGRAM_Q6Q8");
+    return env && env[0] == '1' && env[1] == 0;
+}
+
 static ssize_t direct_read(int dfd, void * buf, size_t n, uint64_t off) {
     constexpr uint64_t kAl = 4096;
     struct ABuf {   // grows by whole pages; freed with the thread
@@ -343,6 +426,38 @@ void Ds41Engram::deq_row(const uint8_t * w, const uint8_t * s, float * o) const 
         }
         return;
     }
+    if (qtype_ == kQ6K) {
+        // ggml's dequantize_row_q6_K (MIT), value for value: (d * scale) * (6-bit q - 32), a scale per 16 values
+        for (int64_t b = 0; b < dim_ / 256; ++b) {
+            const uint8_t * blk = w + b * kQ6KBlock;
+            const int8_t * scales = (const int8_t *) blk + 192;
+            uint16_t dh;
+            std::memcpy(&dh, blk + 208, 2);
+            const float d = fp16_to_f32(dh);
+            for (int half = 0; half < 2; ++half) {
+                const uint8_t * low = blk + half * 64, * high = blk + 128 + half * 32;
+                for (int part = 0; part < 4; ++part)        // 32 values each: low nibbles of low[0..31], of low[32..63], ...
+                    for (int j = 0; j < 32; ++j) {          // ... then the high nibbles of the same bytes
+                        const uint8_t l = low[(part & 1) * 32 + j];
+                        const int q = ((part & 2 ? l >> 4 : l & 15) | (((high[j] >> (2 * part)) & 3) << 4)) - 32;
+                        const float ds = d * (float) scales[half * 8 + part * 2 + j / 16];
+                        o[b * 256 + half * 128 + part * 32 + j] = ds * (float) q;
+                    }
+            }
+        }
+        return;
+    }
+    if (qtype_ == kQ80) {
+        // ggml's dequantize_row_q8_0 (MIT): d * q
+        for (int64_t b = 0; b < dim_ / 32; ++b) {
+            const uint8_t * blk = w + b * kQ80Block;
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            const float d = fp16_to_f32(dh);
+            for (int j = 0; j < 32; ++j) o[b * 32 + j] = (float) (int8_t) blk[2 + j] * d;
+        }
+        return;
+    }
     if (qtype_ == kIq4nl) {
         for (int64_t b = 0; b < dim_ / 32; ++b) {
             const uint8_t * blk = w + b * kIq4nlBlock;
@@ -427,12 +542,14 @@ bool Ds41Engram::load_hot(const std::string & path, std::string & err) {
 //   blk.{L}.engram_embd.weight, IQ4_NL [dim, rows]: ISTA-DASLab's Engram GGUF (upstream b2ad0ca), 144-byte rows;
 //   per_layer_token_embd.weight, IQ4_NL / MXFP8 / Q5_K [dim, rows(L1) + rows(L14)]: llama.cpp mainline's (Unsloth's) -
 //     both tables in one tensor, layer after layer (ds41_read_geometry checked that its head offsets run on that way).
-//     Unsloth's UD-IQ2_XXS and UD-Q2_K_XL store it as Q5_K in their last shard (upstream PR #84).
+//     Unsloth's UD-IQ2_XXS and UD-Q2_K_XL store it as Q5_K in their last shard (upstream PR #84).  Q6_K / Q8_0 with
+//     STRATA_ENGRAM_Q6Q8=1.
 bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
     const int64_t nel = (int64_t) g_->engram_layers.size();
     const uint64_t frow = (uint64_t) dim_ + (uint64_t) dim_ / 32, qrow = (uint64_t) (dim_ / 32 * kIq4nlBlock);
     const uint64_t mrow = (uint64_t) (dim_ / 32 * kMxfp8Block), krow = (uint64_t) (dim_ / 256 * kQ5KBlock);
-    auto row_of = [&](int ty) { return ty == kMxfp8 ? mrow : ty == kQ5K ? krow : qrow; };
+    const uint64_t q6row = (uint64_t) (dim_ / 256 * kQ6KBlock), q8row = (uint64_t) (dim_ / 32 * kQ80Block);
+    auto row_of = [&](int ty) { return ty == kMxfp8 ? mrow : ty == kQ5K ? krow : ty == kQ6K ? q6row : ty == kQ80 ? q8row : qrow; };
     std::vector<std::pair<std::string, uint64_t>> loc;   // per Engram slot: (the shard file, the table's offset)
     int qt = -1;
     try {
@@ -441,11 +558,15 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
         if (const TensorInfo * t = m.find("per_layer_token_embd.weight", &si)) {
             uint64_t total = 0;
             for (int64_t r : g_->engram_rows) total += (uint64_t) r;
+            const bool q68 = ((int) t->type == kQ6K && dim_ % 256 == 0) || ((int) t->type == kQ80 && dim_ % 32 == 0);
             const bool q5k_ok = t->type == (uint32_t) kQ5K && dim_ % 256 == 0;   // whole Q5_K blocks a row
-            if ((t->type != (uint32_t) kIq4nl && t->type != (uint32_t) kMxfp8 && !q5k_ok) || t->shape.size() != 2 ||
+            const bool q68_ok = q68 && engram_q6q8();
+            if ((t->type != (uint32_t) kIq4nl && t->type != (uint32_t) kMxfp8 && !q5k_ok && !q68_ok) || t->shape.size() != 2 ||
                 t->shape[0] != (uint64_t) dim_ || t->shape[1] != total) {
                 err = "engram: per_layer_token_embd.weight in " + path + " is not IQ4_NL / MXFP8 / Q5_K [" + std::to_string(dim_) + ", " +
                       std::to_string(total) + "]";
+                if (q68 && !q68_ok) err += std::string(" but ") + ((int) t->type == kQ6K ? "Q6_K" : "Q8_0") +
+                                           " (read with STRATA_ENGRAM_Q6Q8=1; not measured yet)";
                 return false;
             }
             // type 43 is also mainline ggml's F8_E4M3 (one byte a value, no block scale): told apart by the room it has
@@ -503,21 +624,24 @@ bool Ds41Engram::open_gguf(const std::string & path, std::string & err) {
             if (fd < 0) { err = "engram: cannot open " + fp; return false; }
             ds41_sys::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
             (k ? t.fd_s : t.fd_w) = fd;
+            (k ? t.path_s : t.path_w) = fp;
             (k ? t.rm_s : t.rm_w) = raw_map(fp, fd);
-            if (engram_direct_gguf())   // a GGUF's tables: buffered unless =2 (see engram_direct_gguf)
+            if (engram_direct_gguf() || (early_ && ds41_p3_unmap()))   // a GGUF's tables: buffered unless =2 (see
+                // engram_direct_gguf), or STRATA_ENGRAM_EARLY and no shard stays mapped
                 (k ? t.dfd_s : t.dfd_w) = ds41_sys::open(fp.c_str(), O_RDONLY | O_DIRECT);
         }
         tables_.push_back(t);
     }
     if (qt >= 0)
-        std::fprintf(stderr, "engram: %zu %s tables from %s (%lld bytes a row)\n", tables_.size(),
-                     qt == kMxfp8 ? "MXFP8" : qt == kQ5K ? "Q5_K" : "IQ4_NL",
-                     loc[0].first.c_str(), (long long) wrow_);
+        std::fprintf(stderr, "engram: %zu %s tables from %s (%lld bytes a row%s)\n", tables_.size(),
+                     qt == kMxfp8 ? "MXFP8" : qt == kQ5K ? "Q5_K" : qt == kQ6K ? "Q6_K" : qt == kQ80 ? "Q8_0" : "IQ4_NL",
+                     loc[0].first.c_str(), (long long) wrow_, qt == kQ6K || qt == kQ80 ? "; STRATA_ENGRAM_Q6Q8=1" : "");
     return true;
 }
 
 bool Ds41Engram::open(const Ds41Geometry & g, const std::vector<std::string> & dirs, int threads, std::string & err) {
     setup_hash(g);
+    early_ = early_env();
     const int64_t nel = (int64_t) g.engram_layers.size();
     qtype_ = -1;   // DeepSeek's FP8 rows unless open_gguf finds IQ4_NL tables
     wrow_ = dim_;
@@ -562,6 +686,7 @@ bool Ds41Engram::open(const Ds41Geometry & g, const std::vector<std::string> & d
             ds41_sys::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
             (k ? t.fd_s : t.fd_w) = fd;
             (k ? t.off_s : t.off_w) = off;
+            (k ? t.path_s : t.path_w) = path;
             (k ? t.rm_s : t.rm_w) = raw_map(path, fd);
             if (engram_direct())   // STRATA_ENGRAM_DIRECT: a second, unbuffered handle for the row reads (-1: buffered)
                 (k ? t.dfd_s : t.dfd_w) = ds41_sys::open(path.c_str(), O_RDONLY | O_DIRECT);
@@ -586,6 +711,7 @@ bool Ds41Engram::open(const Ds41Geometry & g, const std::vector<std::string> & d
         if (!hp.empty() && hp != "0" && !load_hot(hp, herr))
             std::fprintf(stderr, "engram: hot set %s SKIPPED: %s\n", hp.c_str(), herr.c_str());
     }
+    if (early_) close_buffered();
     return true;
 }
 
@@ -631,6 +757,7 @@ void Ds41Engram::hash(int64_t pos, int e, int64_t * out) const {
 }
 
 bool Ds41Engram::rows_reference(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err) {
+    if (!open_buffered()) { err = "engram: cannot open the tables"; return false; }
     const int64_t nel = (int64_t) tables_.size();
     out.resize((size_t) nel);
     std::vector<int64_t> ids((size_t) (nel * n * cols_));
@@ -731,7 +858,8 @@ void Ds41Engram::drop_cache() {
 }
 
 std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err,
-                                                     int blk) {
+                                                     int blk, const std::vector<int64_t> * at) {
+    auto pos_of = [&](int64_t t) { return at ? (*at)[(size_t) t] : pos0 + t; };
     const int64_t nel = (int64_t) tables_.size();
     if (nel == 0) { err = "engram: no tables"; return nullptr; }
     if (n <= 0) { err = "engram: empty batch"; return nullptr; }
@@ -750,19 +878,16 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
     }
 
     std::vector<int64_t> ids((size_t) (nel * m));
-    for (int64_t e = 0; e < nel; ++e)
-        for (int64_t t = 0; t < n; ++t) hash(pos0 + t, (int) e, &ids[(size_t) ((e * n + t) * cols)]);
+    if (!early_ || nb == 1)
+        for (int64_t e = 0; e < nel; ++e)
+            for (int64_t t = 0; t < n; ++t) hash(pos_of(t), (int) e, &ids[(size_t) ((e * n + t) * cols)]);
 
     out.resize((size_t) nel);
     b->uniq.resize((size_t) nseg); b->packed.resize((size_t) nseg); b->run_begin.resize((size_t) nseg);
-    std::vector<size_t> g_begin((size_t) nseg + 1, 0), h_begin((size_t) nseg + 1, 0);   // per segment: its groups / hits
-    for (int64_t e = 0; e < nel; ++e)
-      for (int64_t bi = 0; bi < nb; ++bi) {
+    // one segment: its ids sorted, the unique rows and each one's slots
+    auto sort_seg = [&](int64_t e, int64_t bi) {
         const int64_t s = e * nb + bi;
-        g_begin[(size_t) s] = b->groups.size();
-        h_begin[(size_t) s] = b->hits.size();
         const Table & T = tables_[(size_t) e];
-        if (bi == 0) out[(size_t) e].assign((size_t) (m * dim), 0.0f);   // reuses the caller's capacity - no per-pass allocation
         const int64_t i0 = nb > 1 ? bi * blk * cols : 0, i1 = nb > 1 ? std::min<int64_t>(n, (bi + 1) * blk) * cols : m;
         const int64_t ms = i1 - i0;   // the segment's slots: [i0, i1) of the table's m
         // pack (row_id << 32 | slot) so the sort is a plain integer sort - no comparator, no indirection
@@ -780,6 +905,41 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
             if (rb.empty() || uq.back() != r) { uq.push_back(r); rb.push_back((uint32_t) p); }
         }
         rb.push_back((uint32_t) ms);
+    };
+    // STRATA_ENGRAM_EARLY: a blocked batch's hashes, sorts and cache lookups on a few threads, segment by segment; the walk
+    // below then only queues.  cached: [segment][unique row] the row's bytes in the row cache, or null.  (The two tables' rows
+    // are cleared at the same time.)
+    std::vector<std::vector<const uint8_t *>> cached;
+    if (early_ && nb > 1) {
+        cached.resize((size_t) nseg);
+        on_threads(nel + nseg, [&](int64_t i) {
+            if (i < nel) { out[(size_t) i].assign((size_t) (m * dim), 0.0f); return; }
+            const int64_t s = i - nel, e = s / nb, bi = s % nb;
+            for (int64_t t = bi * blk; t < std::min<int64_t>(n, (bi + 1) * blk); ++t) hash(pos_of(t), (int) e, &ids[(size_t) ((e * n + t) * cols)]);
+            sort_seg(e, bi);
+            const auto & uq = b->uniq[(size_t) s];
+            auto & ca = cached[(size_t) s];
+            ca.assign(uq.size(), nullptr);
+            if (!cache_cap_) return;
+            std::shared_lock<std::shared_mutex> lk(cache_mu_);
+            for (size_t k = 0; k < uq.size(); ++k) {
+                auto it = cache_idx_.find(((uint64_t) e << 32) | uq[k]);
+                if (it != cache_idx_.end()) ca[k] = &cache_pool_[(size_t) it->second * (size_t) (wb + srsz)];
+            }
+        });
+    }
+    std::vector<size_t> g_begin((size_t) nseg + 1, 0), h_begin((size_t) nseg + 1, 0);   // per segment: its groups / hits
+    for (int64_t e = 0; e < nel; ++e)
+      for (int64_t bi = 0; bi < nb; ++bi) {
+        const int64_t s = e * nb + bi;
+        g_begin[(size_t) s] = b->groups.size();
+        h_begin[(size_t) s] = b->hits.size();
+        const Table & T = tables_[(size_t) e];
+        if (cached.empty()) {
+            if (bi == 0) out[(size_t) e].assign((size_t) (m * dim), 0.0f);   // reuses the caller's capacity - no per-pass allocation
+            sort_seg(e, bi);
+        }
+        const auto & uq = b->uniq[(size_t) s];
         const size_t u = uq.size();
         const uint64_t bw = T.off_w, bs = T.off_s;
         // In-RAM rows (hot set first, then the row cache) are dequantized into their slots now and never read; the
@@ -800,8 +960,16 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
                 if (h < hend && hk[h] == key) { ++hot_hits_; emit(k, &hot_pool_[h * (size_t) (wb + srsz)]); }
             }
         }
-        if (cache_cap_) {
-            std::lock_guard<std::mutex> lk(cache_mu_);   // a previous batch's reads may still be filling the cache
+        if (cache_cap_ && !cached.empty()) {   // looked up above
+            for (size_t k = 0; k < u; ++k) {
+                if (hit[k] || (uint64_t) uq[k] >= (uint64_t) T.rows) continue;
+                const uint8_t * w = cached[(size_t) s][k];
+                if (!w) { ++cache_miss_; continue; }
+                ++cache_hits_;
+                emit(k, w);
+            }
+        } else if (cache_cap_) {
+            std::shared_lock<std::shared_mutex> lk(cache_mu_);   // a previous batch's reads may still be filling the cache
             for (size_t k = 0; k < u; ++k) {
                 if (hit[k] || (uint64_t) uq[k] >= (uint64_t) T.rows) continue;
                 auto it = cache_idx_.find(((uint64_t) e << 32) | uq[k]);
@@ -857,6 +1025,19 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
         t->fn = [this, bp, dim, wb, srsz](int64_t a, int64_t c) {
             uint8_t bw[4096 + 512], bs[1024];
             auto & outv = *bp->out;
+            // STRATA_ENGRAM_EARLY: the rows read here go into the row cache together at the end, under one lock
+            std::vector<uint64_t> fk;
+            std::vector<uint8_t> fw;
+            const size_t rowb = (size_t) (wb + srsz);
+            auto keep_rows = [&] {
+                if (fk.empty()) return;
+                std::lock_guard<std::shared_mutex> lk(cache_mu_);
+                for (size_t i = 0; i < fk.size() && cache_used_ < cache_cap_; ++i)
+                    if (cache_idx_.emplace(fk[i], (uint32_t) cache_used_).second)
+                        std::memcpy(&cache_pool_[cache_used_++ * rowb], &fw[i * rowb], rowb);
+                fk.clear();
+                fw.clear();
+            };
             for (int64_t it = a; it < c; ++it) {
                 const int64_t g = bp->items[(size_t) it];
                 if (g < 0) {                         // a chunk of in-RAM rows: dequantize into the first slot, copy to the rest
@@ -879,9 +1060,14 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
                 const ReadGroup & G = bp->groups[(size_t) g];
                 if (bp->cancelled.load(std::memory_order_relaxed)) { bp->one_done((int) G.e, G.s); continue; }
                 const Table & T = tables_[(size_t) G.e];
-                if (G.len_w > sizeof bw || G.len_s > sizeof bs ||
-                    tread(T.fd_w, T.rm_w, bw, G.len_w, G.off_w, T.dfd_w) != (ssize_t) G.len_w ||
-                    (G.len_s && tread(T.fd_s, T.rm_s, bs, G.len_s, G.off_s, T.dfd_s) != (ssize_t) G.len_s)) { bp->bad.fetch_add(1); bp->one_done((int) G.e, G.s); continue; }
+                const bool timed = early_ && T.dfd_w >= 0 && !direct_off_.load();
+                const int dw = early_ && !timed ? -1 : T.dfd_w, ds = early_ && !timed ? -1 : T.dfd_s;
+                const auto tr = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+                const bool got = G.len_w <= sizeof bw && G.len_s <= sizeof bs &&
+                                 tread(dw >= 0 ? -1 : T.fd_w, T.rm_w, bw, G.len_w, G.off_w, dw) == (ssize_t) G.len_w &&
+                                 (!G.len_s || tread(ds >= 0 ? -1 : T.fd_s, T.rm_s, bs, G.len_s, G.off_s, ds) == (ssize_t) G.len_s);
+                if (timed) direct_took(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tr).count());
+                if (!got) { bp->bad.fetch_add(1); bp->one_done((int) G.e, G.s); continue; }
                 bp->bytes.fetch_add((uint64_t) G.len_w + G.len_s);
                 const auto & uq = bp->uniq[(size_t) G.s];
                 const auto & pk = bp->packed[(size_t) G.s];
@@ -893,8 +1079,12 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
                     const uint32_t row = uq[uu];
                     const uint8_t * w = bw + (uint64_t) (row - r0) * T.wst;
                     const uint8_t * s = T.packed ? w + wb : srsz ? bs + (uint64_t) (row - r0) * T.sst : nullptr;
-                    if (cache_cap_ && cache_used_ < cache_cap_) {   // keep the raw row (fill-until-full)
-                        std::lock_guard<std::mutex> lk(cache_mu_);
+                    if (early_ && cache_cap_ && cache_used_ < cache_cap_) {
+                        fk.push_back(((uint64_t) G.e << 32) | row);
+                        fw.insert(fw.end(), w, w + wb);
+                        if (srsz) fw.insert(fw.end(), s, s + srsz);
+                    } else if (cache_cap_ && cache_used_ < cache_cap_) {   // keep the raw row (fill-until-full)
+                        std::lock_guard<std::shared_mutex> lk(cache_mu_);
                         if (cache_used_ < cache_cap_ && cache_idx_.emplace(((uint64_t) G.e << 32) | row, (uint32_t) cache_used_).second) {
                             uint8_t * d = &cache_pool_[cache_used_ * (size_t) (wb + srsz)];
                             std::memcpy(d, w, (size_t) wb);
@@ -910,6 +1100,7 @@ std::shared_ptr<Ds41Engram::Batch> Ds41Engram::start(int64_t pos0, int n, std::v
                 }
                 bp->one_done((int) G.e, G.s);
             }
+            keep_rows();
         };
         b->read_task = t;
         if (nthreads_ <= 0 || t->n < 4) {            // tiny batch: run on the caller, no queue round-trip.  (Was n <= 2 *

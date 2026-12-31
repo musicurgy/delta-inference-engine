@@ -39,7 +39,7 @@ def joined(evs, kind):
 
 class Parser(unittest.TestCase):
     def test_a_declared_call_in_the_reasoning_is_a_call(self):
-        text = "before\n" + CALL + "\n</think>\n\nanswer"      # at a line start, nothing but whitespace after it (#1058)
+        text = "before\n" + CALL + "\n</think>\n\n"            # at a line start, nothing but whitespace after it (#1058)
         for width in (1, 2, 7, 100_000):
             with self.subTest(width=width):
                 evs = run(text, width)
@@ -47,8 +47,12 @@ class Parser(unittest.TestCase):
                 self.assertEqual([(c.name, c.arguments) for c in calls],
                                  [("read_file", {"limit": 120, "path": "file.txt"})])
                 self.assertEqual(joined(evs, "reasoning"), "before\n")
-                self.assertEqual(joined(evs, "content"), "answer")
+                self.assertEqual(joined(evs, "content"), "")
                 self.assertFalse([e for e in evs if e.kind in ("tool_start", "tool_args")])   # never streamed
+                evs = run(text + "answer", width)            # an answer after it: the thinking only discussed the call
+                self.assertFalse([e for e in evs if e.kind.startswith("tool")])
+                self.assertEqual(joined(evs, "reasoning"), text[:text.index("</think>")])
+                self.assertEqual(joined(evs, "content"), "answer")
 
     def test_an_undeclared_name_stays_reasoning(self):
         text = "see " + OTHER + " done</think>\n\nanswer"
@@ -157,12 +161,13 @@ class OverHttp(unittest.TestCase):
         helper = UnfinishedToolCall("test_parser")
         helper.PROPS = {"path": {"type": "string"}}
         script = "Let me look.\n<tool_call>\n<function=write>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n" \
-                 "</tool_call>\n</think>\n\ndone"
+                 "</tool_call>\n</think>\n\n"
+        self.assertEqual(helper.answers(script + "done")["openai", False], ("stop", []))    # an answer: not run
         a = helper.answers(script)
         self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]),
                          ("tool_calls", [{"path": "file.txt"}]))
         self.assertEqual(a["anthropic", False], ("tool_use", [{"path": "file.txt"}]))
-        # the order of the Anthropic stream's blocks: thinking, the call, the answer
+        # the order of the Anthropic stream's blocks: thinking, the call
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
@@ -176,7 +181,7 @@ class OverHttp(unittest.TestCase):
                 raw = r.read().decode()
             evs = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
             order = [e["content_block"]["type"] for e in evs if e["type"] == "content_block_start"]
-            self.assertEqual(order, ["thinking", "tool_use", "text"])
+            self.assertEqual(order, ["thinking", "tool_use"])
             tool = [e["delta"]["partial_json"] for e in evs if e["type"] == "content_block_delta"
                     and e["delta"]["type"] == "input_json_delta"]
             self.assertEqual(json.loads("".join(tool)), {"path": "file.txt"})

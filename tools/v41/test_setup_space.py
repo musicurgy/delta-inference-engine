@@ -82,6 +82,45 @@ class DrafterPlan(unittest.TestCase):
         with open(p, "rb") as f:
             self.assertEqual(int.from_bytes(f.read(4), "little"), 9)   # 3 blocks x w1 / w2 / w3
 
+    def test_the_space_check_runs(self):
+        """main() itself, with the three choice files read (model, pictures, voice): a picked model needs no main model"""
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(S, "ROOT", d):
+            m = os.path.join(d, "models")
+            os.makedirs(os.path.join(m, "custom"))
+            for f, text in (("model-choice.txt", "custom/Gr\u00f6\u00dfe.gguf"), ("vision-choice.txt", "off"), ("voice-choice.txt", "off")):
+                with open(os.path.join(d, f), "w", encoding="utf-8") as fo:
+                    fo.write(text + "\n")
+            env = {k: v for k, v in os.environ.items() if k not in ("DS41_VISION", "DS41_VOICE")}
+            with mock.patch.dict(os.environ, {**env, "DS41_NO_DRAFTER": "1"}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(S.picked_model(m))                       # named, not there
+                open(os.path.join(m, "custom", "Gr\u00f6\u00dfe.gguf"), "wb").close()
+                self.assertTrue(S.picked_model(m))
+                with mock.patch.object(S.sys, "argv", ["setup_space.py", m]):
+                    self.assertEqual(S.main(), 0)
+                for there, rc in ((m, 0), (os.path.join(d, "other"), 1)):
+                    with mock.patch.object(S.sys, "argv", ["setup_space.py", "--picked", there]):
+                        self.assertEqual(S.main(), rc)
+
+    def test_a_cut_off_download_is_not_counted_as_done(self):
+        """the downloader never goes on with an .incomplete file, so the whole model still has to fit beside it"""
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(S, "ROOT", d), mock.patch.object(S, "Q2_NAME", "q2.gguf"), \
+                mock.patch.object(S, "Q2", 1000.0), mock.patch.object(S, "MARGIN", 0.0), \
+                mock.patch.dict(os.environ, {"DS41_NO_DRAFTER": "1", "DS41_VISION": "off", "DS41_VOICE": "off", "DS41_SKIP_SPACE_CHECK": ""}):
+            left = os.path.join(d, ".cache", "huggingface", "download")
+            os.makedirs(left)
+            with open(os.path.join(left, "q2.gguf.0a1b2c3d.incomplete"), "wb") as f:
+                f.write(bytes(600))
+            for free, rc in ((500, 1), (1000, 0)):
+                with mock.patch.object(S.shutil, "disk_usage", return_value=mock.Mock(free=free)), \
+                        mock.patch.object(S.sys, "argv", ["setup_space.py", d]), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(S.main(), rc)
+
 
 if __name__ == "__main__":
     unittest.main()

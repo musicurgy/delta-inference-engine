@@ -359,6 +359,18 @@ class RawControlCharsInArguments(unittest.TestCase):
         events += p.finish()
         return [e.call.arguments for e in events if e.kind == "tool_call"]
 
+    def test_a_number_json_cannot_hold_stays_text(self):
+        """SGLang #59012: 1e999 decoded to Infinity, which json.dumps writes as invalid JSON."""
+        from serve.frontend import OutputParser
+        for value in ("1e999", "NaN", '[1, {"a": -Infinity}]'):
+            raw = f"<tool_call>\n<function=edit>\n<parameter=opts>\n{value}\n</parameter>\n</function>\n</tool_call>"
+            for st in (False, True):
+                with self.subTest(value=value, stream_tools=st):
+                    self.assertEqual(self.run_parser(raw, 5, st), [{"opts": value}])
+            p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True)
+            sent = "".join(e.text for e in p.feed(raw) if e.kind == "tool_args")
+            self.assertEqual(json.loads(sent), {"opts": value})
+
     def test_raw_newline_and_tab(self):
         raw = ('<tool_call>\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n<parameter=edits>\n'
                '[{"old": "x = 1\n", "new": "x = 2\tdone"}]\n</parameter>\n<parameter=opts>\n{"note": "a\nb"}\n'

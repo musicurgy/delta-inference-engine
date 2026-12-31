@@ -1,5 +1,9 @@
 # Several requests at once (batch slots)
 
+> **Reading this in Delta:** this page describes upstream Strata's engine. Delta's DeepSeek engine has no batch slots: it
+> writes one answer at a time, and several requests [take turns](DETAILS.md#several-users-at-once). `"parallel"` in
+> `ds41-windows.json` is ignored, with a line in the server window.
+
 By default Strata serves **one request at a time**: the others wait in the server's queue. With `"parallel": N`
 (the engine's `--batch N`, also spelled `--slots N`) the engine keeps up to N conversations open and decodes them
 **together**: every verify window then carries one token of each conversation, so the dense weights, the shared

@@ -179,7 +179,7 @@ class QwenPrompt(unittest.TestCase):
         on, log = self.prompt(self.svc(), req)
         off, _ = self.prompt(self.svc(0), req)
         self.assertEqual(req, before)                                    # the client's conversation is not changed
-        self.assertIn("[strata] loop guard: bash repeated 4 times", log)
+        self.assertIn("[strata] loop guard: a tool call repeated 4 times", log)
         self.assertEqual(log.count("loop guard"), 1)
         note = LG.note("bash", 4)
         self.assertIn(note, on)
@@ -215,8 +215,8 @@ class QwenPrompt(unittest.TestCase):
                     with self.subTest(api=api):
                         self.assertIn("[Note from the server, not the user", tok.decode(eng.last_prompt))
             log = out.getvalue()
-            self.assertIn("[strata] loop guard: bash repeated 5 times", log)
-            self.assertIn("[strata] loop guard: bash repeated 4 times", log)
+            self.assertIn("[strata] loop guard: a tool call repeated 5 times", log)
+            self.assertIn("[strata] loop guard: a tool call repeated 4 times", log)
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -393,7 +393,7 @@ class Windowed(unittest.TestCase):
         note = LG.window_note("read", 3)
         head = off[:off.rindex("<|im_start|>assistant")]
         self.assertEqual(on[len(head):], "<|im_start|>user\n" + note + "<|im_end|>\n" + off[len(head):])
-        self.assertIn("[strata] loop guard: read made 3 times in the last 12 calls", log)
+        self.assertIn("[strata] loop guard: a tool call made 3 times in the last 12 calls", log)
         svc = q.svc()
         svc.loop_guard_window = 0
         self.assertEqual(q.prompt(svc, req)[0], off)

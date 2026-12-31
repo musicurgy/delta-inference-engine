@@ -79,6 +79,9 @@ void swiglu(const float*, float*, int64_t, int64_t, bool, void*) {}
 void swiglu_scaled(const float*, float*, int64_t, int64_t, const int32_t*, int, const float*, int64_t, void*) {}
 void down_row_scales(float*, const int32_t*, int, const float*, int64_t, void*) {}
 void iota(int32_t*, int64_t, void*) {}
+int q8_layout(int) { return -1; }
+void gather_q8(const void*, int64_t, const int32_t*, void*, int64_t, int64_t, void*) {}
+void swiglu_quantize(const float*, void*, int, int64_t, int64_t, float, void*) {}
 }  // namespace strata::prefill::mmq
 #endif
 #ifndef STRATA_PREFILL_FUSED

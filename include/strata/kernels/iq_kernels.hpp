@@ -82,8 +82,20 @@ void weighted_rows_sum(const float* parts, const float* w, int K, int64_t H, int
 /// One decode token's top-k mix on the card: out[i] = sum_k w[k] * parts[k * H + i] in double, k in order (== the
 /// tier's host loop bit for bit); w[k] == 0 skips row k.
 void decode_rows_sum(const float* parts, const float* w, int K, int64_t H, float* out, void* stream);
+/// decode_rows_sum for all T tokens of a pass in one launch (STRATA_SUM_ONE): out[t] = the same sum over rows t*K .. t*K+K-1,
+/// bit for bit.  Row j is read from host_parts (pinned host memory, the same layout) where on_host[j] is set, else from
+/// parts.  w and on_host are host arrays of T*K, copied at the call.  T*K <= kRowsSumMax.
+constexpr int kRowsSumMax = 128;
+void decode_rows_sum_pass(const float* parts, const float* host_parts, const float* w, const uint8_t* on_host, int T, int K,
+                          int64_t H, float* out, void* stream);
 /// The same, added to what out already holds (STRATA_DEFER: the previous layer's deferred experts of one token).
 void decode_rows_add(const float* parts, const float* w, int K, int64_t H, float* out, void* stream);
+/// STRATA_LATE: the layer before's late experts into this layer's streams, hap[t][h] += (sum_s comb[t][s][h] post[t][s]) *
+/// (sum of w[j] * parts[j] over the rows j with tok[j] == t), t < T, h < HC, for hap [T][HC][H], post [T][HC], comb [T][HC][HC].
+/// parts may be pinned host memory; w and tok are host arrays of n <= kLateRowsMax, copied at the call.
+constexpr int kLateRowsMax = 32;
+void late_rows_add(const float* parts, const float* w, const int* tok, int n, int T, int HC, int64_t H, const float* post,
+                   const float* comb, float* hap, void* stream);
 
 /// A770 port (STRATA_PF_XMX=2): up to kXmxGroupMax experts' products in one XMX launch, the weights decoded from the
 /// quantized rows into local memory.  Expert i: Y_i[cnt[i]][N] = X_i . W_i^T (X FP16, Y FP32, rows back to back).
@@ -134,8 +146,20 @@ void native_expert_lora_down(const NativeExpertLora& lora, const int32_t* ent_ex
 void native_grouped_set_v1(bool v1);
 
 /// The bench only: the AMD kernel layout (STRATA_EXP_MODE values; -1 = the environment's) and the phase
-/// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
+/// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up alone; mode 8 fuses phase 1's steps for the types it
+/// covers, so its phase 3 is phase 1 there).
 void native_expert_set_mode(int mode, int phase);
+/// The bench only: STRATA_DOWN72 (four down rows per warp at n_ff 2304; off by default): 1 on, 0 off, -1 = the
+/// environment's.
+void native_expert_set_down72(int on);
+/// The bench only: STRATA_GU2 (two gate/up rows per warp at n_embd 5120; CUDA): 0 off, 1 or 2 = the variant, -1 = the
+/// environment's.  native_gu2_covers: whether its kernel takes this layout.
+void native_expert_set_gu2(int variant);
+bool native_gu2_covers(const NativeExpertLayout& L);
+/// The bench only: how often STRATA_GU2's kernel was launched, so a comparison knows that it ran.
+long long native_gu2_launches();
+/// The bench only: whether STRATA_DOWN72's kernel takes this down type and n_ff (false too under STRATA_OLD_IQ_MMVQ=1).
+bool native_expert_down72_covers(int d_type, int64_t n_ff);
 /// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
 /// true selects the older kernels that decode it again per column (STRATA_OLD_IQ_MMVQ=1 at startup).  Both give
 /// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.

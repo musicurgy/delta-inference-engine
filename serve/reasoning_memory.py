@@ -93,13 +93,13 @@ class ReasoningMemory:
         self.model = model_key
         return had
 
-    def restore(self, messages) -> tuple[list, bytes | None, int, bool]:
+    def restore(self, messages, owner=None) -> tuple[list, bytes | None, int, bool]:
         """-> (messages, context, put back, missed).  `messages` with the thinking put back into the turns that lost
         it (changed turns are copies: the caller's dicts stay as they came); `context` identifies the conversation
-        so far, for remember(); `missed`: the last assistant turn came without thinking and none was found."""
+        so far, for remember(), and `owner`, the API key it belongs to (another key's thinking is never put back); `missed`: the last assistant turn came without thinking and none was found."""
         if not self.on:
             return messages, None, 0, False
-        h = hashlib.sha256()
+        h = hashlib.sha256((owner or "").encode())
         out, n, missed = None, 0, False
         with self.mu:
             for i, m in enumerate(messages):

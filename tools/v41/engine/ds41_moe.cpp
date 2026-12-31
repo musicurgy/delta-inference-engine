@@ -29,6 +29,7 @@
 #include <map>
 #include <condition_variable>
 #include <deque>
+#include <tuple>
 #include <mutex>
 #include <array>
 #include <functional>
@@ -46,6 +47,19 @@
 #include "strata/artifact/ds4_geometry.hpp"
 #include "ds41_geometry.hpp"
 #include "ds41_unmap.hpp"
+#include "ds41_prompt_lru.hpp"   // STRATA_PROMPT_SEED_VRAM=2
+#include "ds41_ahead.hpp"
+#include "ds41_freq.hpp"   // STRATA_LRU_FREQ
+#include "ds41_ra_pick.hpp"
+#include "ds41_arena_excl.hpp"   // STRATA_ARENA_EXCLUSIVE
+#include "ds41_part_copy.hpp"    // STRATA_FG_PART_DMA
+#include "ds41_read_queue.hpp"
+#include "ds41_second_drive.hpp"  // STRATA_SECOND_DRIVE
+#include "ds41_late.hpp"
+#include "ds41_split.hpp"
+#include "ds41_prompt_share.hpp"   // STRATA_CHUNK_CPU_SHARE
+#include "ds41_stage_ahead.hpp"    // STRATA_STAGE_AHEAD
+#include "ds41_tier_alloc.hpp"   // the prompt buffers: all or none, and narrower pieces when they do not fit
 
 #if defined(DS4_MOE_CUDA)
 #include "strata/core/expert_cache.hpp"
@@ -157,6 +171,33 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+// A prompt buffer on the card, made while a request runs: no room is an answer (the rows run again in narrower pieces, then
+// the request fails), not the engine's end.  Any other error is one, as in ck().  STRATA_TEST_TIER_OOM: ds41_tier_alloc.hpp.
+ds41_tier_alloc::TestFail& tier_oom_test() {
+    static ds41_tier_alloc::TestFail t = ds41_tier_alloc::TestFail::parse(std::getenv("STRATA_TEST_TIER_OOM"));
+    return t;
+}
+static bool ah_give_back();   // STRATA_STAGE_AHEAD: its region (below, with struct Gpu)
+bool try_malloc(void** p, size_t bytes, const char* what) {
+    cudaError_t e = tier_oom_test().now() ? cudaErrorMemoryAllocation : cudaMalloc(p, bytes);
+    if (e == cudaErrorMemoryAllocation && ah_give_back()) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "ds4_moe: %s: no room beside STRATA_STAGE_AHEAD's region - it is given back\n", what);
+        e = cudaMalloc(p, bytes);
+    }
+    if (e == cudaErrorMemoryAllocation && strata::core::ExpertCache::trim_parked(INT64_MAX) > 0) {   // STRATA_CACHE_PARK gives way
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "ds4_moe: %s: no room beside the parked expert cache - it is given back\n", what);
+        e = cudaMalloc(p, bytes);
+    }
+    if (e == cudaSuccess) return true;
+    *p = nullptr;
+    if (e != cudaErrorMemoryAllocation) ck(e, what);
+    (void) cudaGetLastError();
+    std::fprintf(stderr, "ds4_moe: %s: no room for %.0f MiB on the card\n", what, (double) bytes / 1048576.0);
+    return false;
+}
+
 // A device-wide sync before slots / buffers are given back: a failure there was dropped, and the release went on over a
 // faulted context until the next request's check.  Say where, then end the engine if the GPU is in a fault (as
 // ds41_end_if_gpu_fault does between requests: exit 3, no abort dump); any other error is reported only.
@@ -212,6 +253,8 @@ struct Arena {
     std::unique_ptr<strata::core::PinnedArena> owner;
     std::vector<int32_t> slot_of;   ///< (layer, expert) -> arena index, or -1
     std::vector<uint64_t> off;      ///< arena index -> byte offset (blobs differ in size per layer; used + 1 entries)
+    std::vector<uint32_t> gen;      ///< arena index -> bumped whenever its owner or bytes change (STRATA_PIN_LIVE)
+    int64_t n_scratch = 0;          ///< STRATA_PIN_LIVE: empty slots behind the `used` ones (off covers them too)
     int64_t used = 0, blob = 0, file_tier = 0;
     int64_t n_layers = 0, n_experts = 0;
     bool from_ranked = false;       ///< built from a routing profile (not just index order)
@@ -236,6 +279,11 @@ struct Arena {
         if (!pinned_only || !owner || (multi && multi_pageable)) return true;
         return (uint64_t) (p - (const uint8_t*) base) + (uint64_t) blob <= owner->registered_bytes;
     }
+    /// Whether a DMA can read arena slot `s` straight (inside the CUDA-registered prefix)
+    bool slot_pinned(int32_t s) const {
+        return owner && !owner->by_need && s >= 0 && off[(size_t) s] + (uint64_t) blob <= owner->registered_bytes;
+    }
+    void touch(int32_t s) { if (s >= 0 && (size_t) s < gen.size()) ++gen[(size_t) s]; }
     void close() {
         owner.reset();
         base = nullptr;
@@ -244,7 +292,8 @@ struct Arena {
         from_ranked = false;
         slot_of.clear();
         off.clear();
-        used = file_tier = 0;
+        gen.clear();
+        used = file_tier = n_scratch = 0;
     }
 };
 
@@ -324,7 +373,7 @@ struct SpecStash {
     int next = 0;
     std::mutex mu;
     std::condition_variable cv_job, cv_done;
-    std::deque<std::pair<int, int>> q;   // (slot, part)
+    ds41_reads::Queue q;
     std::vector<std::thread> th;
     bool stop = false;
 
@@ -344,11 +393,9 @@ struct SpecStash {
                     int32_t e;
                     {
                         std::unique_lock<std::mutex> lk(mu);
-                        cv_job.wait(lk, [&] { return stop || !q.empty(); });
-                        if (stop && q.empty()) return;
-                        si = q.front().first;
-                        part = q.front().second;
-                        q.pop_front();
+                        cv_job.wait(lk, [&] { return stop || q.ready(); });
+                        if (stop) return;   // (the queue was emptied)
+                        std::tie(si, part) = q.pop();
                         layer = slot[si].layer;
                         e = slot[si].e;
                     }
@@ -361,11 +408,15 @@ struct SpecStash {
             });
         return true;
     }
-    /// Queue a read of (layer, e) for gpu_run call `seq`; false when no slot is free (or it is already stashed).
-    bool issue(int64_t layer, int32_t e, int64_t seq, int64_t now_seq) {
+    /// Queue a read of (layer, e) for gpu_run call `seq`: 1; 0 when no slot is free (or it is already stashed).  keep: a slot
+    /// still holding this blob from an earlier call (a guess that came too early) serves this one, without a read: 2.
+    int issue(int64_t layer, int32_t e, int64_t seq, int64_t now_seq, bool keep = false) {
         std::lock_guard<std::mutex> lk(mu);
-        for (const Slot& x : slot)
-            if (x.layer == layer && x.e == e && x.seq == seq) return false;
+        for (Slot& x : slot) {
+            if (x.layer != layer || x.e != e) continue;
+            if (x.seq == seq) return 0;
+            if (keep && x.seq <= now_seq) { x.seq = seq; return 2; }   // (still being read: take() waits for it)
+        }
         for (int t = 0; t < kSlots; ++t) {
             const int si = (next + t) % kSlots;
             Slot& x = slot[si];
@@ -375,13 +426,13 @@ struct SpecStash {
             x.seq = seq;
             x.left = kParts;
             for (int p = 0; p < kParts; ++p) {
-                q.emplace_back(si, p);
+                q.q.emplace_back(si, p);
                 cv_job.notify_one();   // one reader per part (notify_all woke every reader for each part)
             }
             next = (si + 1) % kSlots;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     /// The stashed bytes of (layer, e) for call `seq` (waits for a running read), or null.
     const uint8_t* take(int64_t layer, int32_t e, int64_t seq) {
@@ -389,16 +440,61 @@ struct SpecStash {
         for (int si = 0; si < kSlots; ++si) {
             Slot& x = slot[si];
             if (x.layer != layer || x.e != e || x.seq != seq) continue;
+            if (yields()) q.want = si;
             cv_done.wait(lk, [&] { return x.left == 0; });
+            q.want = -1;
             return buf + (size_t) si * (size_t) stride;
         }
         return nullptr;
+    }
+    /// STRATA_D3_SPEC_YIELD=1: reads the model needs go before reads ahead.  Off: both share the drive, and a layer waits for a
+    /// blob behind every guess queued before it.
+    static bool yields() {
+        static const bool on = std::getenv("STRATA_D3_SPEC_YIELD") && std::getenv("STRATA_D3_SPEC_YIELD")[0] == '1';
+        return on;
+    }
+    /// STRATA_D3_SPEC_YIELD, before the call takes its blobs: it needs (layer, e).  A read ahead of it that no reader has begun
+    /// (held back while other layers read, say) is dropped and true returned: the call reads the blob itself, with all of its
+    /// readers and next to its other reads, instead of waiting for this queue's few.
+    bool give_back(int64_t layer, int32_t e, int64_t seq) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (int si = 0; si < kSlots; ++si) {
+            Slot& x = slot[si];
+            if (x.layer != layer || x.e != e || x.seq != seq) continue;
+            if (!q.give_back(si, kParts)) return false;
+            x.layer = -1;
+            x.left = 0;
+            return true;
+        }
+        return false;
+    }
+    /// Call `seq` has taken its blobs: the reads queued for it or an earlier one are for nothing, drop them (returns the blobs
+    /// given up).  reading: the call now reads others itself - no read ahead starts until resume().
+    int settle(int64_t seq, bool reading) {
+        std::lock_guard<std::mutex> lk(mu);
+        int n = 0;
+        q.drop([&](int si) { return slot[si].seq <= seq; },
+               [&](int si) {
+                   if (slot[si].layer >= 0) ++n;
+                   slot[si].layer = -1;   // its bytes are not all there: never served
+                   --slot[si].left;
+               });
+        q.hold = reading;
+        return n;
+    }
+    void resume() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!q.hold) return;
+            q.hold = false;
+        }
+        cv_job.notify_all();
     }
     ~SpecStash() {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
-            q.clear();
+            q.q.clear();
         }
         cv_job.notify_all();
         for (auto& t : th) t.join();
@@ -424,7 +520,7 @@ struct Gpu {
     std::unique_ptr<RemoteHelper> helper;   ///< STRATA_DS41_REMOTE (null = off)
     std::unique_ptr<SpecStash> spec;   ///< spec_read's stash (opened on first use)
     std::unique_ptr<ReadPool> rpool;   ///< D3's file-tier readers (persistent; created on first use)
-    /// STRATA_FG_PART_DMA: per (read blob, part) 1 once the part is home, then per read blob the parts home so far
+    /// STRATA_FG_PART_DMA: per (read blob, part) 1 once the part is home, then per read blob the parts home so far, then all of them
     std::unique_ptr<std::atomic<int>[]> fg_pd;
     size_t fg_pd_n = 0;
     /// STRATA_WAVE_MERGE: the merged prompt reader's aligned bounces (one per reader thread, wm_bytes each, kept)
@@ -438,13 +534,17 @@ struct Gpu {
     void *d_meta = nullptr;            ///< run(): grouped-launch metadata (device side of h_meta)
     uint8_t* h_meta = nullptr;         ///< pinned staging for it
     uint8_t* h_fstage = nullptr;       ///< run(): file-tier misses read here (pinned), then DMA'd (kMaxFg blobs)
-    bool h_fstage_pg = false;          ///< h_fstage is pageable (the pinned allocation was refused: fstage_ensure)
+    int fs_slots = 0;                  ///< the blobs it holds: kMaxFg, fewer when RAM was short (fstage_slots), 0 = not made
+    double fs_retry = 0;               ///< there was no RAM for one blob: not tried again before this time (ms)
+    bool h_fstage_pg = false;          ///< h_fstage is pageable (the pinned allocation was refused: fstage_slots)
     void *d_x = nullptr, *d_xq = nullptr, *d_parts = nullptr, *d_grp_ptr = nullptr, *d_grp_start = nullptr,
          *d_ngroups = nullptr, *d_ent_dst = nullptr, *d_ent_tok = nullptr, *d_scratch = nullptr, *d_stage = nullptr;
     cudaEvent_t ev[4] = {};
     void* d_pf = nullptr;         ///< kMaxPf staging slots, one expert blob each
     cudaStream_t s_pf = nullptr;  ///< the prefetch stream (never the main one: the DMAs run under the dense work)
     cudaEvent_t ev_pf = nullptr;
+    cudaEvent_t sp_ev[8] = {};    ///< STRATA_SPLIT_LIVE: start / end of a guessed expert's copy, four in flight
+    double sp_mb[4] = {};         ///< ... its size (0 = free)
     void* d_pf_next = nullptr;    ///< STRATA_D3_PF_EARLY: the NEXT layer's staging (prefetch_next), swapped with d_pf
     cudaEvent_t ev_pf_next = nullptr;   ///< when that layer begins (take_early); allocated on first use
     cudaEvent_t ev_sum = nullptr;   ///< STRATA_SUM_NOSYNC: the routed sum is in out_dev (the caller's stream waits on it)
@@ -502,6 +602,7 @@ struct Gpu {
     /// experts go through two device halves of `c_half` bytes (copy stream `s_cp` fills one while `s` computes
     /// the other); file-tier blobs are read into the matching pinned bounce half first.
     int64_t c_tok = 0, c_half = 0;
+    int64_t c_bcap = 0;           ///< bytes the pinned bounce halves really have (c_bhalf is what the prompt uses of them)
     int64_t c_bhalf = 0;          ///< bytes of one pinned bounce half (file-tier reads); c_half may be larger (prestage)
     /// The cudaMallocHost'd landing pads (c_hparts, c_bounce) cost 3.4 s of cudaMallocHost per prompt (nsys) and are
     /// kept across prompts: `c_pin_tok` is the token capacity they hold, and release_chunk leaves them alone.  The
@@ -514,6 +615,41 @@ struct Gpu {
     int c_pre_layer = -1, c_pre_half = -1;
     int64_t c_pre_sl = 0;
     std::vector<int32_t> c_pre_e;
+    /// STRATA_PRESTAGE_NEXT (see chunk_nx_issue): the next routed layer's predicted first batch, DMA'd into
+    /// c_stage[nx_half] while that layer's dense half runs.  nx_e[i] / nx_src[i]: the expert (and the arena address it
+    /// was copied from) sitting in slot i at stride nx_sl, -1 / null = slot i not staged.  Valid for (nx_layer, nx_ci)
+    /// only; consumed or dropped by the next run_chunk pass that streams anything.
+    int nx_layer = -1, nx_ci = -1, nx_half = 0;
+    int64_t nx_sl = 0, nx_bl = 0;
+    std::vector<int32_t> nx_e;
+    std::vector<const uint8_t*> nx_src;
+    /// nx_from: the layer whose last pass staged the record.  nx_off: a later call of that SAME layer found the record
+    /// (the layer is run in pieces - STRATA_CHUNK_BUDGET_GB / classic piece mode / chunk_split - so every piece but
+    /// the last would stage for nothing): staging is off for the rest of the prompt (release_chunk clears it).
+    int64_t nx_from = -1;
+    bool nx_off = false;
+    int nx_rows = INT32_MAX;        ///< chunk_next_rows: the rows the next layer runs (INT32_MAX = as many as this call)
+    int ps_rows = INT32_MAX;        ///< prestage_next_rows: the rows whose experts it runs, for the layer prestage
+    int64_t nx_tick = 0;            ///< im.tick when it was staged: another tick = an arena_adapt call ran since, not used
+    cudaEvent_t nx_before = nullptr; ///< on s_cp ahead of the staging copies ("bounce free" waits on this, not on them)
+    /// this prompt's counts for the line release_chunk prints: layers, staged, used (in place + moved), moved, wasted, MB
+    struct { int64_t calls = 0, layers = 0, staged = 0, used = 0, moved = 0, wasted = 0, mb = 0; } nx_n;
+    /// MIMO_CHUNK_PROF only: nx_done = recorded on s_cp after the staging copies; nx_pend = (compute reaches batch 0,
+    /// staging done) pairs harvested after the next final sync (the stall = their positive gap)
+    cudaEvent_t nx_done = nullptr;
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>> nx_pend;
+    /// STRATA_STAGE_AHEAD (see Ds41MoeTier::stage_ahead_begin): the plan for the next layer, the extra region, this prompt's counts
+    struct Ahead {
+        stage_ahead::Plan plan;
+        int64_t sl = 0, bl = 0, ci = -1, tick = 0;
+        int spans = 0;              ///< attention graphs still to come before the layer's routing is home
+        void* buf = nullptr;        ///< the region; one card has one at a time (g_ah_gp)
+        size_t cap = 0;
+        bool asked = false;         ///< this batch has made it, or could not
+        bool lost = false;          ///< it had to go for another buffer
+        struct { int64_t layers = 0, sent = 0, used = 0, placed = 0, unused = 0, unsent = 0, late = 0, bytes = 0, used_bytes = 0; } n;
+        size_t cap_max = 0, low = 0;   ///< for the log line: the region, and what was free beside it at a batch's end (0 = not read)
+    } ah;
     /// Layer prestage (any geometry, per-expert formats too): while the caller runs layer `p_layer`'s dense half, its
     /// arena experts (not VRAM-resident) are DMA'd on s_cp into one device region `p_buf` (each at its own offset, its
     /// class's blob size); run_chunk launches them from there and streams only the rest.  STRATA_PRESTAGE_GIB (default
@@ -528,6 +664,8 @@ struct Gpu {
     bool p_off = false, p_used_rec = false;
     std::vector<unsigned long long> p_ptr;
     cudaEvent_t p_copied = nullptr, p_used = nullptr;
+    ds41_tier_alloc::CardRows c_cpu;   ///< STRATA_CHUNK_CPU: this card's copy of the pool's rows (g_ccpu.h / hj)
+    cudaStream_t s_xr = nullptr;       ///< STRATA_CHUNK_XROWS: the pool's input rows, card to RAM (made at first use)
     void *c_w = nullptr, *c_out = nullptr;   ///< run_chunk: the top-k weights and the summed rows on the card
     void *c_x = nullptr, *c_xq = nullptr, *c_parts = nullptr, *c_scratch = nullptr, *c_ptr = nullptr,
          *c_start = nullptr, *c_ng = nullptr, *c_dst = nullptr, *c_tokv = nullptr, *c_stage[2] = {};
@@ -536,16 +674,24 @@ struct Gpu {
     bool c_xq_ok = false;
     /// The token capacity c_xq / c_scratch hold (0 = none): a classic call needs c_tok, a wide one its own n.
     int64_t c_mmvq_tok = 0;
-    /// A wide call's MMVQ buffers did not fit (set by gpu_run_chunk, read by chunk_xdev_split), and the widest call
+    /// A wide call's MMVQ buffers did not fit (set by gpu_run_chunk, read by chunk_split), and the widest call
     /// that has fit since (0 = no such failure): later wide calls are cut to it.  Reset by release_chunk.
     bool c_mmvq_oom = false;
     int c_mmvq_fit = 0;
+    /// A prompt buffer that did not fit (its name; set by gpu_run_chunk before it computes anything of that pass, read by
+    /// chunk_split), and what the caller tells the user when not even one row fits.
+    const char* c_oom = nullptr;
+    std::string c_err;
     uint8_t* c_bounce[2] = {};
     bool c_bounce_pg[2] = {};     ///< that bounce half is pageable (aligned host memory): the pinned budget was full
     float* c_hparts = nullptr;
     bool c_hparts_pg = false;     ///< c_hparts is pageable (the pinned allocation was refused: B1)
     cudaStream_t s_cp = nullptr;
     cudaEvent_t c_copied[2] = {}, c_used[2] = {};
+    cudaEvent_t sh_ev[2] = {};    ///< STRATA_CHUNK_CPU_SHARE: start / end of a prompt layer's copies, read at the next one
+    bool sh_open = false;         ///< both recorded and not read yet
+    prompt_share::Bus sh_bus;     ///< this card's copy speed, learned from them
+    double sh_gb[2] = {};         ///< what those copies moved, GB: from pinned RAM, from other RAM
     /// run_chunk's MMQ products (Ds41MoeConfig::chunk_mmq): up to `m_rows` sorted entries per launch.  `m_ok[l]`:
     /// layer l's types are covered (-1 = not checked yet).
     int64_t m_rows = 0;
@@ -558,15 +704,20 @@ struct Gpu {
     /// run_chunk's MMQ on PTQ1_0: the run's ternary matrices transcoded to Q2_0 here (ds41_transcode, lossless)
     void* m_tc = nullptr;
     size_t m_tc_cap = 0;
+    /// STRATA_MMQ_FUSE (iii): the call's input rows quantized ONCE per q8_1 layout ([n x H], ids == nullptr) when m_xu
+    /// is not free for it; each MMQ sub-run then gathers its rows (mmq::gather_q8) instead of re-quantizing them
+    void* m_xl[2] = {};
+    int64_t m_xl_rows[2] = {};
 #if defined(DS4_MOE_MMQ)
     /// Created once and never destroyed: a binary that also links ggml-cuda (mimo_generate's dense backend) resolves
     /// ~ggml_backend_cuda_context to ggml-cuda's real one, which segfaults on the context strata_mmq built.
     strata::prefill::mmq::Context* m_ctx = nullptr;
 #endif
     void free_mmq() {
-        for (void* p : {m_gu, m_h, m_xg, m_xu, m_xd, m_bnd, m_iota, m_tc})
+        for (void* p : {m_gu, m_h, m_xg, m_xu, m_xd, m_bnd, m_iota, m_tc, m_xl[0], m_xl[1]})
             if (p) cudaFree(p);
-        m_gu = m_h = m_xg = m_xu = m_xd = m_bnd = m_iota = m_tc = nullptr;
+        m_gu = m_h = m_xg = m_xu = m_xd = m_bnd = m_iota = m_tc = m_xl[0] = m_xl[1] = nullptr;
+        m_xl_rows[0] = m_xl_rows[1] = 0;
         m_rows = 0;
         m_tc_cap = 0;
     }
@@ -587,6 +738,7 @@ struct Gpu {
         for (void* p : bufs)
             if (p) cudaFree(p);
         if (ev_pf) cudaEventDestroy(ev_pf);
+        for (cudaEvent_t e : sp_ev) if (e) cudaEventDestroy(e);
         if (ev_pf_next) cudaEventDestroy(ev_pf_next);
         if (s_pf) cudaStreamDestroy(s_pf);
         if (ev_dc) cudaEventDestroy(ev_dc);
@@ -605,8 +757,10 @@ struct Gpu {
         if (h_x) cudaFreeHost(h_x);
         if (h_parts) cudaFreeHost(h_parts);
         if (h_hsum) cudaFreeHost(h_hsum);
-        for (void* p : {c_x, c_xq, c_parts, c_scratch, c_ptr, c_start, c_ng, c_dst, c_tokv, c_stage[0], c_stage[1], c_w, c_out})
+        for (void* p : {c_x, c_xq, c_parts, c_scratch, c_ptr, c_start, c_ng, c_dst, c_tokv, c_stage[0], c_stage[1], c_w, c_out,
+                        c_cpu.d, c_cpu.dj})
             if (p) cudaFree(p);
+        if (ah.buf) ah_give_back();
         for (int i = 0; i < 2; ++i)
             if (c_bounce[i]) {
                 if (c_bounce_pg[i]) bounce_free_pageable(c_bounce[i]);
@@ -618,9 +772,11 @@ struct Gpu {
         }
         for (int i = 0; i < 2; ++i) {
             if (c_copied[i]) cudaEventDestroy(c_copied[i]);
+            if (sh_ev[i]) cudaEventDestroy(sh_ev[i]);
             if (c_used[i]) cudaEventDestroy(c_used[i]);
         }
         if (s_cp) cudaStreamDestroy(s_cp);
+        if (s_xr) cudaStreamDestroy(s_xr);
         free_mmq();
         spec.reset();
         cache.reset();
@@ -628,6 +784,23 @@ struct Gpu {
         *this = Gpu();
     }
 };
+
+static Gpu* g_ah_gp = nullptr;   ///< whose STRATA_STAGE_AHEAD region is allocated
+
+/// The region back to the driver, for a buffer that does not fit beside it.  What was copied ahead is forgotten with it (a call
+/// that is using it asks the plan again for every expert and streams the rest).  True when there was one.
+static bool ah_give_back() {
+    Gpu* const gp = g_ah_gp;
+    if (!gp || !gp->ah.buf) return false;
+    if (gp->s_cp) ck(cudaStreamSynchronize(gp->s_cp), "stage ahead: copies");   // into it, and out of it
+    cudaFree(gp->ah.buf);
+    gp->ah.buf = nullptr;
+    gp->ah.cap = 0;
+    gp->ah.lost = true;
+    gp->ah.plan.clear();
+    g_ah_gp = nullptr;
+    return true;
+}
 
 #else
 
@@ -688,6 +861,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_routes(const std::string& path, in
 
 // ================================ Ds41MoeImpl ================================
 
+struct PinLive;      ///< STRATA_PIN_LIVE: hot unpinned arena experts move into pinned slots while the server writes
 struct Rebal;        ///< STRATA_ARENA_REBAL: the conversation-adaptive arena (defined with rebalance_*; null in a CPU build)
 #if defined(DS4_MOE_CUDA)
 struct ChunkStage;   ///< chunk_prefetch's two pinned slabs (defined below, after `acquire`)
@@ -913,6 +1087,23 @@ struct GpuTierShadow {
 constexpr int kIpfSlotsMax = 16;
 
 #if defined(DS4_MOE_CUDA)
+/// STRATA_SPLIT_LIVE=1 (default off = STRATA_TIER_BATCH_PCIE's fixed share): a checking pass splits each layer's missing
+/// experts so that the copies to the card and the processor's part are predicted to finish together (ds41_split.hpp).
+/// The bus speed comes from the guessed experts' copies (the card's clock), the processor's from its own calls, both
+/// while the engine runs; until enough of them are measured the fixed share stays.  =2 also logs every choice.  Which
+/// side works an expert out changes its rounding, so the text can change; with it off nothing here runs.
+struct SplitLive {
+    ds41_split::Speeds s;
+    int level = 1;
+    ds41_split::Backlog bus;                 ///< when the guessed / the needed copies sent so far should be done (now_ms)
+    double t_choice = 0;                     ///< the running call's choice; 0 = none waits for its lead time
+    double pool_pred = 0;                    ///< ... the processor's finish it predicted, from t_choice
+    // since the last split_report()
+    long calls = 0, fixed = 0, n_err = 0;
+    double rest = 0, err = 0, card = 0, pool = 0;
+    std::vector<long> el, cp;                ///< per layer: experts either side could take, and those copied
+};
+
 /// STRATA_IDLE_PREFETCH=1 (default off = the D3 prefetch
 /// exactly as before).  Prefetch that never queues ahead of a demand copy.  Measured: a 10 MB prefetch copy
 /// sitting in the one H2D queue ahead of a layer's demand copies (and readbacks) cost 14-15%; CUDA stream priorities
@@ -1026,6 +1217,25 @@ struct Ds41MoeImpl {
     std::vector<cpu::NativeFmt> fl;   ///< per MODEL layer; fl[l].bytes == 0 for a layer without routed experts
     std::vector<int64_t> bl;          ///< per layer blob bytes
     bool mixed_sizes = false;         ///< blob size differs between routed layers (MiMo): cache opened at seed
+    /// STRATA_LATE: the batch of late experts the pool may still be working on (before `pool`: its workers use this memory)
+    struct LateWork {
+        float* rows[2] = {};              ///< pinned, [kMaxEntries][n_embd]: the card reads them; one a layer, in turn
+        int at = 0;
+        bool pending = false;             ///< begun, not added yet
+        bool out = false;                 ///< ... and not joined yet
+        int64_t layer = -1;
+        int nt = 0, n = 0;
+        float w[ds41_late::kMaxEntries] = {};
+        int row[ds41_late::kMaxEntries] = {};
+        std::vector<cpu::ExpertJobMulti> jobs;
+        std::vector<uint8_t> nact;        ///< kMaxTok x formats x kNativeActBytes: the next layer's call fills nact_multi_n meanwhile
+        std::vector<cpu::ActQ> actq;
+        double t0 = 0;                    ///< begun at (now_ms)
+        double due = 0;                   ///< STRATA_SPLIT_LIVE's line says it ends then (0: not known)
+        double next = 0;                  ///< the next layer's call began
+        ds41_late::Stats st;
+    } late;
+    bool hold = false;                ///< hold_cache
     std::shared_ptr<cpu::ExpertPool> pool;   ///< own, or Ds41MoeConfig::shared_pool (--gpus)
     std::vector<uint8_t> nact;        ///< the Q8_K activation the CPU kernel consumes
     cpu::ActQ actq;                   ///< the same for a Q2_0 class on Strata's own Q2_0 kernels (q2_native_kernels)
@@ -1040,7 +1250,10 @@ struct Ds41MoeImpl {
     std::vector<float> parts_n;       ///< run_multi: the pool's outputs, one row per (token, k) entry
     std::vector<float> parts;         ///< top_k * n_embd, one expert output per routing index
     std::vector<cpu::ExpertJobMulti> jobs;
-    std::vector<uint8_t> ftmp;        ///< the file tier's read buffer, top_k blobs
+    struct Ftmp : ds41_tier_alloc::Slots {   ///< the file tier's read buffer for the pool: top_k blobs from init on, more in a wide pass
+        ~Ftmp() { ds41_sys::aligned_free(p); }
+        uint8_t* at(int slot, int64_t blob) const { return (uint8_t*) p + (size_t) slot * (size_t) blob; }
+    } ftmp;
     Ds41MoeStats st;
     std::vector<double> sal_sum;      ///< REAP: sum over routed tokens of w * ||expert output|| (cfg.saliency)
     std::vector<int64_t> sal_cnt;
@@ -1064,11 +1277,14 @@ struct Ds41MoeImpl {
     bool prompt_pass = false;         ///< STRATA_PASS_SPLIT_FIXED=1: inside the caller's short-prompt passes (set_prompt_pass)
     bool fixed_snap = false;          ///< STRATA_PASS_SPLIT_FIXED: fixed_res taken (at the first fixed-split call)
     std::vector<uint8_t> fixed_res;   ///< ... (layer, expert) -> resident in VRAM then (the seed): the GPU side of the split
+    int64_t xq_layer = -1;            ///< STRATA_XQ_EARLY: gp.d_xq holds (or will, in order on gp.s) this layer's rows ...
+    int xq_nt = 0;                    ///< ... for this many tokens; the next gpu_run_n_ex takes or drops them
     bool sum_rec = false;             ///< STRATA_SUM_NOSYNC: ev_sum recorded, its copies may still read host staging
     bool sum_take = false;            ///< ... and the caller has not taken it yet (take_sum_event)
     int64_t run_seq = 0;              ///< gpu_run calls (spec_read tags its slots with the call that will use them)
     int64_t run_layer = -1;           ///< the layer of the last gpu_run call
     std::vector<int64_t> vlast;       ///< vram_lru: (layer, expert) -> the run() call that last used its VRAM copy
+    ds41_freq::Uses vuse;             ///< STRATA_LRU_FREQ: (layer, expert) -> its recent uses
     std::vector<int64_t> vmiss;       ///< vram_lru: (layer, expert) -> the layer's call count at its last miss
     std::vector<int64_t> lcalls;      ///< vram_lru: run() calls per layer (= decode tokens)
     FILE* trace = nullptr;            ///< trace_open: the session-13 routing trace (measurement only)
@@ -1081,8 +1297,18 @@ struct Ds41MoeImpl {
     std::unique_ptr<ChunkStage> cstage;   ///< chunk_prefetch: the two pinned slabs
     std::unique_ptr<RaStage> rstage;      ///< STRATA_BM_PREFILL_READAHEAD: the guessed experts' two pinned slabs
     bool ra_failed = false;               ///< ... their allocation failed once: off for this tier
+    std::unique_ptr<SplitLive> split;     ///< STRATA_SPLIT_LIVE (null = off)
     std::unique_ptr<IdlePf> ipf;          ///< STRATA_IDLE_PREFETCH (null = off)
+    std::unique_ptr<PinLive> plive;       ///< STRATA_PIN_LIVE (null = off)
 #endif
+    bool pf_ahead = false;                ///< STRATA_PF_AHEAD: early copies count against the layer's own guesses
+    void* ah_ev = nullptr;                ///< ... set_ahead: the call to make once this event is done
+    std::function<void()> ah_fn;
+    bool pf_early = false;                ///< STRATA_PF_EARLY (set_early)
+    std::function<void*()> ea_launch;
+    std::function<void()> ea_send;
+    int pf_early_n = 0;                   ///< the first so many of pf_e came a layer early
+    ds41_ahead::Share ea_share;           ///< how many of them their layer used
     std::unique_ptr<Rebal> rebal;         ///< STRATA_ARENA_REBAL (null = off)
     std::vector<std::array<int32_t, 3>> shrunk;   ///< shrink_cache_for: (slot, layer, expert) evicted, for regrow_cache
     /// STRATA_PROMPT_SEED_VRAM=1 (off by default): (layer, expert) -> tokens routed to it since the last
@@ -1091,16 +1317,29 @@ struct Ds41MoeImpl {
     std::vector<int32_t> pseed;
     std::unique_ptr<GpuTierShadow> gts;   ///< STRATA_GPU_TIER_STATS (null: off)
     bool pseed_on = false;
+    double rf_open_ms = 0, rf_fill_ms = 0;   ///< refill_ms
+    std::vector<std::vector<int32_t>> pseed_rows;   ///< STRATA_PROMPT_SEED_VRAM=2: per layer the prompt's last routed rows
 };
 
 /// STRATA_PROMPT_SEED_VRAM=1: seed the freed VRAM tail after a kept-cache prompt batch from that batch's routing
-inline bool d11_prompt_seed_on() {
-    static const bool on = ds41_env("STRATA_PROMPT_SEED_VRAM", "STRATA_D11_PROMPT_SEED_VRAM") && std::atoi(ds41_env("STRATA_PROMPT_SEED_VRAM", "STRATA_D11_PROMPT_SEED_VRAM")) > 0;
-    return on;
+/// (2: by the cache's own LRU rules from the prompt's last rows, ds41_prompt_lru.hpp)
+inline int d11_prompt_seed_mode() {
+    static const int mode = ds41_env("STRATA_PROMPT_SEED_VRAM", "STRATA_D11_PROMPT_SEED_VRAM") ? std::max(0, std::atoi(ds41_env("STRATA_PROMPT_SEED_VRAM", "STRATA_D11_PROMPT_SEED_VRAM"))) : 0;
+    return mode;
 }
+inline bool d11_prompt_seed_on() { return d11_prompt_seed_mode() > 0; }
 
 void rebal_count(Ds41MoeImpl& im, int64_t layer, const int32_t* ids, int64_t n);   // defined with rebalance_*
 #if defined(DS4_MOE_CUDA)
+/// STRATA_LRU_FREQ (gpu_run_n_ex; 0 = off)
+static float lru_freq() { static const float v = ds41_freq::parse(std::getenv("STRATA_LRU_FREQ")); return v; }
+static void pin_live_stop(Ds41MoeImpl& im);   // STRATA_PIN_LIVE (defined before gpu_run_n_ex)
+static void pin_live_pump(Ds41MoeImpl& im);
+static void pin_live_want(Ds41MoeImpl& im, int64_t layer, int32_t e);
+static bool pin_live_step() {   // tests only: the single-token path too
+    static const bool on = std::getenv("STRATA_PIN_LIVE_STEP") && std::getenv("STRATA_PIN_LIVE_STEP")[0] == '1';
+    return on;
+}
 static bool idle_open(Ds41MoeImpl& im);    // STRATA_IDLE_PREFETCH (defined with the prefetch)
 static void idle_reset(Ds41MoeImpl& im);
 #endif
@@ -1122,22 +1361,25 @@ const uint8_t* acquire(Ds41MoeImpl& im, int64_t layer, int64_t expert, int scrat
 #endif
     *from_file = true;
     ++im.st.file_tier;
-    if (im.ftmp.size() < (size_t) (scratch + 1) * (size_t) im.blob)
-        im.ftmp.resize((size_t) std::max<int64_t>(im.g.top_k, scratch + 1) * (size_t) im.blob);
-    uint8_t* dst = im.ftmp.data() + (size_t) scratch * (size_t) im.blob;   // max-blob stride, layer's bytes
+    if (scratch >= im.ftmp.n) {   // (a bug: init made top_k slots, a wider call reserves its own before it starts)
+        std::fprintf(stderr, "ds4_moe: drive read slot %d of %d\n", scratch, im.ftmp.n);
+        ds41_fatal_exit();
+    }
+    uint8_t* dst = im.ftmp.at(scratch, im.blob);   // max-blob stride, layer's bytes
     const double t0 = now_ms();
     im.blobs->read(layer, expert, dst);
     im.st.file_ms += now_ms() - t0;
     return dst;
 }
 
-/// Sizes `ftmp` for `n` file-tier slots BEFORE a batch's first acquire().  acquire() grows `ftmp` on demand, and a
-/// grow reallocates - so in a batch whose slot index passes top_k (a multi-token pass: up to kMaxEnt distinct
-/// CPU misses) every earlier job's `blob` pointer into `ftmp` dangled, and the pool then read freed memory (the D3
-/// SIGSEGV in ggml_vec_dot_q3_K_q8_K).  Call it with the batch's CPU-miss count; acquire() then never grows.
-void reserve_ftmp(Ds41MoeImpl& im, int n) {
-    const size_t need = (size_t) std::max<int64_t>(im.g.top_k, n) * (size_t) im.blob;
-    if (im.ftmp.size() < need) im.ftmp.resize(need);
+/// Room in `ftmp` for `n` file-tier slots, made BEFORE a batch's first acquire(): a grow moves the buffer, and the earlier
+/// jobs' `blob` pointers into it would dangle (the D3 SIGSEGV in ggml_vec_dot_q3_K_q8_K).  False: no RAM (what was there
+/// stays).
+bool reserve_ftmp(Ds41MoeImpl& im, int n) {
+    if (n <= im.ftmp.n) return true;
+    n = (n + 7) & ~7;
+    return im.ftmp.grow(n, (size_t) im.blob, [](size_t b) { return ds41_sys::aligned_alloc(4096, (b + 4095) & ~(size_t) 4095); },
+                        [](void* p) { ds41_sys::aligned_free(p); });
 }
 
 // ================================ prompt-prefill expert staging ================================
@@ -1441,6 +1683,8 @@ struct RaProf {
     double gb = 0;         ///< bytes read into the slabs
     double ms = 0;         ///< summed reader-job wall time
     double wait_ms = 0;    ///< run_chunk waiting for a guess still being read
+    // ... of these, the narrow layers' (STRATA_PREFILL_READAHEAD_NARROW), + the guesses its pick floor left out
+    int64_t n_hints = 0, n_guessed = 0, n_low = 0, n_wasted = 0, n_hit = 0, n_miss = 0;
 };
 RaProf g_ra;
 
@@ -1461,6 +1705,7 @@ struct RaStage {
     double r_ms[2] = {0, 0};                         ///< its wall time
     cudaEvent_t used[2] = {nullptr, nullptr};   ///< recorded on s_cp after run_chunk's last DMA out of the slab
     bool used_rec[2] = {false, false};
+    bool narrow[2] = {false, false};            ///< a narrow layer's guesses (counted apart)
 };
 
 bool ra_env_on() {
@@ -1477,6 +1722,48 @@ int ra_min_rows() {
     }();
     return n;
 }
+
+/// STRATA_PREFILL_READAHEAD_NARROW (default 0 = off): with STRATA_BM_PREFILL_READAHEAD on, layers of fewer than
+/// ra_min_rows() rows are guessed too, from this many rows on (1 = 128).  Those are every layer of a 128-1,023-token turn
+/// and, under STRATA_ENC_BOUND=128, layers 21-39 of EVERY prompt (they run its last 128+ rows only): today their routed
+/// file-tier experts are read only once the layer has its routing, with the drive idle through the dense half before it.
+/// A narrow layer's guess is less sure (an expert named by one row is routed only if that one guess is right), so only
+/// experts at least STRATA_PREFILL_READAHEAD_NARROW_PICKS rows name (default 2) are read; the rest stay with the wave
+/// reader.  Exact like the wide read-ahead: only a file blob's source pointer differs.
+int ra_narrow_rows() {
+    static const int n = [] {
+        const char* e = std::getenv("STRATA_PREFILL_READAHEAD_NARROW");
+        const int v = e && *e ? std::max(0, std::atoi(e)) : 0;
+        return v == 1 ? 128 : v;
+    }();
+    return n;
+}
+int ra_narrow_picks() {
+    static const int n = [] {
+        const char* e = std::getenv("STRATA_PREFILL_READAHEAD_NARROW_PICKS");
+        return e && *e ? std::max(1, std::atoi(e)) : 2;
+    }();
+    return n;
+}
+
+/// The fewest rows a layer is guessed at.
+int ra_floor_rows() {
+    const int w = ra_narrow_rows();
+    return w > 0 ? std::min(w, ra_min_rows()) : ra_min_rows();
+}
+
+/// STRATA_PREFILL_READAHEAD_FIT=1 (default off): a refused pinned slab is asked for again at half the size, down to 8
+/// blobs, instead of turning the read-ahead off for the whole run (the pinned budget is often nearly full after the arena).
+/// The slabs then take the last of that budget, so with FIT they wait for run_chunk's bounce halves (prefill_readahead)
+/// and leave room for the per-reader pinned blobs of the cache seed / regrow (ra_reserve): those have no pageable
+/// fallback - a refusal there fails the request.
+bool ra_fit_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_PREFILL_READAHEAD_FIT"); return e && e[0] == '1'; }();
+    return on;
+}
+
+/// Pinned bytes FIT's slabs must leave free: twice the 8 blobs a seed or regrow pins at once, at least 256 MiB.
+int64_t ra_reserve(int64_t blob) { return std::max<int64_t>(16 * blob, 256LL << 20); }
 
 void ra_join(Ds41MoeImpl& im, int s) {
     RaStage& rs = *im.rstage;
@@ -1530,13 +1817,37 @@ bool ra_alloc(Ds41MoeImpl& im) {
     }
     im.rstage.reset(new RaStage());
     RaStage& rs = *im.rstage;
-    rs.cap = cap;
+    const int64_t cap0 = cap;
     for (int s = 0; s < 2; ++s) {
         rs.cancel[s].store(0);
         rs.state[s].reset(new std::atomic<int>[(size_t) std::max<int64_t>(1, im.g.n_experts)]);
         rs.idx[s].assign((size_t) im.g.n_experts, -1);
-        if (cudaMallocHost((void**) &rs.slab[s], (size_t) cap) != cudaSuccess ||
-            cudaEventCreateWithFlags(&rs.used[s], cudaEventDisableTiming) != cudaSuccess) {
+    }
+    void* keep = nullptr;   // FIT: held while the slabs are sized, given back below
+    const bool room = !ra_fit_on() || cudaMallocHost(&keep, (size_t) ra_reserve(im.blob)) == cudaSuccess;
+    for (;;) {
+        bool ok = room;
+        for (int s = 0; s < 2 && ok; ++s) {
+            ok = cudaMallocHost((void**) &rs.slab[s], (size_t) cap) == cudaSuccess;
+            if (!ok) rs.slab[s] = nullptr;
+        }
+        if (ok) break;
+        (void) cudaGetLastError();
+        const int64_t nc = ra_fit_on() && room ? ds41_ra::next_cap(cap, im.blob, 8) : 0;
+        if (nc <= 0) break;   // the block below says it
+        for (int s = 0; s < 2; ++s) {
+            if (rs.slab[s]) cudaFreeHost(rs.slab[s]);
+            rs.slab[s] = nullptr;
+        }
+        cap = nc;
+    }
+    if (room && keep) cudaFreeHost(keep);
+    if (cap < cap0 && rs.slab[1])
+        std::fprintf(stderr, "prefill read-ahead: STRATA_PREFILL_READAHEAD_FIT: slabs of %.0f MiB, not %.0f (the pinned budget is full)\n",
+                     cap / 1048576.0, cap0 / 1048576.0);
+    rs.cap = cap;
+    for (int s = 0; s < 2; ++s) {
+        if (!rs.slab[s] || cudaEventCreateWithFlags(&rs.used[s], cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
             std::fprintf(stderr, "prefill read-ahead: off - a pinned slab of %.0f MiB failed (the pinned budget is full)\n",
                          cap / 1048576.0);
@@ -1548,6 +1859,9 @@ bool ra_alloc(Ds41MoeImpl& im) {
     std::fprintf(stderr, "prefill read-ahead (STRATA_BM_PREFILL_READAHEAD): two %.0f MiB pinned slabs, %d reader threads, "
                          "batches of >= %d rows - exact (only which experts are read early changes)\n",
                  cap / 1048576.0, chunk_pf_threads(), ra_min_rows());
+    if (ra_narrow_rows() > 0)
+        std::fprintf(stderr, "prefill read-ahead: STRATA_PREFILL_READAHEAD_NARROW: layers of %d to %d rows too, experts at least "
+                             "%d rows guess\n", ra_floor_rows(), ra_min_rows() - 1, ra_narrow_picks());
     return true;
 }
 
@@ -1573,27 +1887,28 @@ void ra_hint(Ds41MoeImpl& im, int64_t layer, const int32_t* ids, int n, int k) {
     std::vector<int32_t> cnt((size_t) NX, 0);
     for (int64_t j = 0; j < (int64_t) n * k; ++j)
         if (ids[j] >= 0 && ids[j] < NX) ++cnt[(size_t) ids[j]];
-    std::vector<int32_t> cand;
-    for (int64_t e = 0; e < NX; ++e) {
-        if (!cnt[(size_t) e]) continue;
-        if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;   // VRAM-resident
-        if (gp.arena.base && gp.arena.ptr(layer, e)) continue;                            // in the RAM arena
-        cand.push_back((int32_t) e);
-    }
-    std::stable_sort(cand.begin(), cand.end(), [&](int32_t x, int32_t y) { return cnt[(size_t) x] > cnt[(size_t) y]; });
-    int64_t at = 0;
-    for (int32_t e : cand) {
-        const uint32_t bl = (uint32_t) im.bl[(size_t) im.g.cls(layer, e)];
-        if (at + (int64_t) bl > rs.cap) continue;   // a smaller class blob further down may still fit
-        rs.idx[s][(size_t) e] = (int32_t) rs.e[s].size();
-        rs.state[s][rs.e[s].size()].store(0, std::memory_order_relaxed);
-        rs.e[s].push_back(e);
-        rs.off[s].push_back(at);
-        rs.len[s].push_back(bl);
-        at += (int64_t) bl;
+    const bool narrow = n < ra_min_rows();
+    ds41_ra::Plan pl = ds41_ra::pick(cnt, narrow ? ra_narrow_picks() : 1, rs.cap,
+        [&](int32_t e) {
+            if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) return false;   // VRAM-resident
+            return !(gp.arena.base && gp.arena.ptr(layer, e));                                    // in the RAM arena
+        },
+        [&](int32_t e) { return im.bl[(size_t) im.g.cls(layer, e)]; });
+    rs.e[s] = std::move(pl.e);
+    rs.off[s] = std::move(pl.off);
+    rs.len[s] = std::move(pl.len);
+    rs.narrow[s] = narrow;
+    for (size_t i = 0; i < rs.e[s].size(); ++i) {
+        rs.idx[s][(size_t) rs.e[s][i]] = (int32_t) i;
+        rs.state[s][i].store(0, std::memory_order_relaxed);
     }
     ++g_ra.hints;
     g_ra.guessed += (int64_t) rs.e[s].size();
+    if (narrow) {
+        ++g_ra.n_hints;
+        g_ra.n_guessed += (int64_t) rs.e[s].size();
+        g_ra.n_low += pl.low;
+    }
     if (rs.e[s].empty()) return;   // nothing file-tier guessed: the slab stays unclaimed (layer -1)
     rs.cancel[s].store(0);
     rs.layer[s] = layer;
@@ -1648,7 +1963,10 @@ void ra_retarget(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids) {
         if (routed[(size_t) rs.e[s][i]]) continue;
         int queued = 0;
         if (rs.state[s][i].compare_exchange_strong(queued, 3, std::memory_order_acq_rel)) ++g_ra.dropped;
-        else if (queued != 3) ++g_ra.wasted;   // already read or being read
+        else if (queued != 3) {   // already read or being read
+            ++g_ra.wasted;
+            g_ra.n_wasted += rs.narrow[s];
+        }
     }
 }
 
@@ -2135,6 +2453,7 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
         if (cfg.shared_pool) im_->pool = cfg.shared_pool;
         else im_->pool.reset(new cpu::ExpertPool(cfg.threads > 0 ? cfg.threads : 0, true, true, cpu::PoolAffinity::All, tasks));
     }
+    if (!reserve_ftmp(*im_, (int) geom.top_k)) { err = "out of memory (RAM): no room for the experts read from the drive"; return false; }
     im_->jobs.resize((size_t) geom.top_k);
     im_->parts.assign((size_t) geom.top_k * (size_t) geom.n_embd, 0.0f);
     im_->nact.assign(cpu::kNativeActBytes, 0);
@@ -2268,6 +2587,28 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     if (cfg.pf_b > 0) {
         ck(cudaStreamCreateWithFlags(&gp.s_pf, cudaStreamNonBlocking), "pf stream");
         ck(cudaMalloc(&gp.d_pf, (size_t) Ds41MoeConfig::kMaxPf * (size_t) im_->blob), "d_pf");
+        if (ds41_ahead::early_on(std::getenv("STRATA_PF_EARLY"))) {
+            const char* need = ds41_ahead::early_needs(std::getenv("STRATA_D3_PF_NOISYOR"), std::getenv("STRATA_D3_PF_ASYNC"), gp.s_dn != nullptr);
+            im_->pf_early = !need;
+            if (need) std::fprintf(stderr, "ds41_moe: STRATA_PF_EARLY: off, it needs %s\n", need);
+            else std::fprintf(stderr, "ds41_moe: STRATA_PF_EARLY: one expert of the next layer is copied while a layer waits for its own\n");
+        }
+        if (im_->pf_early || ds41_ahead::parse(std::getenv("STRATA_PF_AHEAD"), nullptr, 1).on()) {   // now, so that the expert cache is sized beside it
+            ck(cudaMalloc(&gp.d_pf_next, (size_t) Ds41MoeConfig::kMaxPf * (size_t) im_->blob), "d_pf_next");
+            ck(cudaEventCreateWithFlags(&gp.ev_pf_next, cudaEventDisableTiming), "ev_pf_next");
+            im_->pf_ahead = !im_->pf_early;
+        }
+        // (--tier-batch-pcie is a share of the user's own: it wins.  The launcher does the same for STRATA_TIER_BATCH_PCIE.)
+        if (const char* v = std::getenv("STRATA_SPLIT_LIVE"); v && (v[0] == '1' || v[0] == '2') && cfg.tier_batch_pcie < 0.0) {
+            im_->split = std::make_unique<SplitLive>();
+            im_->split->level = v[0] - '0';
+            std::fprintf(stderr, "ds41_moe: STRATA_SPLIT_LIVE=%d: each layer's missing experts are split by measured speeds "
+                                 "(the text can change)\n", im_->split->level);
+        } else if (v && (v[0] == '1' || v[0] == '2')) {
+            std::fprintf(stderr, "ds41_moe: STRATA_SPLIT_LIVE: off, --tier-batch-pcie gives a fixed share\n");
+        }
+        if (const char* v = std::getenv("STRATA_LRU_FREQ"); v && *v && std::strcmp(v, "0") != 0 && !(lru_freq() > 0.0f && cfg.vram_lru))
+            std::fprintf(stderr, "ds41_moe: STRATA_LRU_FREQ=%s: off, %s\n", v, cfg.vram_lru ? "it takes 0.5 or more and less than 1" : "it needs --vram-lru");
         ck(cudaEventCreateWithFlags(&gp.ev_pf, cudaEventDisableTiming), "ev_pf");
         ck(cudaMallocHost((void**) &gp.h_dummy, (size_t) im_->blob), "h_dummy");
         std::memset(gp.h_dummy, 0, (size_t) im_->blob);
@@ -2292,9 +2633,15 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
 }
 
 
+/// STRATA_PIN_LIVE: the empty slots per blob size (0 = off)
+static int pin_live_scratch() {
+    static const int n = [] { const char* v = std::getenv("STRATA_PIN_LIVE"); return v ? std::max(0, std::min(16, std::atoi(v))) : 0; }();
+    return n;
+}
+
 /// The arena's ranking: with `arena_skip_resident`, minus the head the VRAM seed takes
 /// (the same walk as the cache seed: ranked order, up to `slots` experts or the `slot_gib` bytes).
-std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
+std::vector<std::pair<int32_t, int32_t>> arena_order_ranked(const Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
     // STRATA_ARENA_RESIDENT_LAST=1 (Windows): the arena keeps every expert, but the VRAM-seeded head goes to its END.
     // Windows pins only ~half of RAM (STRATA_ARENA_PIN_GIB), and the arena's front is what gets pinned; the head is
     // already on the card, so the pinned front then holds the experts that actually miss - their uploads DMA from
@@ -2337,6 +2684,32 @@ std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, cons
     return rest;
 }
 
+/// STRATA_ARENA_PROMPT_FIRST=L (default 0 = off): the experts of layers 0 .. L - 1 come first in the arena, the others after
+/// them, each part in its order.  Windows pins only the arena's front (about half of RAM), and a long prompt reads nearly
+/// every expert of layers 0-20 (the layers after them run its last rows only): from unpinned memory such a copy is slower
+/// and holds the thread that launches the kernels until it is done.  Writing pays: its misses in the layers after L then
+/// come from unpinned memory more often.  Only when every expert is in the arena: else the order would decide who is.
+std::vector<std::pair<int32_t, int32_t>> arena_order(const Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>>& ranked) {
+    std::vector<std::pair<int32_t, int32_t>> out = arena_order_ranked(im, ranked);
+    static const int first = std::getenv("STRATA_ARENA_PROMPT_FIRST") ? std::max(0, std::atoi(std::getenv("STRATA_ARENA_PROMPT_FIRST"))) : 0;
+    if (first <= 0 || im.cfg.arena_skip_resident || out.size() < (size_t) (im.g.n_routed() * im.g.n_experts)) return out;
+    double all = 0, front = 0;
+    for (int64_t l = 0; l < im.g.n_layers; ++l)
+        for (int64_t e = 0; im.g.routed(l) && e < im.g.n_experts; ++e) {
+            const double b = (double) im.bl[(size_t) im.g.cls(l, e)];
+            all += b;
+            if (l < first) front += b;
+        }
+    if (all > std::min(im.cfg.arena_gib, im.cfg.max_arena_gib) * 1073741824.0) {
+        std::fprintf(stderr, "ds41_moe: STRATA_ARENA_PROMPT_FIRST ignored - not every expert fits the RAM arena\n");
+        return out;
+    }
+    std::stable_partition(out.begin(), out.end(), [](const std::pair<int32_t, int32_t>& le) { return le.first < first; });
+    std::fprintf(stderr, "ds41_moe: arena order: layers 0-%d first, %.1f of %.1f GiB (STRATA_ARENA_PROMPT_FIRST)\n",
+                 first - 1, front / 1073741824.0, all / 1073741824.0);
+    return out;
+}
+
 bool Ds41MoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if !defined(DS4_MOE_CUDA)
@@ -2353,6 +2726,7 @@ bool Ds41MoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& ra
     // arena was already built from one: the first ranking wins, exactly as it does for the cache, where `admit`
     // hands out the free slots to the first seed and never evicts.
     if (gp.arena.built && (gp.arena.used >= total || (gp.arena.from_ranked && !ranked.empty()))) return true;
+    pin_live_stop(*im_);
     gp.arena.close();
 
     const double budget_gib = std::min(im_->cfg.arena_gib, im_->cfg.max_arena_gib);
@@ -2387,6 +2761,15 @@ bool Ds41MoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& ra
         gp.arena.off.push_back(gp.arena.off.back() + b);
     }
     gp.arena.used = (int64_t) first.size();
+    if (im_->cfg.pin && !first.empty())   // STRATA_PIN_LIVE: per blob size, a few empty slots at the (unpinned) end
+        for (int i = 0; i < pin_live_scratch(); ++i) {
+            std::vector<int64_t> sizes(im_->bl.begin(), im_->bl.end());
+            std::sort(sizes.begin(), sizes.end());
+            sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+            for (int64_t b : sizes)
+                if (b > 0) { gp.arena.off.push_back(gp.arena.off.back() + (uint64_t) b); ++gp.arena.n_scratch; }
+        }
+    gp.arena.gen.assign(gp.arena.off.size(), 0);
     gp.arena.bytes = gp.arena.off.back();
     gp.arena.built = true;
     gp.arena.from_ranked = !ranked.empty();
@@ -2569,6 +2952,16 @@ void Ds41MoeTier::set_cache_enabled(bool on) {
     im_->cfg.no_cache = !on;
 }
 
+// STRATA_CACHE_PARK (default 0): 1 = a prompt that needs the cache's VRAM leaves the part it does not need where it is
+// (Ds41MoeTier::park_trim_for); 2 = the same, and every reopened slot that was not copied is compared with its source
+[[maybe_unused]] static int cache_park() {
+    static const int m = [] {
+        const char* e = std::getenv("STRATA_CACHE_PARK");
+        return e && (e[0] == '1' || e[0] == '2') && e[1] == '\0' ? e[0] - '0' : 0;
+    }();
+    return m;
+}
+
 bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>>& ranked_all, std::string& err) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
     if (im_->cfg.cpu_only) return true;   // a CPU-only tier has neither a cache nor an arena to seed
@@ -2579,6 +2972,8 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
     err = "the VRAM cache needs the CUDA tier (compiled without DS4_MOE_CUDA)";
     return false;
 #else
+    const double rf0 = now_ms();
+    im_->rf_open_ms = im_->rf_fill_ms = 0;
     // A per-layer-sized geometry (MiMo) opens its cache now: one slot per ranked expert, each the size of ITS
     // layer's blob, until `slots` experts or `slot_gib` bytes.  The seed below admits in the same order, so slot i
     // is ranked[i]'s and fits it exactly; the cache never evicts, so a slot never meets another layer's blob.
@@ -2620,6 +3015,8 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
         if (keep_cache_mode()) im_->gpu->cache->set_segment_bytes((int64_t) 64 << 20);
         if (!sizes.empty() && !im_->gpu->cache->open_sized(sizes, im_->g.n_layers, im_->g.n_experts, err)) return false;
     }
+    const double rf1 = now_ms();
+    im_->rf_open_ms = rf1 - rf0;
     if (!im_->gpu || !im_->gpu->cache) return true;   // no cache: nothing to seed
     const int64_t want = std::min<int64_t>(im_->cfg.slots, im_->gpu->cache->full_slots());
     // the order the slots fill in.  A per-layer-sized cache (MiMo) keeps the rank: its sizes list above pairs slot
@@ -2647,14 +3044,31 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
         // ~7 s for ~1850 experts after a prompt).  Same slots, same bytes.
         strata::core::ExpertCache& cache = *im_->gpu->cache;
         std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert
+        std::vector<std::array<int64_t, 3>> kept;    // the same: slots whose bytes stayed on the card (STRATA_CACHE_PARK)
+        // A failed copy: the slots given out above may not hold their expert.  The cache goes, so that neither a second
+        // seed nor the RAM (exclusive_write_back) nor STRATA_CACHE_PARK takes them for filled ones.
+        auto drop_seed = [&]() {
+            im_->gpu->cache.reset();   // (waits for the queued copies)
+            im_->admitted = 0;
+            idle_reset(*im_);
+            im_->pf_n = 0;
+            im_->pf_next_n = 0;
+            im_->pf_next_layer = -1;
+            im_->vlast.clear();
+        };
         for (const auto& le : fill_order) {
             if (filled >= want) break;
             if (!im_->g.routed(le.first) || le.second < 0 || le.second >= im_->g.n_experts) continue;
             if (cache.slot_of(le.first, le.second) >= 0) continue;
             const int32_t s = cache.admit(le.first, le.second);
             if (s < 0) break;
+            if (cache.slot_kept(s, le.first, le.second, im_->bl[(size_t) im_->g.cls(le.first, le.second)])) {   // STRATA_CACHE_PARK
+                kept.push_back({s, le.first, le.second});
+                ++filled;
+                continue;
+            }
             if (const uint8_t* p = im_->gpu->arena.ptr(le.first, le.second)) {
-                if (!cache.fill_slot_queued(s, p, err, im_->bl[(size_t) im_->g.cls(le.first, le.second)])) return false;
+                if (!cache.fill_slot_queued(s, p, err, im_->bl[(size_t) im_->g.cls(le.first, le.second)])) { drop_seed(); return false; }
             } else {
                 fjobs.push_back({s, le.first, le.second});
             }
@@ -2696,9 +3110,27 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
         lru_seed_order(filled);
         if (bad) {
             err = terr.empty() ? "seed: pinned buffer allocation failed" : terr;
+            drop_seed();
             return false;
         }
         im_->admitted = filled;
+        im_->rf_fill_ms = now_ms() - rf1;
+        if (!kept.empty())
+            std::fprintf(stderr, "serve: cache park: %zu of %lld experts were still on the card (open %.0f ms, fill %.0f ms)\n",
+                         kept.size(), (long long) filled, im_->rf_open_ms, im_->rf_fill_ms);
+        if (cache_park() == 2) {   // the test mode: every slot that was not copied, against its source, byte for byte
+            std::vector<uint8_t> ref((size_t) im_->blob);
+            int64_t wrong = 0;
+            for (const auto& j : kept) {
+                const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2]);
+                if (!p) { im_->blobs->read(j[1], j[2], ref.data()); p = ref.data(); }
+                std::string e;
+                if (!cache.verify_slot((int32_t) j[0], p, e, im_->bl[(size_t) im_->g.cls(j[1], j[2])])) {
+                    if (wrong++ == 0) std::fprintf(stderr, "[park-chk] layer %lld expert %lld: %s\n", (long long) j[1], (long long) j[2], e.c_str());
+                }
+            }
+            std::fprintf(stderr, "[park-chk] %zu kept slots checked, %lld bad\n", kept.size(), (long long) wrong);
+        }
         return true;
     }
     for (const auto& le : fill_order) {
@@ -2716,6 +3148,7 @@ bool Ds41MoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>
     }
     lru_seed_order(filled);
     im_->admitted = filled;
+    im_->rf_fill_ms = now_ms() - rf1;
     return true;
 #endif
 }
@@ -2879,24 +3312,33 @@ void* Ds41MoeTier::dma_trace_router_event() {
 #endif
 }
 
-void Ds41MoeTier::spec_read(int64_t layer, const int32_t* ids, int n, bool d3) {
+void Ds41MoeTier::spec_read(int64_t layer, const int32_t* ids, int n, bool d3, bool keep, bool pass_start) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
     Ds41MoeImpl& im = *im_;
     // d3: the caller is the verify pass, whose FILEG path takes stashed blobs under arena_adapt too (gpu_run's
     // arena_adapt path reads into arena slots and never looks at the stash)
     if (!im.inited || !im.gpu || !im.blobs || im.cfg.cpu_only || (im.cfg.arena_adapt && !d3) || !ids || n <= 0) return;
-    if (layer <= im.run_layer || layer >= im.g.n_layers || !im.g.routed(layer)) return;
+    // a pass's first guess comes before its first call: run_layer is still the last pass's last layer.  Taken with
+    // STRATA_D3_SPEC_YIELD / _LEARN only (without them that guess was never read ahead, and stays so)
+    const bool ahead_of_pass = pass_start && (keep || SpecStash::yields());
+    if ((!ahead_of_pass && layer <= im.run_layer) || layer >= im.g.n_layers || !im.g.routed(layer)) return;
     Gpu& gp = *im.gpu;
     if (!gp.spec) {
         gp.spec = std::make_unique<SpecStash>();
         if (!gp.spec->open(im.blobs, im.blob)) { gp.spec.reset(); return; }
     }
-    const int64_t seq = im.run_seq + (layer - im.run_layer);   // decode: one gpu_run per layer
+    int64_t seq = im.run_seq + (layer - im.run_layer);   // decode: one gpu_run per layer
+    if (ahead_of_pass) {   // the calls of the layers before it, then its own
+        seq = im.run_seq + 1;
+        for (int64_t l = 0; l < layer; ++l) seq += im.g.routed(l) ? 1 : 0;
+    }
     for (int i = 0; i < n; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= im.g.n_experts || resident(layer, e) || in_arena(layer, e)) continue;
-        if (gp.spec->issue(layer, e, seq, im.run_seq)) ++im.st.spec_issued;
+        const int got = gp.spec->issue(layer, e, seq, im.run_seq, keep);
+        if (got == 1) ++im.st.spec_issued;
+        else if (got == 2) ++im.st.spec_reused;
     }
 #else
     (void) layer; (void) ids; (void) n;
@@ -3395,10 +3837,25 @@ static void take_early(Ds41MoeImpl& im, int64_t layer) {
     std::swap(gp.ev_pf, gp.ev_pf_next);
     std::memcpy(im.pf_e, im.pf_next_e, sizeof(im.pf_next_e));
     im.pf_n = im.pf_next_n;
+    im.pf_early_n = im.pf_early ? im.pf_n : 0;
     im.pf_next_n = 0;
     im.pf_next_layer = -1;
 }
 #endif
+
+void Ds41MoeTier::set_ahead(void* ev, std::function<void()> fn) {
+    im_->ah_ev = ev;
+    im_->ah_fn = std::move(fn);
+}
+
+bool Ds41MoeTier::early_on() const { return im_ && im_->pf_early && !im_->ipf; }
+
+int Ds41MoeTier::early_for(int64_t layer) const { return im_->pf_early && im_->pf_next_layer == layer ? im_->pf_next_n : 0; }
+
+void Ds41MoeTier::set_early(std::function<void*()> launch, std::function<void()> send) {
+    im_->ea_launch = std::move(launch);
+    im_->ea_send = std::move(send);
+}
 
 void Ds41MoeTier::prefetch_next(int64_t layer, const int32_t* ids, int n, int max_slots) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
@@ -3431,6 +3888,10 @@ void Ds41MoeTier::prefetch_next(int64_t layer, const int32_t* ids, int n, int ma
         if (dup) continue;
         const uint8_t* src = gp.arena.ptr(layer, e);
         if (!src || !gp.arena.dma_ok(layer, e)) continue;   // the file tier / pageable: no early copy
+        if (im_->pf_early && im_->pf_next_n == 0) {   // behind the running layer's needed copies, which are on the other stream
+            wddm_flush(gp.s_dn);
+            ck(cudaStreamWaitEvent(gp.s_pf, gp.dn_ev[1], 0), "early prefetch order");
+        }
         ck(cudaMemcpyAsync((uint8_t*) gp.d_pf_next + (size_t) im_->pf_next_n * (size_t) im_->blob, src,
                            (size_t) im_->bl[(size_t) im_->g.cls(layer, e)], cudaMemcpyHostToDevice, gp.s_pf), "early prefetch dma");
         im_->pf_next_e[im_->pf_next_n++] = e;
@@ -3438,11 +3899,18 @@ void Ds41MoeTier::prefetch_next(int64_t layer, const int32_t* ids, int n, int ma
     if (im_->pf_next_n > 0) {
         ck(cudaEventRecord(gp.ev_pf_next, gp.s_pf), "record early prefetch");
         wddm_flush(gp.s_pf);
+        if (im_->split) {   // STRATA_SPLIT_LIVE: the layer they are for must know that the bus is taken
+            double mb = 0;
+            for (int j = 0; j < im_->pf_next_n; ++j) mb += (double) im_->bl[(size_t) im_->g.cls(layer, im_->pf_next_e[j])] / 1048576.0;
+            im_->split->bus.add_guessed(now_ms(), im_->split->s.bus.at(mb));
+        }
     }
     im_->st.prefetch_issued += im_->pf_next_n;
+    if (im_->pf_early) im_->ea_share.out(im_->pf_next_n);
     if (ds41_dma_trace_on())   // STRATA_DMA_TRACE
         for (int j = 0; j < im_->pf_next_n; ++j) {
             ++im_->dtr.pf_issued;
+            ++im_->dtr.pf_ahead;
             im_->dtr.pf_bytes += (double) im_->bl[(size_t) im_->g.cls(layer, im_->pf_next_e[j])];
         }
 #else
@@ -3450,9 +3918,52 @@ void Ds41MoeTier::prefetch_next(int64_t layer, const int32_t* ids, int n, int ma
 #endif
 }
 
+#if defined(DS4_MOE_CUDA)
+// STRATA_SPLIT_LIVE: the bus speed, from two timed events around a layer's guessed copies on their own stream, taken
+// only while no earlier copy is on the bus (ds41_split::may_time).  Read back later without waiting.
+static bool split_stream_idle(cudaStream_t st) {
+    if (!st) return true;
+    const cudaError_t r = cudaStreamQuery(st);
+    if (r == cudaErrorNotReady && cudaPeekAtLastError() == cudaErrorNotReady) (void) cudaGetLastError();   // a status, as in wddm_flush
+    return r == cudaSuccess;
+}
+static int split_bus_begin(Ds41MoeImpl& im) {
+    Gpu& gp = *im.gpu;
+    if (!gp.sp_ev[0])
+        for (cudaEvent_t& e : gp.sp_ev) ck(cudaEventCreate(&e), "split event");
+    int at = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (gp.sp_mb[i] > 0 && ipf_done(gp.sp_ev[2 * i + 1])) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, gp.sp_ev[2 * i], gp.sp_ev[2 * i + 1]) == cudaSuccess) im.split->s.bus.add(gp.sp_mb[i], (double) ms);
+            else (void) cudaGetLastError();
+            gp.sp_mb[i] = 0;
+        }
+        if (at < 0 && !(gp.sp_mb[i] > 0)) at = i;
+    }
+    if (at >= 0 && ds41_split::may_time(im.split->s, im.split->bus, now_ms(), [&] {
+            return split_stream_idle(gp.s_pf) && split_stream_idle(gp.s_dn ? gp.s_dn : gp.s);   // where the needed copies go
+        })) ck(cudaEventRecord(gp.sp_ev[2 * at], gp.s_pf), "split start");
+    else at = 4;   // the bus is busy, or all four are still under way: this one is not timed
+    return at;
+}
+static void split_bus_end(Ds41MoeImpl& im, int64_t layer, int at, int pf0) {
+    Gpu& gp = *im.gpu;
+    SplitLive& S = *im.split;
+    double mb = 0;
+    for (int j = pf0; j < im.pf_n; ++j) mb += (double) im.bl[(size_t) im.g.cls(layer, im.pf_e[j])] / 1048576.0;
+    if (at < 4) {
+        ck(cudaEventRecord(gp.sp_ev[2 * at + 1], gp.s_pf), "split end");
+        gp.sp_mb[at] = mb;
+    }
+    S.bus.add_guessed(now_ms(), S.s.bus.at(mb));
+}
+#endif
+
 void Ds41MoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int max_slots) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
     im_->pf_n = 0;
+    im_->pf_early_n = 0;
 #if defined(DS4_MOE_CUDA)
     // STRATA_IDLE_PREFETCH: the layer's own prediction refreshes its bank (no copy here: the feeder issues it in idle
     // bus time; the tier call takes the bank)
@@ -3463,7 +3974,8 @@ void Ds41MoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int m
     if (!ids || n <= 0 || max_slots <= 0 || !im_->g.routed(layer)) return;
     Gpu& gp = *im_->gpu;
     if (!gp.s_pf || !gp.d_pf) return;   // allocated with pf_b > 0 (the decode default)
-    const int nb = std::min(pf0 + max_slots, (int) Ds41MoeConfig::kMaxPf);
+    const int nb = ds41_ahead::places(pf0, max_slots, (int) Ds41MoeConfig::kMaxPf, im_->pf_ahead);
+    int sp_at = -1;   // STRATA_SPLIT_LIVE: this copy's timer
     for (int i = 0; i < n && im_->pf_n < nb; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= im_->g.n_experts) continue;
@@ -3474,11 +3986,13 @@ void Ds41MoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int m
         const uint8_t* src = gp.arena.ptr(layer, e);
         if (!src) continue;   // file tier: no DMA source; the pass reads it on demand
         if (!gp.arena.dma_ok(layer, e)) continue;   // STRATA_PCIE_PINNED_ONLY: no blocking pageable prefetch
+        if (im_->split && im_->pf_n == pf0) sp_at = split_bus_begin(*im_);
         ck(cudaMemcpyAsync((uint8_t*) gp.d_pf + (size_t) im_->pf_n * (size_t) im_->blob, src,
                            (size_t) im_->bl[(size_t) im_->g.cls(layer, e)], cudaMemcpyHostToDevice, gp.s_pf), "prefetch dma");
         im_->pf_e[im_->pf_n++] = e;
     }
     if (im_->pf_n > pf0) ck(cudaEventRecord(gp.ev_pf, gp.s_pf), "record prefetch");   // covers the early ones too (in order)
+    if (sp_at >= 0) split_bus_end(*im_, layer, sp_at, pf0);   // STRATA_SPLIT_LIVE
     if (im_->pf_n > pf0) wddm_flush(gp.s_pf);   // the prefetch DMAs start now, under the attention
     im_->st.prefetch_issued += im_->pf_n - pf0;
     if (ds41_dma_trace_on())   // STRATA_DMA_TRACE
@@ -3610,6 +4124,7 @@ bool check_pool_batch(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const
 /// 2 x 768 MiB slabs may have taken the pinned budget.  A refused cudaMallocHost used to end the engine (ck = abort);
 /// it now falls back to 4 KiB-aligned pageable memory, as run_chunk's bounce halves already do: the same bytes, a
 /// driver-staged (slower) copy.  Counted (ds41_read_fallbacks().pinned_to_pageable) and said on stderr.
+/// nullptr: no memory of either kind (the caller goes on without, or with less).
 static uint8_t* host_stage_alloc(size_t bytes, const char* what, bool& pageable) {
     pageable = false;
     void* p = nullptr;
@@ -3618,7 +4133,7 @@ static uint8_t* host_stage_alloc(size_t bytes, const char* what, bool& pageable)
     uint8_t* q = bounce_alloc_pageable(bytes);
     if (!q) {
         std::fprintf(stderr, "ds4_moe: %s: no pinned or pageable memory for %.0f MiB\n", what, (double) bytes / 1048576.0);
-        ds41_fatal_exit();
+        return nullptr;
     }
     pageable = true;
     g_fb_pageable.fetch_add(1, std::memory_order_relaxed);
@@ -3627,8 +4142,43 @@ static uint8_t* host_stage_alloc(size_t bytes, const char* what, bool& pageable)
     return q;
 }
 
-static void fstage_ensure(Gpu& gp, size_t bytes) {
-    if (!gp.h_fstage) gp.h_fstage = host_stage_alloc(bytes, "h_fstage", gp.h_fstage_pg);
+// How many blobs of B bytes h_fstage holds, made on first use.  Short of RAM: half as many, down to one; the experts past them
+// go to the processor pool, as those past kMaxFg always did.  0: no room for one - all of them go there, and it is tried
+// again a second later at the earliest.  Once made it keeps its size (copies out of it may still be running) until the next
+// request starts (fstage_regrow).
+static int fstage_slots(Gpu& gp, int64_t B) {
+    if (gp.fs_slots > 0 || now_ms() < gp.fs_retry) return gp.fs_slots;
+    gp.fs_slots = ds41_tier_alloc::widest(kMaxFg, [&](int n) {
+        if (tier_oom_test().ram_now()) {
+            std::fprintf(stderr, "ds4_moe: h_fstage: STRATA_TEST_TIER_OOM: %d blobs refused\n", n);
+            return false;
+        }
+        return (gp.h_fstage = host_stage_alloc((size_t) n * (size_t) B, "h_fstage", gp.h_fstage_pg)) != nullptr;
+    });
+    if (gp.fs_slots == 0) gp.fs_retry = now_ms() + 1000.0;
+    if (gp.fs_slots < kMaxFg)
+        std::fprintf(stderr, "ds4_moe: RAM is short: room to read %d of %d experts at a time from the drive for the card - the "
+                             "processor computes the others (slower)\n", gp.fs_slots, kMaxFg);
+    return gp.fs_slots;
+}
+
+// Between two requests: a buffer made while RAM was short gets its full width back once there is room (tried every 10 s at most).
+static void fstage_regrow(Gpu& gp, int64_t B) {
+    if (gp.fs_slots <= 0 || gp.fs_slots >= kMaxFg || now_ms() < gp.fs_retry) return;
+    uint8_t* q = nullptr;
+    bool pg = false;
+    const int n = ds41_tier_alloc::wider(gp.fs_slots, kMaxFg, [&](int m) {
+        return !tier_oom_test().ram_now() && (q = host_stage_alloc((size_t) m * (size_t) B, "h_fstage", pg)) != nullptr;
+    });
+    gp.fs_retry = now_ms() + 10000.0;
+    if (n == gp.fs_slots) return;
+    ck(cudaDeviceSynchronize(), "h_fstage idle");   // no copy out of the old one is left
+    if (gp.h_fstage_pg) bounce_free_pageable(gp.h_fstage);
+    else cudaFreeHost(gp.h_fstage);
+    gp.h_fstage = q;
+    gp.h_fstage_pg = pg;
+    std::fprintf(stderr, "ds4_moe: RAM is free again: room to read %d of %d experts at a time from the drive (was %d)\n", n, kMaxFg, gp.fs_slots);
+    gp.fs_slots = n;
 }
 #endif
 
@@ -3749,17 +4299,19 @@ double g_prof[9] = {};
 int64_t g_prof_n = 0;
 const char* const g_prof_name[9] = {"split", "activation", "gpu launch", "cpu pool", "layer sync", "d2h parts",
                                     "sum", "admission", "pcie budget"};
-/// arena_adapt: expert `e`'s bytes now sit in `victim`'s arena slot - hand the slot over (returns the slot).
+/// arena_adapt: expert `e`'s bytes now sit in `slot`, `victim`'s arena slot when it was picked - hand it over (returns it).
+/// (STRATA_ARENA_EXCLUSIVE: the victim may have left the card in the same call and hold another slot by now, which it keeps.)
 /// arena_check_swap, DS41_CHECK_ARENA=1: the swapped-in expert's arena bytes AND the next slot's owner (what an overrun
 /// would corrupt) against the file, byte for byte.  Shared by gpu_run (pool path) and gpu_run_n_ex (D3 FILEG path).
 /// Publish ALL of a call's swaps before checking any (arena_check_swap): two victims in adjacent slots would otherwise
 /// make the neighbour check read the second one's NEW bytes against its old owner - a false BAD.
-int32_t arena_publish_swap(Ds41MoeImpl& im, int64_t layer, int32_t e, int32_t victim) {
+int32_t arena_publish_swap(Ds41MoeImpl& im, int64_t layer, int32_t e, int32_t victim, int32_t slot) {
     Gpu& gp = *im.gpu;
     const int64_t NX = im.g.n_experts;
-    const int32_t slot = gp.arena.slot_of[(size_t) (layer * NX + victim)];
-    gp.arena.slot_of[(size_t) (layer * NX + victim)] = -1;
+    int32_t& sv = gp.arena.slot_of[(size_t) (layer * NX + victim)];
+    if (sv == slot) sv = -1;
     gp.arena.slot_of[(size_t) (layer * NX + e)] = slot;
+    gp.arena.touch(slot);
     ++im.st.arena_swaps;
     return slot;
 }
@@ -3791,31 +4343,67 @@ void arena_check_swap(Ds41MoeImpl& im, int64_t layer, int32_t e, int32_t slot) {
     if (n_chk % 200 == 0) std::fprintf(stderr, "[arena-chk] %lld swaps checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
 }
 
+/// STRATA_ARENA_EXCLUSIVE=1 (off by default), PCs with experts on the drive: an expert on the card does not keep a RAM slot too.
+///   - an expert decode reads from the drive takes the RAM copy of one that is on the card (arena_victim) - no extra read or
+///     copy; before, those copies stayed and a RAM-only expert gave way.  The LRU then demotes such an expert when it leaves
+///     the card (`lru demote`, as for any without a RAM copy);
+///   - before a prompt takes card memory, the experts that leave it and have no RAM copy are written back to RAM
+///     (exclusive_write_back), so neither the prompt nor the refill reads them from the drive;
+///   - the rebalance brings no expert into RAM that is on the card.
+/// Only the engine thread maps slots, and a slot changes hands only after the streams are drained, as before.  The same
+/// weights from another place; decode's route bias reads the places (--route-bias, --route-bias-file).
+static bool arena_excl(const Ds41MoeImpl& im) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ARENA_EXCLUSIVE"); return v && v[0] == '1'; }();
+    return on && im.cfg.arena_adapt && im.cfg.vram_lru && !im.cfg.no_cache && im.gpu && im.gpu->cache && im.gpu->arena.base &&
+           im.gpu->arena.file_tier > 0;
+}
+static int64_t g_excl_took = 0, g_excl_back = 0;   ///< RAM copies given to experts from the drive; experts written back
+
 /// arena_adapt: the layer's least-recently-used arena expert whose slot holds `need` bytes, not routed by this call
-/// (last_use < tick) and not in `taken` - or -1.
-int32_t arena_victim(Ds41MoeImpl& im, int64_t layer, uint64_t need, const int32_t* taken, int ntaken) {
+/// (last_use < tick) and not in `taken` - or -1.  leaving: experts this call has already evicted from the card (the map says
+/// so only at its end); under STRATA_ARENA_EXCLUSIVE their RAM copy is their only one and stays.
+int32_t arena_victim(Ds41MoeImpl& im, int64_t layer, uint64_t need, const int32_t* taken, int ntaken, const int32_t* leaving = nullptr,
+                     int nleaving = 0) {
     Gpu& gp = *im.gpu;
     const int64_t NX = im.g.n_experts;
-    int32_t victim = -1;
-    int64_t best = INT64_MAX;
-    for (int64_t v = 0; v < NX; ++v) {
-        const int32_t vs = gp.arena.slot_of[(size_t) (layer * NX + v)];
-        if (vs < 0) continue;
-        if (gp.arena.off[(size_t) vs + 1] - gp.arena.off[(size_t) vs] < need) continue;
-        const int64_t u = im.last_use[(size_t) (layer * NX + v)];
-        if (u >= im.tick) continue;   // routed now
-        bool t = false;
-        for (int r = 0; r < ntaken && !t; ++r) t = taken[r] == (int32_t) v;
-        if (t) continue;
-        if (u < best) { best = u; victim = (int32_t) v; }
+    const bool excl = arena_excl(im);
+    if (!excl) nleaving = 0;
+    const int32_t* so = gp.arena.slot_of.data() + (size_t) (layer * NX);
+    const int64_t* lu = im.last_use.data() + (size_t) (layer * NX);
+    auto usable = [&](int32_t e) {
+        if (so[e] < 0 || gp.arena.off[(size_t) so[e] + 1] - gp.arena.off[(size_t) so[e]] < need || ds41_excl::in_use(lu[e], im.tick)) return false;
+        for (int r = 0; r < ntaken; ++r) if (taken[r] == e) return false;
+        for (int r = 0; r < nleaving; ++r) if (leaving[r] == e) return false;
+        return true;
+    };
+    auto last = [&](int32_t e) { return lu[e]; };
+    if (excl) {
+        const int32_t v = ds41_excl::victim(NX, usable, [&](int32_t e) { return gp.cache->slot_of(layer, e) >= 0; }, last);
+        if (v >= 0) { ++g_excl_took; return v; }
     }
-    return victim;
+    return ds41_excl::oldest(NX, usable, last);
 }
 
 static bool sum_nosync() {
     static const bool on = [] { const char* v = std::getenv("STRATA_SUM_NOSYNC"); return v && v[0] == '1'; }();
     return on;
 }
+
+// STRATA_LATE.  The pool works on one batch at a time: whoever needs it waits for the late one first (late_join; the pool
+// itself does so too, late_join also takes the times).
+static bool late_busy(const Ds41MoeImpl& im) { return im.late.out && !im.pool->split_done(); }
+static void late_join(Ds41MoeImpl& im) {
+    auto& L = im.late;
+    if (!L.out) return;
+    const double t = now_ms();
+    im.pool->finish_split_multi_native();
+    const double now = now_ms(), end = im.pool->last_end_ms();
+    im.pool->stamp_end(false);
+    L.out = false;
+    L.st.wait_ms += now - t;
+    L.st.ran(L.t0, end > 0 ? end : now, L.next);   // (a batch in two halves has no end of its own: the join's)
+}
+static void late_next(Ds41MoeImpl& im) { if (im.late.out && im.late.next == 0) im.late.next = now_ms(); }   // the next layer's call begins
 
 bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6, const float* x_host,
              const void* x_dev, float* out, void* out_dev = nullptr) {
@@ -3838,6 +4426,8 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         im.defer->pending = false;
         ++im.defer->n_stale;
     }
+    late_next(im);
+    if (pin_live_step() && !im.late.out) pin_live_pump(im);
     ++im.run_seq;
     im.run_layer = layer;
     if (lru && !im.cfg.arena_adapt) ++im.tick;   // (arena_adapt bumps it below)
@@ -4224,6 +4814,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     static const int64_t kLruWin = std::getenv("STRATA_LRU_WIN") ? std::atoll(std::getenv("STRATA_LRU_WIN")) : 4;   // admission window (calls)
     int64_t lc = 0;
     auto admit_ok = [&](int32_t e) {
+        if (im.hold) return false;   // STRATA_SCORE_ARMS
         const int64_t m = im.vmiss[(size_t) (layer * NXL + e)];
         return m >= 0 && lc - m <= kLruWin;
     };
@@ -4322,7 +4913,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const int32_t k = cpu_keep[i];
             const uint8_t* ap = gp.arena.ptr(layer, ids6[k]);
             const bool take = ap ? (pg_stage && !gp.arena.dma_ok(layer, ids6[k])) : (file_gpu && !im.cfg.arena_adapt);
-            if (take && np + nfg < kMaxParts) {
+            if (take && np + nfg < kMaxParts && nfg < fstage_slots(gp, B)) {
                 fg_arena[nfg] = ap;
                 fg_k[nfg++] = k;
                 cpu_k[k] = false;   // the sum reads its row from the card's parts
@@ -4338,9 +4929,11 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     const uint8_t* fsrc[kMaxParts] = {};   // where each file-tier miss's bytes are: a spec_read slot or h_fstage
     int fread_b[kMaxParts], nfr = 0;       // the ones read now
     if (nfg > 0) {
-        fstage_ensure(gp, (size_t) kMaxFg * (size_t) B);
         tfg = now_ms();
         int pg_b[kMaxParts], npg = 0;   // pageable arena blobs to stage (memcpy, not a file read)
+        if (gp.spec && SpecStash::yields())   // (as gpu_run_n_ex)
+            for (int b = 0; b < nfg; ++b)
+                if (!fg_arena[b] && gp.spec->give_back(layer, ids6[fg_k[b]], im.run_seq)) ++im.st.spec_dropped;
         for (int b = 0; b < nfg; ++b) {
             if (fg_arena[b]) { fsrc[b] = gp.h_fstage + (size_t) b * (size_t) B; pg_b[npg++] = b; continue; }
             fsrc[b] = gp.spec ? gp.spec->take(layer, ids6[fg_k[b]], im.run_seq) : nullptr;
@@ -4381,6 +4974,8 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     wddm_flush(gp.s, gp.s_dc);   // the card starts on everything queued above while the pool works below
     mark(2);
     // ---- the CPU tier on what is left, WHILE the card works ----
+    if (pin_live_step())
+        for (int i = 0; i < nk; ++i) pin_live_want(im, layer, ids6[cpu_keep[i]]);
     if (nk > 0) {
         std::vector<const uint8_t*> held((size_t) nk, nullptr);
         // arena blobs by address; file-tier blobs read IN PARALLEL (an NVMe needs several reads in flight - serial
@@ -4408,7 +5003,6 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         std::vector<uint8_t*> fdst(fi.size(), nullptr);
         std::vector<int32_t> fvic(fi.size(), -1);
         if (!fi.empty()) {
-            if (im.ftmp.size() < (size_t) nk * (size_t) im.blob) im.ftmp.resize((size_t) nk * (size_t) im.blob);
             if (direct && gp.s_pf) ck(cudaStreamSynchronize(gp.s_pf), "pf sync");   // no prefetch DMA reads a victim
             // ... and no async copy from an EARLIER call touches a victim slot: the decode path skips its per-layer sync
             // (layer_synced), so a vram_lru demotion (D2H into an arena slot) or a PCIe DMA (reading one) can still be in
@@ -4420,12 +5014,13 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 if (gp.s_dc) ck(cudaStreamSynchronize(gp.s_dc), "arena-adapt dc sync");
             }
             for (size_t q = 0; q < fi.size(); ++q) {
-                fdst[q] = im.ftmp.data() + (size_t) fi[q] * (size_t) im.blob;
-                if (!direct) continue;
+                fdst[q] = im.ftmp.at((int) q, im.blob);   // (at most top_k: init made them)
+                if (!direct || im.hold) continue;   // (hold_cache: read and used, but RAM keeps what it has)
                 // The victim's SLOT must hold the incoming blob: arena slots are packed at each seeded expert's own blob
                 // size, and DS4's 9 format classes differ in size - without this a larger blob read into a smaller slot
                 // ran over into the next slot and corrupted that expert (garbage output under --arena-adapt).
-                const int32_t victim = arena_victim(im, layer, (uint64_t) BLX(ids6[cpu_keep[fi[q]]]), fvic.data(), (int) q);
+                const int32_t victim = arena_victim(im, layer, (uint64_t) BLX(ids6[cpu_keep[fi[q]]]), fvic.data(), (int) q,
+                                                    lru_old, n_lru);
                 if (victim < 0) continue;
                 fvic[q] = (int32_t) victim;
                 fdst[q] = (uint8_t*) gp.arena.base +
@@ -4464,6 +5059,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         }
         // ---- the single batch: all `nk` CPU experts, every class, each job with its own format; the activation
         // quantized once per DISTINCT gate/up format present (the Q2_0-native classes share `actq`) ----
+        late_join(im);   // STRATA_LATE
         const double c0 = now_ms();
         bool q2_done = false;
         std::vector<char> act_done(im.nact_multi_act.size(), 0);
@@ -4507,7 +5103,8 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         // arena_adapt: the blobs read above already sit in their victims' slots - publish the swaps
         std::vector<int32_t> fslot(fi.size(), -1);
         for (size_t q = 0; q < fi.size(); ++q)
-            if (fvic[q] >= 0) fslot[q] = arena_publish_swap(im, layer, ids6[cpu_keep[fi[q]]], fvic[q]);
+            if (fvic[q] >= 0) fslot[q] = arena_publish_swap(im, layer, ids6[cpu_keep[fi[q]]], fvic[q],
+                                                            gp.arena.slot_of[(size_t) (layer * NX + fvic[q])]);
         for (size_t q = 0; q < fi.size(); ++q)
             if (fvic[q] >= 0) arena_check_swap(im, layer, ids6[cpu_keep[fi[q]]], fslot[q]);
     }
@@ -4551,6 +5148,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         if (lru_dem[i] >= 0) {   // the arena slot changed hands: the demoted expert in, the promoted one out
             gp.arena.slot_of[(size_t) (layer * NXL + lru_new[i])] = -1;
             gp.arena.slot_of[(size_t) (layer * NXL + lru_old[i])] = lru_dem[i];
+                gp.arena.touch(lru_dem[i]);
             if (!im.last_use.empty()) im.last_use[(size_t) (layer * NXL + lru_old[i])] = im.tick;   // warm, keep it
             ++st.vram_demotes;
         }
@@ -4797,6 +5395,31 @@ void quantize_rows_q8_1(const float* x, void* xq, int64_t H, int nt, cudaStream_
 /// fetched/read ONCE - a group with one entry per token that routed to it - so the second token's experts cost only
 /// what the first did not already pay.  Entry j = t*K + k writes output row j; token t's sum is taken over its own k
 /// in order, exactly as gpu_run does for one token.
+/// The pool's drive reads of a pass of `nt` tokens all have a slot in `ftmp`, made here before anything of the call is started.
+/// False: no RAM for them - the caller runs the tokens one by one (at most top_k reads each, and init made those).
+static bool pass_reads_fit(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, bool card_reads) {
+    Gpu& gp = *im.gpu;
+    const int NE = nt * (int) im.g.top_k;
+    if (im.ftmp.n >= NE) return true;
+    static const bool file_gpu = !(std::getenv("STRATA_FILE_GPU") && std::getenv("STRATA_FILE_GPU")[0] == '0');
+    const bool fixed = pass_split_fixed_mode() != 0;   // (it may send a resident expert to the pool)
+    int32_t e[kMaxEnt];
+    int n = 0;
+    for (int j = 0; j < NE; ++j) {
+        if (gp.arena.ptr(layer, ids[j])) continue;
+        if (!fixed && gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, ids[j]) >= 0) continue;
+        if (std::find(e, e + n, ids[j]) == e + n) e[n++] = ids[j];
+    }
+    if (n > im.ftmp.n && card_reads && file_gpu && !fixed) n -= std::min(n, fstage_slots(gp, im.blob));   // these go to the card
+    if (reserve_ftmp(im, n)) return true;
+    static double said = -1e12;
+    if (now_ms() - said > 60000.0) {
+        said = now_ms();
+        std::fprintf(stderr, "ds4_moe: RAM is short: no room for %d experts from the drive at once - this pass runs token by token (slower)\n", n);
+    }
+    return false;
+}
+
 bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const float* w, const float* x_host,
                float* out) {
     Gpu& gp = *im.gpu;
@@ -4807,6 +5430,7 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
     const cpu::NativeFmt& f = im.fl[(size_t) layer];
     const strata::kernels::NativeExpertLayout& GL = gp.gll[(size_t) layer];
     const int NE = nt * (int) K;
+    if (!pass_reads_fit(im, layer, nt, ids, false)) return false;
     const double t0 = now_ms();
     Ds41MoeStats st;
 
@@ -4911,13 +5535,13 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
     wddm_flush(gp.s, gp.s_dc);
 
     // ---- the pool on the CPU misses, while the card works: one job per distinct expert, one row per token ----
-    int nj = 0, ns = 0;   // ns: the distinct CPU experts so far (acquire's staging slot; a split job shares its blob)
-    { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
+    int nj = 0, ns = 0;   // ns: the drive's experts so far (acquire's staging slot; a split job shares its blob)
     if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
     for (int u = 0; u < nu; ++u) {
         if (cls[u] != CPU) continue;
         bool from_file = false;
-        const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
+        const uint8_t* blob = acquire(im, layer, ue[u], ns, &from_file);
+        ns += from_file;
         cpu::ExpertJobMulti* jb = nullptr;
         for (int j = 0; j < NE; ++j)
             if (ent_u[j] == u) {
@@ -4982,6 +5606,221 @@ bool gpu_run_n(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, const
     return true;
 }
 
+// ================================ STRATA_PIN_LIVE: a pinned part that follows the conversation ================================
+//
+// Windows pins only about half of RAM.  With STRATA_PCIE_PINNED_ONLY a miss in the unpinned rest runs on the CPU pool, is
+// never prefetched and never admitted to VRAM, however often it recurs.  STRATA_PIN_LIVE=N: such a miss that recurs
+// (missed again within STRATA_PIN_LIVE_WIN passes, default 16) is copied into a free pinned slot by a background thread;
+// the slot it leaves then takes the coldest pinned expert of the same size (not in VRAM, unused for STRATA_PIN_LIVE_AGE
+// passes, default 32), whose slot is the next free one.  N = the free slots kept per blob size.
+// Nothing is ever unmapped: an expert keeps its old slot until its copy is complete, then the ENGINE thread switches it
+// (at the start of a call).  A slot whose owner or bytes changed meanwhile (Arena::gen) voids the copy.  A freed slot is
+// written again only after every stream passed an event recorded after the switch, so no DMA still reads it.
+// Placement only: the same experts, the same bytes.  Where an expert is computed (card or CPU, which round differently)
+// and which experts the route bias favours follow it, so a seed's text can differ from run to run.
+// Decode and verify passes only (gpu_run_n_ex); STRATA_PIN_LIVE_STEP=1 (tests) also in gpu_run, the --score-cases path.
+struct PinLive {
+    struct Job {
+        int32_t layer = 0, e = -1, src = -1, dst = -1;
+        uint32_t gen = 0;
+        size_t n = 0;
+        bool promote = false;
+        std::atomic<int> done{0};
+    };
+    struct Free { int32_t slot; int64_t epoch; int64_t not_before = -1; };
+    std::vector<std::unique_ptr<Job>> inflight;
+    std::deque<Job*> todo;
+    std::vector<Free> pfree, ufree;    ///< empty pinned / unpinned slots
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    std::thread th;
+    std::array<cudaEvent_t, 5> ev{};
+    std::array<bool, 5> ev_set{};
+    int64_t epoch = 1, done_epoch = 0; ///< a slot freed now is tagged `epoch`; usable once done_epoch >= its tag
+    bool pending = false;
+    int64_t win = 16, age = 32;
+    int32_t n_pinned = 0;              ///< slots [0, n_pinned) are pinned (the registered part is a prefix)
+    int64_t promoted = 0, demoted = 0, voided = 0, no_slot = 0, no_victim = 0, wanted = 0;
+};
+
+static void pin_live_stop(Ds41MoeImpl& im) {
+    if (!im.plive) return;
+    PinLive& q = *im.plive;
+    {
+        std::lock_guard<std::mutex> lk(q.mu);
+        q.stop = true;
+    }
+    q.cv.notify_all();
+    if (q.th.joinable()) q.th.join();
+    for (cudaEvent_t e : q.ev) if (e) cudaEventDestroy(e);
+    im.plive.reset();
+}
+
+/// The start of a multi-row call, before anything is classified: publish the finished copies, refill the freed slots
+static void pin_live_pump(Ds41MoeImpl& im) {
+    if (pin_live_scratch() <= 0) return;
+    if (im.ipf) {   // its plans hold raw arena pointers for later layers, which no event covers
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "pin live: off - not together with STRATA_IDLE_PREFETCH\n");
+        said = true;
+        return;
+    }
+    Gpu& gp = *im.gpu;
+    Arena& A = gp.arena;
+    if (!A.base || A.n_scratch <= 0 || A.slot_pinned((int32_t) A.used - 1)) return;   // all of it pinned: nothing to do
+    const int64_t NX = im.g.n_experts;
+    if (!im.plive) {
+        im.plive = std::make_unique<PinLive>();
+        PinLive& q0 = *im.plive;
+        if (const char* v = std::getenv("STRATA_PIN_LIVE_WIN")) q0.win = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("STRATA_PIN_LIVE_AGE")) q0.age = std::max(1, std::atoi(v));
+        for (int64_t i = 0; i < A.n_scratch; ++i) q0.ufree.push_back({ (int32_t) (A.used + i), 0 });
+        while (q0.n_pinned < (int32_t) A.used && A.slot_pinned(q0.n_pinned)) ++q0.n_pinned;
+        for (cudaEvent_t& e : q0.ev) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "pin live event");
+        const uint8_t* base = (const uint8_t*) A.base;
+        const uint64_t* off = A.off.data();
+        q0.th = std::thread([&q0, base, off] {
+            for (;;) {
+                PinLive::Job* j = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(q0.mu);
+                    q0.cv.wait(lk, [&] { return q0.stop || !q0.todo.empty(); });
+                    if (q0.stop) return;
+                    j = q0.todo.front();
+                    q0.todo.pop_front();
+                }
+                std::memcpy((uint8_t*) base + off[(size_t) j->dst], base + off[(size_t) j->src], j->n);
+                j->done.store(1, std::memory_order_release);
+            }
+        });
+        std::fprintf(stderr, "pin live: on (STRATA_PIN_LIVE=%d: %lld free slots, window %lld passes, victims unused for %lld)\n",
+                     pin_live_scratch(), (long long) A.n_scratch, (long long) q0.win, (long long) q0.age);
+    }
+    PinLive& q = *im.plive;
+    // the finished copies
+    size_t k = 0;
+    for (size_t i = 0; i < q.inflight.size(); ++i) {
+        PinLive::Job& j = *q.inflight[i];
+        if (!j.done.load(std::memory_order_acquire)) { q.inflight[k++] = std::move(q.inflight[i]); continue; }
+        int32_t& so = A.slot_of[(size_t) (j.layer * NX + j.e)];
+        if (so != j.src || A.gen[(size_t) j.src] != j.gen) {   // the source changed hands meanwhile: the copy is void
+            (j.promote ? q.pfree : q.ufree).push_back({ j.dst, 0 });
+            ++q.voided;
+            continue;
+        }
+        static const bool check = std::getenv("DS41_CHECK_ARENA") != nullptr;
+        if (check) {
+            static int64_t n_chk = 0, n_bad = 0;
+            std::vector<uint8_t> ref((size_t) im.blob);
+            im.blobs->read(j.layer, j.e, ref.data());
+            const bool good = std::memcmp((const uint8_t*) A.base + A.off[(size_t) j.dst], ref.data(), j.n) == 0;
+            ++n_chk; n_bad += !good;
+            if (!good) std::fprintf(stderr, "[pinlive-chk] L%d e%d slot %d BAD\n", j.layer, j.e, j.dst);
+            if (n_chk % 200 == 0) std::fprintf(stderr, "[pinlive-chk] %lld moved blobs checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
+        }
+        so = j.dst;
+        A.touch(j.dst);
+        A.touch(j.src);
+        (j.promote ? q.ufree : q.pfree).push_back({ j.src, q.epoch });
+        ++(j.promote ? q.promoted : q.demoted);
+        if (j.promote && q.promoted % 1000 == 0)
+            std::fprintf(stderr, "pin live: %lld experts moved into the pinned part (%lld out, %lld void; no free slot %lld, no cold victim %lld)\n",
+                         (long long) q.promoted, (long long) q.demoted, (long long) q.voided, (long long) q.no_slot, (long long) q.no_victim);
+    }
+    q.inflight.resize(k);
+    // the epoch: every stream that may read the arena has passed the switches made before its event
+    if (q.pending) {
+        bool all = true;
+        for (size_t i = 0; i < q.ev.size() && all; ++i) {
+            if (!q.ev_set[i]) continue;
+            if (!ipf_done(q.ev[i])) all = false;   // (clears "not ready": a later kernel check would end the engine on it)
+        }
+        if (all) { q.pending = false; q.done_epoch = q.epoch - 1; }
+    }
+    if (!q.pending) {
+        bool any = false;
+        for (const auto& f : q.pfree) any = any || f.epoch > q.done_epoch;
+        for (const auto& f : q.ufree) any = any || f.epoch > q.done_epoch;
+        if (any) {
+            const cudaStream_t ss[5] = { gp.s, gp.s_pf, gp.s_dn, gp.s_dc, gp.s_cp };
+            for (size_t i = 0; i < q.ev.size(); ++i) {
+                q.ev_set[i] = ss[i] != nullptr;
+                if (ss[i]) ck(cudaEventRecord(q.ev[i], ss[i]), "pin live event record");
+            }
+            q.pending = true;
+            ++q.epoch;
+        }
+    }
+    // an empty unpinned slot takes the coldest pinned expert of its size; that expert's slot is then free
+    if (q.ufree.empty() || im.last_use.empty() || !gp.cache) return;
+    int busy = 0;
+    for (const auto& j : q.inflight) busy += !j->promote;
+    for (size_t f = 0; f < q.ufree.size() && busy < 4; ++f) {
+        if (q.ufree[f].epoch > q.done_epoch || im.tick < q.ufree[f].not_before) continue;
+        const int32_t dst = q.ufree[f].slot;
+        const uint64_t cap = A.off[(size_t) dst + 1] - A.off[(size_t) dst];
+        const int64_t limit = im.tick - q.age * im.g.n_layers;
+        int64_t best = INT64_MAX, bi = -1;
+        int32_t bs = -1;
+        for (int64_t i = 0; i < (int64_t) A.slot_of.size(); ++i) {
+            const int32_t s = A.slot_of[(size_t) i];
+            if (s < 0 || s >= q.n_pinned) continue;
+            const int64_t u = im.last_use[(size_t) i];   // -1: not used by decode yet
+            if ((u >= 0 && u > limit) || u > best || (u == best && s < bs)) continue;
+            if (A.off[(size_t) s + 1] - A.off[(size_t) s] != cap) continue;
+            if ((uint64_t) im.bl[(size_t) im.g.cls(i / NX, i % NX)] > cap || gp.cache->slot_of(i / NX, i % NX) >= 0) continue;
+            bool taken = false;
+            for (const auto& j : q.inflight) taken = taken || j->src == s;
+            if (taken) continue;
+            best = u; bi = i; bs = s;
+        }
+        if (bi < 0) { ++q.no_victim; q.ufree[f].not_before = im.tick + 4 * im.g.n_layers; break; }
+        auto j = std::make_unique<PinLive::Job>();
+        j->layer = (int32_t) (bi / NX); j->e = (int32_t) (bi % NX);
+        j->src = bs; j->dst = dst;
+        j->gen = A.gen[(size_t) bs];
+        j->n = (size_t) im.bl[(size_t) im.g.cls(bi / NX, bi % NX)];
+        { std::lock_guard<std::mutex> lk(q.mu); q.todo.push_back(j.get()); }
+        q.cv.notify_one();
+        q.inflight.push_back(std::move(j));
+        q.ufree.erase(q.ufree.begin() + (long) f);
+        break;   // one scan a call
+    }
+}
+
+/// A miss of this call that sits in the unpinned part and recurs: start its copy into a free pinned slot
+static void pin_live_want(Ds41MoeImpl& im, int64_t layer, int32_t e) {
+    PinLive* qp = im.plive.get();
+    if (!qp || im.vmiss.empty() || im.lcalls.empty()) return;
+    PinLive& q = *qp;
+    Arena& A = im.gpu->arena;
+    const int64_t NX = im.g.n_experts;
+    const int32_t s = A.slot_of[(size_t) (layer * NX + e)];
+    if (s < 0 || A.slot_pinned(s)) return;
+    const int64_t m = im.vmiss[(size_t) (layer * NX + e)];
+    if (m < 0 || im.lcalls[(size_t) layer] + 1 - m > q.win) return;
+    for (const auto& j : q.inflight) if (j->src == s) return;
+    ++q.wanted;
+    const uint64_t need = (uint64_t) im.bl[(size_t) im.g.cls(layer, e)];
+    int at = -1;
+    for (size_t f = 0; f < q.pfree.size() && at < 0; ++f) {
+        const int32_t d = q.pfree[f].slot;
+        if (q.pfree[f].epoch <= q.done_epoch && A.off[(size_t) d + 1] - A.off[(size_t) d] == need) at = (int) f;
+    }
+    if (at < 0) { ++q.no_slot; return; }
+    auto j = std::make_unique<PinLive::Job>();
+    j->layer = (int32_t) layer; j->e = e;
+    j->src = s; j->dst = q.pfree[(size_t) at].slot;
+    j->gen = A.gen[(size_t) s];
+    j->n = (size_t) need;
+    j->promote = true;
+    { std::lock_guard<std::mutex> lk(q.mu); q.todo.push_front(j.get()); }
+    q.cv.notify_one();
+    q.inflight.push_back(std::move(j));
+    q.pfree.erase(q.pfree.begin() + at);
+}
+
 /// D3: gpu_run_n for a PER-EXPERT model (DS4 = 9 gate/up format classes).  Same union sharing as gpu_run_n -
 /// each distinct expert is fetched/read ONCE, a group with one entry per token that routed to it - but the
 /// grouped kernel takes ONE layout per launch, so the groups are split by format class and one
@@ -4998,6 +5837,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     const int64_t K = im.g.top_k;
     const int64_t B = im.blob;                        // staging stride
     const int   NE = nt * (int) K;
+    const bool xq_made = im.xq_layer == layer && im.xq_nt == nt;   // STRATA_XQ_EARLY: gp.d_xq is this call's already
+    im.xq_layer = -1;
+    if (!pass_reads_fit(im, layer, nt, ids, true)) return false;
     const double t0 = now_ms();
     Ds41MoeStats st;
     ++im.run_seq;   // spec_read tags its stash slots with the call that will use them (one call per layer per pass)
@@ -5026,6 +5868,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     static long xp_n = 0, xp_nu = 0, xp_cpu = 0, xp_file = 0;
     double xt = xprof ? now_ms() : 0;
     auto xmark = [&](int i) { if (xprof) { const double t = now_ms(); xp[i] += t - xt; xt = t; } };
+
+    late_next(im);
+    if (!im.late.out) pin_live_pump(im);   // (STRATA_LATE: the pool may still read a blob the pump would move)  STRATA_PIN_LIVE: finished moves are published before anything below looks at the arena
 
     // ---- distinct experts, first-seen order (entries keep their routing index j = t*K + k) ----
     int32_t ue[kMaxEnt], ent_u[kMaxEnt];
@@ -5056,6 +5901,12 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         else if (gp.helper && gp.helper->s->holds[(size_t) (layer * im.g.n_experts + e)]) cls[u] = REMOTE;
         else { cls[u] = CPU; miss[nmiss++] = u; }
     }
+    for (int j = 0; j < im.pf_early_n; ++j) {   // STRATA_PF_EARLY: did this layer use what was sent ahead for it?
+        bool hit = false;
+        for (int u = 0; u < nu; ++u) hit = hit || (from_pf[u] && ue[u] == im.pf_e[j]);
+        im.ea_share.result(hit);
+    }
+    im.pf_early_n = 0;
     // ---- STRATA_GPU_TIER_STATS: would the device plan (the snapshot taken behind the router) take this call, and does
     // it agree with the classification just made?  Measurement only: nothing below reads these. ----
     int gts_take = -1;   // -1 off, 0 the host path, 1 the device plan would serve the whole call
@@ -5163,6 +6014,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     }
     // ---- the PCIe share of the distinct misses (same budget rule as gpu_run) ----
     int np = 0;
+    bool late_in = false;   // STRATA_LATE: the pool was busy for the layer before when the split was chosen
     if (!fixed) {
         int eligible = 0;
         for (int i = 0; i < nmiss; ++i)
@@ -5174,8 +6026,41 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         // --tier-batch-pcie (cfg.tier_batch_pcie), which also governs every DSpark/serve decode and verify call.
         static const double d3_env = std::getenv("STRATA_TIER_BATCH_PCIE") ? std::atof(std::getenv("STRATA_TIER_BATCH_PCIE")) : 1.0;
         const double d3_frac = im.cfg.tier_batch_pcie >= 0.0 ? std::min(1.0, im.cfg.tier_batch_pcie) : d3_env;
+        int sp_copy = -1;   // STRATA_SPLIT_LIVE: the copies chosen for this call (-1: the fixed share)
+        if (im.split && nt <= ds41_split::kRows && !im.prompt_pass) {
+            SplitLive& S = *im.split;
+            ds41_split::Call c;
+            const double MB = 1.0 / 1048576.0, now = now_ms();
+            c.rows = nt; c.eligible = eligible;
+            for (int i = 0; i < nmiss; ++i) {
+                const double mb = (double) BLX(ue[miss[i]]) * MB;
+                if (gp.arena.dma_ok(layer, ue[miss[i]], true)) c.mb += mb / eligible;
+                else if (gp.arena.ptr(layer, ue[miss[i]])) c.cpu_mb += mb;
+                else c.bus_mb += mb;   // on the drive: read, then copied
+            }
+            if (late_busy(im)) { c.pool_rest_ms = std::max(0.0, im.late.due - now); late_in = true; }   // STRATA_LATE
+            c.bus_rest_ms = S.bus.rest(now, im.pf_n > 0 && S.bus.guessed > now && !ipf_done(gp.ev_pf));
+            const ds41_split::Choice ch = ds41_split::choose(S.s, c);
+            sp_copy = ch.copy;
+            S.t_choice = now; S.pool_pred = ch.copy >= 0 ? ch.pool_ms : 0.0;
+            if (eligible > 0) {
+                if (S.el.empty()) { S.el.assign((size_t) im.g.n_layers, 0); S.cp.assign((size_t) im.g.n_layers, 0); }
+                if (ch.copy < 0) ++S.fixed;
+                else {
+                    ++S.calls; S.rest += c.bus_rest_ms; S.card += ch.card_ms; S.pool += ch.pool_ms;
+                    S.el[(size_t) layer] += eligible; S.cp[(size_t) layer] += ch.copy;
+                    S.s.chosen(nt, c.cpu_mb > 0 || ch.copy < eligible);
+                }
+                if (S.level >= 2)
+                    std::fprintf(stderr, "split: layer %lld rows %d missing %d either %d copy %d | bus rest %.3f ms, card %.3f, processor %.3f ms\n",
+                                 (long long) layer, nt, nmiss, eligible, ch.copy, c.bus_rest_ms, ch.card_ms, ch.pool_ms);
+            }
+            if (ch.copy >= 0 && c.bus_mb + ch.copy * c.mb > 0)
+                S.bus.add_needed(now, c.bus_rest_ms, S.s.bus.at(c.bus_mb + ch.copy * c.mb));
+        }
         int budget;
-        if (im.cfg.dither) {
+        if (sp_copy >= 0) budget = sp_copy;
+        else if (im.cfg.dither) {
             const double want = (double) eligible * d3_frac + im.pcie_carry;
             budget = (int) std::floor(want);
             im.pcie_carry = want - budget;
@@ -5197,8 +6082,16 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         // vram_lru admission window, so the DMA also admits them to VRAM - and the one-offs go to the CPU pool
         // (FreeToken's BY_RECENCY rule; the admission filter is our recency signal).  STRATA_TIER_QSTAR_RECENCY=0: the
         // old order (the last-seen misses first).
+        // STRATA_LRU_FREQ: the misses used most lately cross first (equal ones: newest first), they are the ones worth a place
+        const float fq = lru_freq();
+        if (fq > 0.0f && !load_first && budget < eligible && nmiss > 1 && im.cfg.vram_lru && !im.vuse.f.empty() && !im.lcalls.empty()) {
+            const int64_t at = im.lcalls[(size_t) layer] + 1;
+            float use[kMaxEnt];
+            for (int i = 0; i < nmiss; ++i) use[miss[i]] = im.vuse.now((size_t) (layer * im.g.n_experts + ue[miss[i]]), at, fq);
+            std::stable_sort(miss, miss + nmiss, [&](int32_t a, int32_t b) { return use[a] < use[b]; });   // walked from the end
+        }
         static const bool qs_recency = !(std::getenv("STRATA_TIER_QSTAR_RECENCY") && std::getenv("STRATA_TIER_QSTAR_RECENCY")[0] == '0');
-        if (qs_recency && !load_first && budget < eligible && !im.vmiss.empty() && !im.lcalls.empty()) {
+        if (qs_recency && fq == 0.0f && !load_first && budget < eligible && !im.vmiss.empty() && !im.lcalls.empty()) {
             static const int64_t win = std::getenv("STRATA_LRU_WIN") ? std::atoll(std::getenv("STRATA_LRU_WIN")) : 4;
             const int64_t lc_next = im.lcalls[(size_t) layer] + 1;
             for (int pass = 0; pass < 2 && np < budget; ++pass)
@@ -5216,6 +6109,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             }
         }
     }
+    if (im.plive && nt <= 8)   // STRATA_PIN_LIVE: the recurring misses left to the pool because they are not pinned
+        for (int i = 0; i < nmiss; ++i)
+            if (cls[miss[i]] == CPU) pin_live_want(im, layer, ue[miss[i]]);
     // ---- file-tier misses (in neither VRAM nor the arena) ON THE CARD: read in parallel (8 threads, split
     // blobs) into pinned h_fstage WHILE the hit kernels are launched and run, then DMA'd behind the PCIe share and
     // run in its grouped launch.  They used to be acquire()'d one at a time on the critical path before the pool
@@ -5224,7 +6120,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     int fg_u[kMaxFg], nfg = 0;
     if (file_gpu) {
         for (int u = 0; u < nu; ++u)
-            if (cls[u] == CPU && !gp.arena.ptr(layer, ue[u]) && nfg < kMaxFg && (!fixed || gpu_des[u])) { cls[u] = FILEG; fg_u[nfg++] = u; }   // h_fstage: kMaxFg blobs
+            if (cls[u] == CPU && !gp.arena.ptr(layer, ue[u]) && nfg < kMaxFg && (!fixed || gpu_des[u]) && nfg < fstage_slots(gp, B)) { cls[u] = FILEG; fg_u[nfg++] = u; }
     }
     // arena_adapt (as gpu_run): every lookup is a use; each FILEG blob is read STRAIGHT into the arena slot of the
     // layer's least-recently-used arena expert not routed now (its slot big enough) - the DMA then sources it there,
@@ -5233,24 +6129,25 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // routed NOW (never a victim), and FILEG experts are not LRU-admitted.
     const bool adapt = im.cfg.arena_adapt && gp.arena.base;
     const uint8_t* fg_src[kMaxFg];
-    int32_t fg_vic[kMaxFg];
+    int32_t fg_vic[kMaxFg], fg_slot[kMaxFg];   // the arena expert whose slot blob b takes, and that slot (-1: none)
     if (im.cfg.arena_adapt) {
         const int64_t NXA = im.g.n_experts;
         if (im.last_use.empty()) im.last_use.assign((size_t) (im.g.n_layers * NXA), -1);
         ++im.tick;
         for (int u = 0; u < nu; ++u) im.last_use[(size_t) (layer * NXA + ue[u])] = im.tick;
     }
-    if (nfg > 0) fstage_ensure(gp, (size_t) kMaxFg * (size_t) B);
     bool any_vic = false;
     // a blob a spec_read (STRATA_D3_SPEC) already brought in sits in the stash: the DMA sources it there, and under
     // arena_adapt it is copied into its victim slot after the DMAs are queued (fg_copy); the rest are read now
     uint8_t* fg_copy[kMaxFg] = {};
     int fread_b[kMaxFg], nfr = 0;
+    if (gp.spec && SpecStash::yields())   // all of them before the first take(): while that waits, readers begin queued ones
+        for (int b = 0; b < nfg; ++b)
+            if (gp.spec->give_back(layer, ue[fg_u[b]], im.run_seq)) ++im.st.spec_dropped;
     for (int b = 0; b < nfg; ++b) {
         fg_vic[b] = adapt ? arena_victim(im, layer, (uint64_t) BLX(ue[fg_u[b]]), fg_vic, b) : -1;
-        uint8_t* vslot = fg_vic[b] >= 0
-            ? (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])]]
-            : nullptr;
+        fg_slot[b] = fg_vic[b] >= 0 ? gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])] : -1;
+        uint8_t* vslot = fg_slot[b] >= 0 ? (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) fg_slot[b]] : nullptr;
         const uint8_t* stashed = gp.spec ? gp.spec->take(layer, ue[fg_u[b]], im.run_seq) : nullptr;
         if (stashed) {
             ++im.st.spec_hits;
@@ -5262,6 +6159,15 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         any_vic = any_vic || fg_vic[b] >= 0;
     }
+    if (gp.spec && SpecStash::yields()) {
+        im.st.spec_dropped += gp.spec->settle(im.run_seq, nfr > 0);
+        static const bool said = (std::fprintf(stderr, "ds41_moe: STRATA_D3_SPEC_YIELD: in use\n"), true);
+        (void) said;
+    }
+    auto reads_home = [&]() {   // this call's reads are done: the read-ahead may go on
+        gp.rpool->wait();
+        if (gp.spec) gp.spec->resume();
+    };
     if (im.trace) {   // trace_open: 'C' layer nt nu, then per distinct expert {expert, first row, class, from_pf}
         int32_t rec[4 + 4 * kMaxEnt];
         int n = 0;
@@ -5273,7 +6179,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         std::fwrite(rec, 4, (size_t) n, im.trace);
         // 'D' nt K, then nt*K expert ids row-major: which ROW routes which expert, for the draft-row
-        // questions (GAMEPLAN A5: what the trailing rows alone cost) that the per-expert 'C' record cannot answer
+        // questions (what do the trailing rows alone cost?) that the per-expert 'C' record cannot answer
         const int32_t dh[3] = { 'D', nt, (int32_t) K };
         std::fwrite(dh, 4, 3, im.trace);
         std::fwrite(ids, 4, (size_t) NE, im.trace);
@@ -5290,19 +6196,19 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // STRATA_FG_PART_DMA=1 (Maya #570): a read blob's parts are DMA'd as they come home (the parts home so
     // far in one copy each run) instead of the whole blob after the pool's last part - the copy overlaps the rest of
     // the read, and the arena misses queued ahead of a file-tier one no longer wait for every read of the call.  The
-    // same bytes into the same slot, in the same launches: exact.
+    // same bytes into the same slot, in the same launches: exact.  With STRATA_D3_DMA_EARLY: in its issue 4.
     static const bool part_dma = std::getenv("STRATA_FG_PART_DMA") && std::getenv("STRATA_FG_PART_DMA")[0] == '1';
     int fg_parts = 0;
     int fg_ri[kMaxFg];   // blob b -> its index among the read blobs (-1 = stashed: nothing to wait for)
-    std::atomic<int>* fg_pd = nullptr;   // [nfr * fg_parts] part home, then [nfr] parts home per read blob
+    std::atomic<int>* fg_pd = nullptr;   // [nfr * fg_parts] part home, then [nfr] parts home per read blob, then their sum
     if (nfr > 0) {
         if (!gp.rpool) gp.rpool = std::make_unique<ReadPool>();
         // STRATA_D3_PARTS: a call's read budget in parts (default 32 = the readers, split over its blobs)
         static const int d3_parts = std::getenv("STRATA_D3_PARTS") ? std::max(1, std::atoi(std::getenv("STRATA_D3_PARTS"))) : 32;
         const int parts = std::max(1, std::min(d3_parts, d3_parts / nfr));
         uint64_t lo, hi;
-        if (part_dma && parts <= 64 && im.blobs->part_range(layer, ue[fg_u[fread_b[0]]], 0, parts, lo, hi)) {
-            const size_t need = (size_t) nfr * (size_t) (parts + 1);
+        if (part_dma && parts <= ds41_parts::kMaxSplit && im.blobs->part_range(layer, ue[fg_u[fread_b[0]]], 0, parts, lo, hi)) {
+            const size_t need = (size_t) nfr * (size_t) (parts + 1) + 1;
             if (gp.fg_pd_n < need) {
                 gp.fg_pd.reset(new std::atomic<int>[need]);
                 gp.fg_pd_n = need;
@@ -5310,6 +6216,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             fg_pd = gp.fg_pd.get();
             for (size_t i = 0; i < need; ++i) fg_pd[i].store(0, std::memory_order_relaxed);
             fg_parts = parts;
+            static const bool said = (std::fprintf(stderr, "ds41_moe: STRATA_FG_PART_DMA: in use\n"), true);
+            (void) said;
             for (int b = 0; b < nfg; ++b) fg_ri[b] = -1;
             for (int i = 0; i < nfr; ++i) fg_ri[fread_b[i]] = i;
         }
@@ -5321,6 +6229,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 fg_pd[r].store(1, std::memory_order_release);
                 home.fetch_add(1, std::memory_order_release);
                 home.notify_one();
+                std::atomic<int>& all = fg_pd[(size_t) nfr * (size_t) (parts + 1)];
+                all.fetch_add(1, std::memory_order_release);
+                all.notify_one();
             }
         });
     }
@@ -5340,10 +6251,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // copy at once on s_dn (flushed), and only then quantize, the hit kernels, the prefetch LRU copies, the file-tier
     // copies (after their reads) and the PCIe-site kernels, each waiting for an event recorded right after its OWN
     // copies.  The same kernels on the same groups, pointers and bytes: exact.  Planned only when the call's staging
-    // copies fit both banks (no bank is reused inside the call, so no reuse wait is needed) and no part-wise file DMA
-    // (STRATA_FG_PART_DMA) is on; otherwise the legacy path below.
+    // copies fit both banks (no bank is reused inside the call, so no reuse wait is needed); otherwise the legacy path below.
     static const bool early_env = std::getenv("STRATA_D3_DMA_EARLY") && std::getenv("STRATA_D3_DMA_EARLY")[0] == '1';
-    const bool early = early_env && dn && !fg_pd && np + nfg > 0 && np + nfg <= 2 * gp.d3_bank;
+    const bool early = early_env && dn && np + nfg > 0 && np + nfg <= 2 * gp.d3_bank;
     if (dn && !early) {
         ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 dn barrier record");
         ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[0], 0), "d3 dn barrier wait");
@@ -5352,10 +6262,11 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     if (!early) {   // (STRATA_D3_DMA_EARLY: issued with the plan below)
         dtr_router_b(im);   // STRATA_DMA_TRACE: the call's first submission
         std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
-        ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
+        if (!xq_made) ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
         // STRATA_CPU_Q8_1: the host quantizer's bytes - the same the pool's native_quant_act writes for a Q8_K-activation
         // class (an EXL3 / Q2_0 / Q8_0-activation pool class reads its own type; the card reads these either way)
-        if (cpu::cpu_q8_1_on()) upload_q8_1_rows(gp, gp.h_x, H, nt);
+        if (xq_made) {}   // STRATA_XQ_EARLY
+        else if (cpu::cpu_q8_1_on()) upload_q8_1_rows(gp, gp.h_x, H, nt);
         else quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);   // > 8 rows: 8 per quantizer call
     }
     // STRATA_D3_PF_SPLIT=1 (default off): only the hits served from a prefetch slot wait for the prefetch DMAs - the
@@ -5370,13 +6281,14 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // STRATA_CPU_SHARE_FIRST=1 (after Basalt b3ffc0021, +1.2% there): they are built here and the pool's
     // gate/up phase is published BEFORE the card's launches below, so the workers compute while this thread spends
     // its time launching; the join (and the down phase) stays where the pool ran.  Exact: the jobs read only this
-    // call's activation copy (h_x, set above), the CPU experts' arena / ftmp blobs and the routing - none of which the
-    // launches write (their copies touch d_stage, VRAM slots, and the arena slots of PCIe / unrouted experts) - and
+    // call's activation copy (h_x; with STRATA_D3_DMA_EARLY it is set here - the early path's own copy comes after the
+    // plan, and until 0.96 the jobs were quantized from the layer before's x), the CPU experts' arena / ftmp blobs and
+    // the routing - none of which the launches write (their copies touch d_stage, VRAM slots, and the arena slots of PCIe / unrouted experts) - and
     // the pool's tasks, row ranges and kernels are the same.  Default off: the old order.
     static const bool cpu_first = std::getenv("STRATA_CPU_SHARE_FIRST") && std::getenv("STRATA_CPU_SHARE_FIRST")[0] == '1';
     bool dfu[kMaxEnt] = {};
     int mdj[DeferWork::kMaxJ], mnj = 0, mne = 0;
-    int nj = 0, ns = 0;   // ns: the distinct CPU experts so far (acquire's staging slot; a split job shares its blob)
+    int nj = 0, ns = 0;   // ns: the drive's experts so far (acquire's staging slot; a split job shares its blob)
     auto cpu_jobs = [&] {
         // STRATA_DEFER=N with STRATA_DEFER_MULTI=1 (DeferWork): in a multi-row pass, the CPU misses of lowest weight - at most N
         // deferred entries per token, arena-held, each routed by <= cpu::MAXT of the pass's rows - leave this layer's pool
@@ -5420,7 +6332,6 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         // ---- the pool on the CPU misses: one job per distinct expert (split into jobs of <= cpu::MAXT tokens, kJobSplit),
         // its class's fmt + per-(token,class) quant ----
-        { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
         if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
         std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
         bool q2_done[kMaxTok] = {};   // a Q2_0-class job reads the token's ActQ (act_quant_any), not a native act slot
@@ -5428,7 +6339,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             if (cls[u] != CPU || dfu[u]) continue;
             const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
             bool from_file = false;
-            const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
+            const uint8_t* blob = acquire(im, layer, ue[u], ns, &from_file);
+            ns += from_file;
             cpu::ExpertJobMulti* jb = nullptr;
             for (int j = 0; j < NE; ++j) {
                 if (ent_u[j] != u) continue;
@@ -5458,12 +6370,32 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
     };
     bool cpu_started = false;
+    bool cpu_built = false;   // STRATA_CPU_SHARE_MID: the jobs are made (issue 5)
     double cpu_c0 = 0;
-    if (cpu_first) {
+    // STRATA_SPLIT_CLOCK=1 (default off): the pool notes when it is done, and STRATA_SPLIT_LIVE learns that time; without it the time to
+    // the join, which under STRATA_CPU_SHARE_FIRST covers this thread's launches too
+    static const bool split_clock = std::getenv("STRATA_SPLIT_CLOCK") && std::getenv("STRATA_SPLIT_CLOCK")[0] == '1';
+    bool cpu_clock = false;
+    // not for a call whose processor part reads the drive first (STRATA_FILE_GPU=0, or more than kMaxFg such experts): the
+    // card would wait for those reads
+    bool cpu_now = cpu_first;
+    if (late_busy(im)) cpu_now = false;   // STRATA_LATE: the card's launches first, not the wait for the layer before
+    for (int u = 0; cpu_now && u < nu; ++u) cpu_now = cls[u] != CPU || gp.arena.ptr(layer, ue[u]) != nullptr;
+    if (cpu_now) {
+        if (early) std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);   // (the last call's copies out of h_x are done: ev_sum above)
         cpu_jobs();
         if (nj > 0) {
             if (im.l3warm) im.l3warm->halt();   // STRATA_D3_L3WARM: as below, the warming stops before the pool runs
+            late_join(im);
+            static const bool said = (std::fprintf(stderr, "ds41_moe: STRATA_CPU_SHARE_FIRST: in use%s\n", im.pool->pool_dep() ? "" : " (without STRATA_POOL_DEP)"), true);
+            (void) said;
             cpu_c0 = now_ms();
+            cpu_clock = split_clock && im.split && im.pool->pool_dep();   // (a batch in two halves has no end of its own)
+            if (cpu_clock) {
+                static const bool said_clock = (std::fprintf(stderr, "ds41_moe: STRATA_SPLIT_CLOCK: in use\n"), true);
+                (void) said_clock;
+                im.pool->stamp_end(true);
+            }
             im.pool->start_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
             cpu_started = true;
         }
@@ -5481,18 +6413,37 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     int64_t lc = 0;
     int32_t lru_new[kMaxEnt], lru_old[kMaxEnt], lru_dem[kMaxEnt];
     int n_lru = 0;
-    auto arena_slot = [&](int32_t e) { return gp.arena.base ? gp.arena.slot_of[(size_t) (layer * NXL + e)] : -1; };
-    auto admit_ok = [&](int32_t e) { const int64_t m = im.vmiss[(size_t) (layer * NXL + e)]; return m >= 0 && lc - m <= kLruWin; };
+    // STRATA_ARENA_EXCLUSIVE: an expert whose RAM slot a drive read of this call takes (fg_vic) has no RAM copy any more: if the
+    // LRU below evicts it too, it is demoted like any other without one (it would be on the drive only)
+    const int ngave = arena_excl(im) ? nfg : 0;
+    auto arena_slot = [&](int32_t e) {
+        return gp.arena.base ? ds41_excl::slot_left(e, gp.arena.slot_of[(size_t) (layer * NXL + e)], fg_vic, ngave) : -1;
+    };
+    // STRATA_LRU_FREQ=<keep> (default 0 = off): the victim is the resident used least LATELY (counts that fade by <keep> a
+    // pass, equal ones by last use), and a miss takes its place only when it was used at least as much.  Placement only:
+    // the same experts are computed (a route bias that favours residents sees other residents, as with any placement).
+    const float freq = lru ? lru_freq() : 0.0f;
+    auto admit_ok = [&](int32_t e) {
+        if (im.hold) return false;   // STRATA_SCORE_ARMS
+        if (freq > 0.0f) return true;   // lru_victim decides
+        const int64_t m = im.vmiss[(size_t) (layer * NXL + e)];
+        return m >= 0 && lc - m <= kLruWin;
+    };
     auto lru_victim = [&](int32_t incoming) -> int32_t {
         int32_t v = -1;
         int64_t best = INT64_MAX;
+        float least = 0.0f;
         const int ci = im.g.cls(layer, incoming);
         for (int64_t e = 0; e < NXL; ++e) {
             if (gp.cache->slot_of(layer, e) < 0 || im.g.cls(layer, e) != ci) continue;   // same class = same slot size
             const int64_t u = im.vlast[(size_t) (layer * NXL + e)];
             if (u >= im.tick) continue;   // routed by this pass, or already taken by it
-            if (u < best) { best = u; v = (int32_t) e; }
+            if (freq > 0.0f) {
+                const float n = im.vuse.now((size_t) (layer * NXL + e), lc, freq);
+                if (v < 0 || n < least || (n == least && u < best)) { least = n; best = u; v = (int32_t) e; }
+            } else if (u < best) { best = u; v = (int32_t) e; }
         }
+        if (freq > 0.0f && v >= 0 && im.vuse.now((size_t) (layer * NXL + incoming), lc, freq) < least) return -1;
         return v;
     };
     if (lru) {
@@ -5502,6 +6453,12 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         if (im.lcalls.empty()) im.lcalls.assign((size_t) im.g.n_layers, 0);
         lc = ++im.lcalls[(size_t) layer];
         for (int u = 0; u < nu; ++u) im.vlast[(size_t) (layer * NXL + ue[u])] = im.tick;
+        if (freq > 0.0f) {
+            static const bool said = (std::fprintf(stderr, "ds41_moe: STRATA_LRU_FREQ: in use (%.2f)\n", (double) freq), true);
+            (void) said;
+            im.vuse.size((size_t) (im.g.n_layers * NXL));
+            for (int u = 0; u < nu; ++u) im.vuse.used((size_t) (layer * NXL + ue[u]), lc, freq);
+        }
     }
     // The launches' metadata goes into the pinned h_meta block at monotonic offsets (never reused within this call;
     // the call ends with a stream sync, so the next call can start over) and up in ONE async copy per launch - it was
@@ -5513,7 +6470,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     // STRATA_D3_DMA_EARLY's plan (record mode, `early`): launch_group / pcie_launch / launch_site / pf_lru decide exactly
     // as below but record their launches (metadata already in h_meta) and copies instead of issuing them.  A PCIe-site
     // copy is tagged with the PCIe launch that follows it (the launch whose wave it belongs to).
-    struct ECopy { void* dst; const void* src; size_t n; cudaMemcpyKind k; bool fg; int launch; };
+    struct ECopy { void* dst; const void* src; size_t n; cudaMemcpyKind k; bool fg; int launch; int ri = -1; int32_t e = -1; };   // ri, e: STRATA_FG_PART_DMA, a blob being read
     struct ELaunch { int c, ng; size_t ne, o_ptr, o_st, o_ng, o_dst, o_tok; int kind; };   // kind: 0 hit, 1 prefetched hit (PF_SPLIT), 2 PCIe site
     std::vector<ECopy> e_cp, e_gs;   // the PCIe site's copies (s_dn) / the prefetch LRU copies (s)
     std::vector<ELaunch> e_ln;
@@ -5668,8 +6625,9 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                             }
                         }
                         uint8_t* to = (uint8_t*) gp.d_stage + (size_t) (bank * bank_w + si) * (size_t) B;
-                        if (fri >= 0) fg_part_copy(to, src, e, fri, BL);
+                        if (fri >= 0 && !early) fg_part_copy(to, src, e, fri, BL);
                         else cs_copy(to, src, (size_t) BL, cudaMemcpyHostToDevice, cls[u] == FILEG, "pcie dma");
+                        if (fri >= 0 && early) { e_cp.back().ri = fri; e_cp.back().e = e; }
                         dptr[u] = (unsigned long long) to;
                         ++si;
                     }
@@ -5737,13 +6695,13 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
         pf_lru();
         if (nfg > 0 && !fg_pd) {   // the file-tier blobs must be home before their DMAs are queued
-            if (nfr > 0) gp.rpool->wait();
+            if (nfr > 0) reads_home();
             im.st.file_tier += nfg;
             im.st.file_ms += now_ms() - tfg;
         }
         launch_site(PCIE);
         if (fg_pd) {   // STRATA_FG_PART_DMA: launch_site waited for every part (as it queued its copy); the pool is done
-            gp.rpool->wait();
+            reads_home();
             im.st.file_tier += nfg;
             im.st.file_ms += fg_home - tfg;
         }
@@ -5772,8 +6730,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         if (meta_at > kMetaW)
             ck(cudaMemcpyAsync((uint8_t*) gp.d_meta + kMetaW, gp.h_meta + kMetaW, meta_at - kMetaW, cudaMemcpyHostToDevice, gp.s),
                "early meta");
-        std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
-        ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
+        if (!cpu_now) std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
+        if (!xq_made) ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
         // ---- issue 2: the cross-call barrier (as the legacy one: s_dn waits for everything on `s` so far), then every
         // arena-miss copy at once.  A PCIe launch's event is recorded right after its own last copy - after its last
         // file-tier copy when it has one (those go in issue 4, behind their reads).
@@ -5791,21 +6749,22 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         int last_nf[kEarlyEv], last_fg[kEarlyEv], tr_at[kEarlyEv];
         for (int k = 0; k < kEarlyEv; ++k) last_nf[k] = last_fg[k] = tr_at[k] = -1;
         for (int i = 0; i < (int) e_cp.size(); ++i) (e_cp[(size_t) i].fg ? last_fg : last_nf)[e_cp[(size_t) i].launch] = i;
+        auto copies_queued = [&](int k) {   // PCIe launch k's last copy was just queued
+            ck(cudaEventRecord(gp.early_ev[(size_t) k], gp.s_dn), "early dma record");
+            tr_at[k] = dtr_open(im, gp.s_dn, 1);
+        };
         auto issue_cp = [&](int i) {
             const ECopy& c = e_cp[(size_t) i];
             ck(cudaMemcpyAsync(c.dst, c.src, c.n, c.k, gp.s_dn), c.fg ? "early file dma" : "early pcie dma");
-            const int k = c.launch;
-            if (i == (last_fg[k] >= 0 ? last_fg[k] : last_nf[k])) {
-                ck(cudaEventRecord(gp.early_ev[(size_t) k], gp.s_dn), "early dma record");
-                tr_at[k] = dtr_open(im, gp.s_dn, 1);
-            }
+            if (i == (last_fg[c.launch] >= 0 ? last_fg[c.launch] : last_nf[c.launch])) copies_queued(c.launch);
         };
         for (int i = 0; i < (int) e_cp.size(); ++i)
             if (!e_cp[(size_t) i].fg) issue_cp(i);
         wddm_flush(gp.s_dn, gp.s);   // the copies start now
         if (ds41_dma_trace_on()) t_issue = now_ms();
         // ---- issue 3: quantize, the hit kernels (behind the prefetch), the prefetch LRU copies ----
-        if (cpu::cpu_q8_1_on()) upload_q8_1_rows(gp, gp.h_x, H, nt);   // STRATA_CPU_Q8_1 (as the !early path)
+        if (xq_made) {}   // STRATA_XQ_EARLY: launched before the routing was home
+        else if (cpu::cpu_q8_1_on()) upload_q8_1_rows(gp, gp.h_x, H, nt);   // STRATA_CPU_Q8_1 (as the !early path)
         else quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);
         uint8_t* dm = (uint8_t*) gp.d_meta;
         auto emit = [&](const ELaunch& L) {
@@ -5829,13 +6788,73 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         for (const ECopy& c : e_gs)
             ck(cudaMemcpyAsync(c.dst, c.src, c.n, c.k, gp.s), c.k == cudaMemcpyDeviceToHost ? "lru demote" : "lru pf copy");
         // ---- issue 4: the file-tier copies, once their reads are home ----
-        if (nfg > 0) {
-            if (nfr > 0) gp.rpool->wait();
+        if (fg_pd) {   // STRATA_FG_PART_DMA: each blob's parts as they come home, whichever blob has some; stashed ones at once
+            ds41_parts::Blob bl[kMaxFg];
+            int left_l[kEarlyEv] = {}, left = 0;   // file-tier copies a launch still waits for / in all
+            auto one_done = [&](int k) { --left; if (--left_l[k] == 0) copies_queued(k); };
+            for (const ECopy& c : e_cp)
+                if (c.fg) { ++left; ++left_l[c.launch]; }
+            for (const ECopy& c : e_cp) {
+                if (!c.fg) continue;
+                if (c.ri >= 0) { bl[c.ri].home = fg_pd + (size_t) c.ri * (size_t) fg_parts; bl[c.ri].parts = fg_parts; continue; }
+                ck(cudaMemcpyAsync(c.dst, c.src, c.n, c.k, gp.s_dn), "early stash dma");
+                one_done(c.launch);
+            }
+            wddm_flush(gp.s_dn);
+            std::atomic<int>& all = fg_pd[(size_t) nfr * (size_t) (fg_parts + 1)];
+            double t_home = 0;   // when the last part was seen at home (the call's file_ms)
+            while (left > 0) {
+                const int seen = all.load(std::memory_order_acquire);   // before the look: a part that lands after it ends the wait
+                if (seen == nfr * fg_parts && t_home == 0) t_home = now_ms();
+                bool any = false;
+                for (const ECopy& c : e_cp) {
+                    if (!c.fg || c.ri < 0 || bl[c.ri].done()) continue;
+                    if (!ds41_parts::send(bl[c.ri], [&](int p, int q) {
+                            uint64_t lo, hi, lo2, hi2;
+                            im.blobs->part_range(layer, c.e, p, fg_parts, lo, hi);
+                            im.blobs->part_range(layer, c.e, q - 1, fg_parts, lo2, hi2);
+                            if (q == fg_parts) hi2 = (uint64_t) c.n;   // (as the whole-blob copy)
+                            if (hi2 > lo) ck(cudaMemcpyAsync((uint8_t*) c.dst + lo, (const uint8_t*) c.src + lo, (size_t) (hi2 - lo), c.k, gp.s_dn), "early part dma");
+                        })) continue;
+                    any = true;
+                    if (bl[c.ri].done()) one_done(c.launch);
+                }
+                if (any) wddm_flush(gp.s_dn);   // WDDM queues copies until something submits them: these must start now
+                else all.wait(seen, std::memory_order_acquire);
+            }
+            reads_home();
+            im.st.file_tier += nfg;
+            im.st.file_ms += (t_home > 0 ? t_home : now_ms()) - tfg;
+        } else if (nfg > 0) {
+            if (nfr > 0) reads_home();
             im.st.file_tier += nfg;
             im.st.file_ms += now_ms() - tfg;
             for (int i = 0; i < (int) e_cp.size(); ++i)
                 if (e_cp[(size_t) i].fg) issue_cp(i);
             wddm_flush(gp.s_dn);
+        }
+        // STRATA_CPU_SHARE_MID=1 (default off): the processor starts here - every copy and every kernel that can run now is
+        // out, and the launches below wait for those copies anyway.  Not with drive reads in the call (as before), nor
+        // when a job would read the drive.  The same jobs on the same input, only earlier: exact.
+        static const bool cpu_mid = [] {
+            const char* v = std::getenv("STRATA_CPU_SHARE_MID");
+            return v && std::atoi(v) != 0;
+        }();
+        bool mid = cpu_mid && !cpu_now && nfg == 0 && !late_busy(im);
+        for (int u = 0; mid && u < nu; ++u) mid = cls[u] != CPU || gp.arena.ptr(layer, ue[u]) != nullptr;
+        if (mid) {
+            wddm_flush(gp.s);   // the hit kernels start now, not behind the jobs' preparation
+            cpu_jobs();
+            cpu_built = true;
+            if (nj > 0 && nj <= cpu::ExpertPool::kMaxSplitMulti) {   // (more would run right here and hold the launches)
+                if (im.l3warm) im.l3warm->halt();
+                late_join(im);
+                cpu_c0 = now_ms();
+                im.pool->start_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
+                cpu_started = true;
+                static const bool said = std::fprintf(stderr, "ds41_moe: STRATA_CPU_SHARE_MID: on\n") > 0;   // once, when it acts
+                (void) said;
+            }
         }
         // ---- issue 5: the PCIe-site kernels, each behind its own copies ----
         int k = 0;
@@ -5858,7 +6877,33 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
     xmark(2);
     wddm_flush(gp.s, gp.s_dc);
-    if (!cpu_first) cpu_jobs();   // STRATA_CPU_SHARE_FIRST: built and started before the launches instead
+    if (im.ah_fn && im.ah_ev && ipf_done((cudaEvent_t) im.ah_ev)) {   // STRATA_PF_AHEAD: the next layer's likeliest experts
+        const std::function<void()> fn = std::move(im.ah_fn);
+        im.ah_fn = nullptr;
+        fn();
+    }
+    if (!cpu_now && !cpu_built) cpu_jobs();   // STRATA_CPU_SHARE_FIRST: built and started before the launches instead
+    // STRATA_PF_EARLY: everything of this layer is under way, and it has experts to wait for - now the next layer's guess.
+    // The prediction takes about 40 us on the card; it is awaited only while `busy` says the layer waits anyway.  Beside
+    // the processor's workers that is before the join (one thread of them fewer for that time), and only with
+    // STRATA_POOL_DEP: without it their second phase starts with this thread.  Else, and for one that came too late, after it.
+    bool ea = im.ea_launch && nmiss > 0 && im.ea_share.may();
+    void* ea_ev = nullptr;
+    auto ea_try = [&](auto busy) {
+        if (!ea || !busy()) return;
+        if (!ea_ev) ea_ev = im.ea_launch();
+        if (!ea_ev) { ea = false; return; }
+        const double t0 = now_ms();
+        while (!ipf_done((cudaEvent_t) ea_ev)) {
+            if (!busy() || now_ms() - t0 > 0.1) return;
+            _mm_pause();
+        }
+        ea = false;
+        im.ea_send();
+    };
+    auto ea_bus = [&] { return !ipf_done(gp.dn_ev[1]); };   // this call's needed copies
+    if (nj == 0) ea_try(ea_bus);
+    else if (cpu_started && im.pool->pool_dep()) ea_try([&] { return !im.pool->split_done(); });
     if (nj > 0 && ds41_dbg_x()) {
         std::fprintf(stderr, "[dbg_x] nt=%d nu=%d nj=%d nact_multi_n=%zu nfmt=%zu\n", nt, nu, nj,
                      im.nact_multi_n.size(), im.nact_multi_act.size());
@@ -5870,17 +6915,40 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
     }
     xmark(3);
+    auto split_learn = [&](double c0, double ms) {   // STRATA_SPLIT_LIVE: the processor's speed, and what it waited for
+        if (!im.split || !(im.split->t_choice > 0)) return;
+        SplitLive& S = *im.split;
+        double mb = 0;
+        for (int u = 0; u < nu; ++u)
+            if (cls[u] == CPU) mb += (double) BLX(ue[u]) / 1048576.0;
+        // with drive reads the launches waited for the drive: the start delay is not the processor's, and under
+        // STRATA_CPU_SHARE_FIRST neither is the time to the join
+        if (nfg == 0 || !cpu_started) S.s.pool[nt - 1].add(mb, ms);
+        if (nfg == 0 && !late_in) S.s.add_lead(c0 - S.t_choice);   // (STRATA_LATE: a start that waited for the layer before is no lead)
+        if (nfg == 0 && S.pool_pred > 0) { S.err += std::fabs(c0 + ms - S.t_choice - S.pool_pred); ++S.n_err; }
+    };
     if (cpu_started) {   // STRATA_CPU_SHARE_FIRST: the pool's gate/up phase ran under the launches; join it, then the rest
         im.pool->finish_split_multi_native();
         st.cpu_ms = now_ms() - cpu_c0;
+        double ms = st.cpu_ms;   // (covers the launches this thread made meanwhile)
+        if (cpu_clock) {
+            const double end = im.pool->last_end_ms();
+            im.pool->stamp_end(false);
+            if (end > cpu_c0) ms = std::min(ms, end - cpu_c0);
+        }
+        split_learn(cpu_c0, ms);
     } else {
         if (im.l3warm) im.l3warm->halt();   // STRATA_D3_L3WARM: the warming stops here; the pool reads what it cached
         if (nj > 0) {
+            late_join(im);
             const double c0 = now_ms();
             im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
             st.cpu_ms = now_ms() - c0;
+            split_learn(c0, st.cpu_ms);
         }
     }
+    if (nj > 0) ea_try(ea_bus);   // STRATA_PF_EARLY
+    if (im.split) im.split->t_choice = 0;
     xmark(4);
     if (nr > 0) {   // STRATA_DS41_REMOTE: the helper's rows
         RemoteHelper& r = *gp.helper;
@@ -5974,14 +7042,37 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             d.n_def += d.ne;
             d.cv.notify_one();
         }
+        // STRATA_SUM_ONE=1 (default off): the pass's sums as one launch that reads the pool's rows from the pinned
+        // buffer itself and takes the weights as arguments, instead of a copy a row, a copy of the weights and a launch
+        // a token.  The same sums, bit for bit.  Not with STRATA_DEFER_MULTI, whose rows are added by the calls below.
+        static const bool sum_one_on = [] {
+            const char* v = std::getenv("STRATA_SUM_ONE");
+            return v && std::atoi(v) != 0;
+        }();
+        const bool sum_one = sum_one_on && !im.defer;
+        if (sum_one_on) {
+            static const bool said = (std::fprintf(stderr, sum_one ? "ds41_moe: STRATA_SUM_ONE: on\n" : "ds41_moe: STRATA_SUM_ONE: off, STRATA_DEFER is on\n"), true);
+            (void) said;
+        }
+        uint8_t on_host[kMaxEnt] = {};
         for (int j = 0; j < NE; ++j) {
             if (wloc[j] == 0.0f) continue;
             if (cls[ent_u[j]] != CPU) continue;
             float* hrow = (float*) gp.h_parts + (size_t) j * (size_t) H;
+            if (sum_one) {
+                std::memcpy(hrow, im.parts_n.data() + (size_t) j * (size_t) H, (size_t) H * 4);
+                on_host[j] = 1;
+                continue;
+            }
             std::memcpy(hrow, im.parts_n.data() + (size_t) j * (size_t) H, (size_t) H * 4);
             ck(cudaMemcpyAsync((float*) gp.d_parts + (size_t) j * (size_t) H, hrow, (size_t) H * 4, cudaMemcpyHostToDevice,
                                gp.s), "cpu row h2d");
         }
+        if (sum_one) {
+            static_assert(kMaxEnt <= strata::kernels::kRowsSumMax, "a pass's rows must fit one sum launch");
+            strata::kernels::decode_rows_sum_pass((const float*) gp.d_parts, (const float*) gp.h_parts, wloc, on_host, nt, (int) K,
+                                                  H, (float*) out_dev, gp.s);
+        } else {
         const size_t o_w = 0;   // [0, kMetaW): the pass's weights (NE <= kMaxEnt floats); the launches' metadata sits above
         static_assert(sizeof(float) * kMaxEnt <= 1024, "the weights must fit below kMetaW");
         std::memcpy(gp.h_meta + o_w, wloc, sizeof(float) * (size_t) (NE + nwd));
@@ -5996,6 +7087,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 strata::kernels::decode_rows_add((const float*) gp.d_parts + (size_t) (NE + doff[t]) * (size_t) H,
                                                  dw + NE + doff[t], doff[t + 1] - doff[t], H,
                                                  (float*) out_dev + (size_t) t * (size_t) H, gp.s);
+        }
         }
         // STRATA_PASS_NOSYNC=1 (default off): as STRATA_SUM_NOSYNC for gpu_run - no host wait; ev_sum marks "out_dev holds
         // the pass's sums" and pass_v makes the dense stream wait on it (take_sum_event) before finish.  The host-side
@@ -6044,6 +7136,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             if (lru_dem[i] >= 0) {   // the arena slot changed hands: the demoted expert in, the promoted one out
                 gp.arena.slot_of[(size_t) (layer * NXL + lru_new[i])] = -1;
                 gp.arena.slot_of[(size_t) (layer * NXL + lru_old[i])] = lru_dem[i];
+                gp.arena.touch(lru_dem[i]);
                 if (!im.last_use.empty()) im.last_use[(size_t) (layer * NXL + lru_old[i])] = im.tick;
                 ++st.vram_demotes;
             }
@@ -6084,9 +7177,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         }
     }
     // arena_adapt: the stream is synced above (every DMA out of a victim slot is done) - the slots change hands
-    int32_t fg_slot[kMaxFg];
     for (int b = 0; b < nfg; ++b)
-        if (fg_vic[b] >= 0) fg_slot[b] = arena_publish_swap(im, layer, ue[fg_u[b]], fg_vic[b]);
+        if (fg_vic[b] >= 0) arena_publish_swap(im, layer, ue[fg_u[b]], fg_vic[b], fg_slot[b]);
     for (int b = 0; b < nfg; ++b)
         if (fg_vic[b] >= 0) arena_check_swap(im, layer, ue[fg_u[b]], fg_slot[b]);
     for (int j = 0; j < NE; ++j) {
@@ -6175,11 +7267,37 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
 // launches by event pairs), printed by release_chunk.  Timing only - the same work runs.
 struct ChunkProf { double file_gb = 0, rd_busy = 0; double wall = 0, file = 0, file_rd = 0, wait_copied = 0, sync = 0, kern = 0, resident_kern = 0; int64_t calls = 0, launches = 0;
                    double tc = 0, tc_gb = 0; int64_t tc_launches = 0, mmq_subruns = 0;
-                   double ccpu_ms = 0, ccpu_wait = 0; };   // + STRATA_CHUNK_CPU: the pool's busy time, the join's wait   // + the PTQ1_0 -> Q2_0 transcode inside MMQ
+                   double ccpu_ms = 0, ccpu_wait = 0;
+                   int64_t fz_merged = 0, fz_swq = 0, fz_gather = 0, fz_xl = 0;   // + STRATA_MMQ_FUSE's counts   // + STRATA_CHUNK_CPU: the pool's busy time, the join's wait   // + the PTQ1_0 -> Q2_0 transcode inside MMQ
+                   // + STRATA_PRESTAGE_NEXT: passes whose staged copies were still running when the routing came
+                   // (late) and the compute stream's stall on them (GPU time, when positive); the rest is Gpu::nx_n
+                   int64_t nx_late = 0;
+                   double nx_stall = 0;
+                   // the RAM arena's experts streamed to the card, [0] from pinned RAM, [1] from RAM that is not: how many, their
+                   // GB, the host time inside the copy call, and how many found an earlier copy still running (a call for
+                   // unpinned RAM waits for those first: that part of its time is the bus, not the missing pin)
+                   int64_t ar_n[2] = {0, 0}, ar_busy[2] = {0, 0};
+                   double ar_gb[2] = {0, 0}, ar_ms[2] = {0, 0}; };
 ChunkProf g_cprof;
 bool chunk_prof() { static const bool on = [] { const char* e = std::getenv("MIMO_CHUNK_PROF"); return e && *e == '1'; }(); return on; }
 
 #if defined(DS4_MOE_MMQ)
+// STRATA_MMQ_FUSE=1 (default off): three BIT-EXACT fusions in run_chunk's MMQ sub-runs (mmq_launch), after Basalt's
+// prefill_ffn.cpp / quantize_swiglu.cu:
+//   (i)   gate and up as ONE product of 2 * n_ff rows when they are the same type, one expert stride, and the up rows
+//         follow the gate rows (in the staged blob or in the PTQ1_0 -> Q2_0 copies): every output is still one tile's
+//         dot in the same K order (the MoE products run tile-only: mmq-deterministic.patch), n_ff % 128 == 0 keeps the
+//         same tile configs.  Off while GGML_CUDA_MMQ_STREAM_K_MOE=1 (the stream-k split depends on the tile count).
+//   (ii)  swiglu(_clamp) + quantize of h in one kernel writing the down product's q8_1 input (mmq::swiglu_quantize):
+//         no FP32 h round trip, same bytes.
+//   (iii) the call's input rows quantized once per q8_1 layout, then each sub-run gathers its rows (mmq::gather_q8)
+//         instead of quantizing R gathered rows; gate and up types of one layout share one q8_1 input (the type
+//         only picks the layout).  Only when the call's non-resident entries are at least n (else per sub-run).
+// Exactness: tools/v41/engine/test_ds41_mmqfuse.cpp compares every buffer old vs new byte for byte.
+bool mmq_fuse() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_MMQ_FUSE"); return !(v && v[0] == '0'); }();  // 0.96: on by default (bit-exact), STRATA_MMQ_FUSE=0 turns it off
+    return on;
+}
 // run_chunk MMQ on PTQ1_0 (type 143, not an MMQ type): the run's ternary matrices are transcoded on the card into
 // Q2_0 (ds41_transcode: same d, code = trit + 1 - every weight the same number) and multiplied as Q2_0.
 // STRATA_MMQ_PTQ1=0: classes with a PTQ1_0 matrix stay on MMVQ (the old behaviour).
@@ -6404,21 +7522,24 @@ void chunk_pstage_issue(Ds41MoeImpl& im, int64_t layer) {
 // token count).  STRATA_CHUNK_CPU_BIG=k2 (default k): the k of a batch over 1,024 tokens: its experts carry more rows and each
 // still costs a whole PCIe copy, so the right k grows with the batch (measured: k6 beats k3 from 1.3K tokens, k10 costs
 // 2.6 s on a short prompt).  A fixed k, not a timed split: the same prompt rounds the same way run after run.
+// STRATA_CHUNK_CPU_SHARE=1 (default 0; needs STRATA_CHUNK_CPU): in place of the fixed k the pool gets as many of the layer's
+// experts as make it and the bus end together, by the speeds measured in earlier layers (ds41_prompt_share.hpp); the split,
+// and with it the rounding, can then differ from run to run.  =2: by the starting speeds, all RAM taken as pinned: the
+// split depends only on the prompt and on which experts the card already holds.
 // The pool's rows land in the same parts rows the card's kernels would have written (scatter_rows_f32),
 // so the weighted sum is unchanged; routing is unchanged; the pool's arithmetic rounds differently from the card's
 // (the decode tier's CPU / PCIe mix does the same): same distribution, not bit-identical to the all-PCIe batch.
 struct ChunkCpuBuf {
     float* h = nullptr;        ///< pinned: the pool's rows, compact, this layer's class passes one after another
     int32_t* hj = nullptr;     ///< pinned: each row's parts row (entry j)
-    float* d = nullptr;        ///< device copy of h (scattered into c_parts from here)
-    int32_t* dj = nullptr;
-    int64_t hcap = 0, dcap = 0;  ///< rows h / d hold
+    int64_t hcap = 0;          ///< rows h holds (each card's copy of them: Gpu::c_cpu)
     int64_t off = 0;           ///< rows used by this layer's earlier class passes
     std::vector<cpu::ActQ> aq; ///< per token (Q2_0-class formats)
     std::vector<uint8_t> na;   ///< per token, kNativeActBytes (native formats)
     std::vector<cpu::ExpertJobMulti> jobs;
 };
 static ChunkCpuBuf g_ccpu;
+static prompt_share::Cpu g_share;   // STRATA_CHUNK_CPU_SHARE: the pool's speed (each card's bus: Gpu::sh_bus)
 
 // the STRATA_CHUNK_CPU knobs (read once; gpu_run_chunk and Ds41MoeTier::chunk_cpu_wants agree on them)
 struct ChunkCpuEnv { int k = 0; bool pg = false; int maxn = 1024; };
@@ -6433,17 +7554,20 @@ static const ChunkCpuEnv& chunk_cpu_env() {
     return e;
 }
 
-static void chunk_cpu_release() {   // the device rows (the deferred VRAM seed wants them); the pinned ones persist
-    if (g_ccpu.d) cudaFree(g_ccpu.d);
-    if (g_ccpu.dj) cudaFree(g_ccpu.dj);
-    g_ccpu.d = nullptr;
-    g_ccpu.dj = nullptr;
-    g_ccpu.dcap = g_ccpu.off = 0;
+// STRATA_CHUNK_XROWS=1 (default 0): a wide call without x_host may still use the pool - the pool's thread copies the rows
+// it needs from the card itself (gpu_run_chunk)
+static bool chunk_xrows_on() {
+    static const bool on = std::getenv("STRATA_CHUNK_XROWS") && std::atoi(std::getenv("STRATA_CHUNK_XROWS")) > 0;
+    return on;
+}
+
+static void chunk_cpu_release(Gpu& gp) {   // this card's rows (the deferred VRAM seed wants them); the pinned ones persist
+    gp.c_cpu.release([](void* p) { cudaFree(p); });
 }
 
 // room for `rows` rows of H floats past g_ccpu.off; a grow happens only at a layer's first rows (sized for every entry
 // of the call, `ne`, so the later class passes of the layer fit), never under rows still queued for upload
-static bool chunk_cpu_reserve(int64_t rows, int64_t ne, int64_t H) {
+static bool chunk_cpu_reserve(Gpu& gp, int64_t rows, int64_t ne, int64_t H) {
     const int64_t need = g_ccpu.off + rows;
     if (need > g_ccpu.hcap) {
         if (g_ccpu.off > 0) return false;
@@ -6460,19 +7584,19 @@ static bool chunk_cpu_reserve(int64_t rows, int64_t ne, int64_t H) {
         }
         g_ccpu.hcap = c;
     }
-    if (need > g_ccpu.dcap) {
-        if (g_ccpu.off > 0) return false;
-        chunk_cpu_release();
-        const int64_t c = std::max(rows, ne);
-        if (cudaMalloc((void**) &g_ccpu.d, (size_t) c * (size_t) H * 4) != cudaSuccess ||
-            cudaMalloc((void**) &g_ccpu.dj, (size_t) c * 4) != cudaSuccess) {
+    return gp.c_cpu.reserve(need, std::max(rows, ne), (size_t) H * 4, g_ccpu.off == 0, [](void** p, size_t b) {
+        if (cudaMalloc(p, b) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        // STRATA_STAGE_AHEAD's region goes first: without these rows the card computes the pool's experts, which rounds differently
+        if (ah_give_back() && cudaMalloc(p, b) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        if (strata::core::ExpertCache::trim_parked(INT64_MAX) > 0) {   // STRATA_CACHE_PARK gives way, as in try_malloc
+            std::fprintf(stderr, "ds4_moe: the processor's rows: no room beside the parked expert cache - it is given back\n");
+            if (cudaMalloc(p, b) == cudaSuccess) return true;
             (void) cudaGetLastError();
-            chunk_cpu_release();
-            return false;
         }
-        g_ccpu.dcap = c;
-    }
-    return true;
+        return false;
+    }, [](void* p) { cudaFree(p); });
 }
 
 // the arena expert's blob lies in the CUDA-registered prefix (a DMA out of it is async); the by-need layout is not a
@@ -6481,6 +7605,223 @@ static bool chunk_arena_pinned(const Arena& a, int64_t layer, int64_t e) {
     const uint8_t* p = a.ptr(layer, e);
     if (!p || !a.owner || a.owner->by_need) return true;
     return (uint64_t) (p - (const uint8_t*) a.base) + (uint64_t) a.blob <= a.owner->registered_bytes;
+}
+
+// ======================== STRATA_PRESTAGE_NEXT: the next layer's first batch during its dense half ========================
+//
+// STRATA_PRESTAGE_NEXT=1 (default off).  A prompt chunk streams each routed layer's arena experts (host RAM -> the
+// device halves c_stage) only once that layer's routing reaches the host, so the copy engine idles through every
+// dense half (192 GB, UD-IQ2_XXS: a 4K prompt is dense 1.87 s + experts 4.63 s, serial).  With this on, the end of
+// layer l's last class pass queues on s_cp - behind c_used[0], never blocking the host - the arena blobs of the next
+// routed layer's PREDICTED first batch into c_stage[0], at the very slot each would take: run_chunk's batch 0 of
+// that layer's first streaming class pass is its stream list's first c_half / SL experts, slot i = list position i,
+// and at >= ~1K rows nearly every expert of a layer is routed, so the prediction is "every non-resident arena expert
+// of the layer's lowest streaming class, ascending id".
+//   STRATA_PRESTAGE_NEXT_MIB (default 0 = by call size: 256 to 1,024 rows, 512 to 2,048, then 1024): at most this many
+//   MiB staged per layer (and never more than a half) - about what the bus moves in one dense half.
+//   STRATA_PRESTAGE_NEXT_MIN (rows, default 256): only calls of at least this many tokens stage.
+// Only blobs inside the CUDA-registered part of the arena are staged (a pageable source blocks the issuing thread
+// ~2.24 ms a copy, measured); an unpinned one leaves its slot empty and is copied as before.
+// EXACT (bit-identical to off): when the layer runs, run_chunk builds its lists exactly as before (resident set,
+// STRATA_CHUNK_CPU's selection, the region prestage, the file tier - none of it looks at this) and batch 0 copies
+// slot i from host RAM only when stream_e[i] was not staged from the same arena address at slot i (used in place) or
+// at a later slot j > i (a shifted prediction: an earlier predicted expert is not routed - a card-side copy of the
+// same bytes from slot j into slot i; slot j is still intact, batch 0 writes slots in ascending order).  Every launch
+// then gets the same experts, groups, pointers (same half, same slots) and so the same kernels (MMQ vs MMVQ,
+// J_best, stream-k split) as the off path; a mispredicted slot is simply overwritten by the copy the off path
+// makes anyway (same stream, so after the staging copy).  Staged but not routed / sent to the CPU pool: wasted
+// bytes, counted (STRATA_CHUNK_CPU's few-token experts are among them).  arena_adapt: a record is used only when no
+// arena_adapt call ran since it was staged (nx_tick), so no slot changed hands under it; the rebalance retires slots
+// only behind a device sync, and the address test drops an expert that moved.  Off with chunk_prestage (it owns a
+// half), while the layer prestage region (STRATA_PRESTAGE_GIB > 0) is live (it removes experts from the stream list),
+// when the next layer has more than STRATA_PRESTAGE_NEXT_FILE (default 96) file-tier experts, and for the rest of a
+// prompt once a layer is found to run in pieces (each piece but the last would stage for nothing).
+// Not done (needs the A/B): the staging is queued in one go at the end of layer l; pageable dense-half uploads
+// (upload_span / dset, c_dst / c_tokv) queue behind it on a FIFO copy engine.  Compare fd_dense and the dense prof
+// upload ms, not only the prompt time; STRATA_PRESTAGE_NEXT_MIB bounds it.
+struct NxEnv { bool on = false; int64_t mib = 0; int min = 256, file = 96; };
+static const NxEnv& nx_env() {
+    static const NxEnv e = [] {
+        NxEnv v;
+        const char* on = std::getenv("STRATA_PRESTAGE_NEXT");
+        v.on = on && on[0] == '1';
+        if (const char* m = std::getenv("STRATA_PRESTAGE_NEXT_MIB")) v.mib = std::max<int64_t>(0, std::atoll(m));
+        if (const char* m = std::getenv("STRATA_PRESTAGE_NEXT_MIN")) v.min = std::max(1, std::atoi(m));
+        if (const char* m = std::getenv("STRATA_PRESTAGE_NEXT_FILE")) v.file = std::max(0, std::atoi(m));
+        if (v.on) std::fprintf(stderr, "ds4_moe: STRATA_PRESTAGE_NEXT: the next layer's first batch (<= %lld MiB, 0 = by size; calls >= %d "
+                                       "rows; layers with <= %d file-tier experts) streams during its dense half\n",
+                               (long long) v.mib, v.min, v.file);
+        return v;
+    }();
+    return e;
+}
+
+// [p, p + len) lies inside CUDA-registered arena memory (strict: no owner / anonymous arena = no; the by-need layout
+// must lie inside ONE registered range - CUDA rejects a copy that runs past its registration (pinned.cu), even into a
+// touching one, so a blob across two is not staged)
+static bool nx_src_pinned(const Arena& a, const uint8_t* p, uint64_t len) {
+    if (!p || !a.owner || !a.base) return false;
+    const uint64_t off = (uint64_t) (p - (const uint8_t*) a.base);
+    if (!a.owner->by_need) return off + len <= a.owner->registered_bytes;
+    const auto& r = a.owner->pin_ranges;   // sorted by offset
+    auto it = std::upper_bound(r.begin(), r.end(), off,
+                               [](uint64_t v, const std::pair<uint64_t, uint64_t>& x) { return v < x.first; });
+    if (it == r.begin()) return false;
+    --it;
+    return off + len <= it->first + it->second;
+}
+
+// forget the staged record; `waste`: its staged slots count as wasted (MIMO_CHUNK_PROF) - a record dropped unused
+static void nx_drop(Gpu& gp, bool waste = false) {
+    if (waste)
+        for (int32_t e : gp.nx_e) gp.nx_n.wasted += e >= 0;
+    if (gp.nx_done) {   // (destroying a pending event is fine: its resources go once it completes)
+        cudaEventDestroy(gp.nx_done);
+        gp.nx_done = nullptr;
+    }
+    gp.nx_layer = gp.nx_ci = -1;
+    gp.nx_from = -1;
+    gp.nx_e.clear();
+    gp.nx_src.clear();
+}
+
+// the layer prestage region (Gpu::p_buf) may take experts out of the next layer's stream list: staging is skipped
+// unless it is off for this prompt (or configured off: STRATA_PRESTAGE_GIB <= 0, as the launcher sets)
+static bool nx_region_off(const Gpu& gp) {
+    static const bool cfg_off = [] { const char* e = std::getenv("STRATA_PRESTAGE_GIB"); return e && std::atof(e) <= 0; }();
+    return cfg_off || gp.p_off;
+}
+
+// ======================== STRATA_STAGE_AHEAD: the next layer's experts during its attention ========================
+//
+// STRATA_STAGE_AHEAD=1 (default off).  A long prompt needs nearly every expert of a layer (~364 of 384 at 16K rows), but
+// they are copied only after the layer's attention, while the bus did nothing during that attention (280 ms a layer at 16K).
+// With this on part of them is copied during it.  What STRATA_PRESTAGE_NEXT did not do, and why it gained nothing:
+//   - it queued its copies before the layer's weights went up (c_w), and every small upload of the attention's graphs
+//     waited behind them on the one host-to-card engine: here they start after the layer's sums are done, and then a few at a
+//     time, each time right behind the launch of an attention graph (Ds41Dense::set_launch_hook), so that the bus is free
+//     again when the next graph's inputs go up;
+//   - it filled one stage half (~20 experts): here both halves, and a region of up to STRATA_STAGE_AHEAD_MIB (1536) out of
+//     the VRAM that is free beyond STRATA_STAGE_AHEAD_KEEP_MIB (1536); less free = a smaller region or only the halves.
+// Exact: the call builds its lists as always, and every streamed expert ends up in the slot it always had - copied from the
+// region (card to card), there already, or from RAM as before - so groups, pointers and kernels do not change.
+// Only for calls of STRATA_STAGE_AHEAD_MIN rows (4096) or more, layers with every expert in RAM, and pinned blobs (a copy
+// out of RAM that is not pinned would hold the calling thread).
+struct AhEnv { bool on = false; int64_t mib = 1536, keep = 1536; int min = 4096; };
+static const AhEnv& ah_env() {
+    static const AhEnv e = [] {
+        AhEnv v;
+        const char* on = std::getenv("STRATA_STAGE_AHEAD");
+        v.on = on && std::atoi(on) > 0;
+        if (const char* m = std::getenv("STRATA_STAGE_AHEAD_MIB")) v.mib = std::max<int64_t>(0, std::atoll(m));
+        if (const char* m = std::getenv("STRATA_STAGE_AHEAD_KEEP_MIB")) v.keep = std::max<int64_t>(256, std::atoll(m));
+        if (const char* m = std::getenv("STRATA_STAGE_AHEAD_MIN")) v.min = std::max(1024, std::atoi(m));
+        return v;
+    }();
+    return e;
+}
+
+// forget the plan; what it had not used yet is counted
+static void ah_drop(Gpu& gp, size_t used) {
+    auto& A = gp.ah;
+    if (!A.plan.open()) return;
+    A.n.unused += (int64_t) (A.plan.sent - std::min(used, A.plan.sent));
+    A.n.unsent += (int64_t) A.plan.left();
+    A.plan.clear();
+}
+
+static void ah_send(Gpu& gp, size_t k) {
+    auto& A = gp.ah;
+    if (k == 0) return;
+    for (; k > 0 && A.plan.left() > 0; --k) {
+        const stage_ahead::Put& p = A.plan.put[A.plan.sent++];
+        uint8_t* const d = p.at >= 0 ? (uint8_t*) A.buf + p.at
+                                     : (uint8_t*) gp.c_stage[p.pos / A.plan.per_half] + (size_t) (p.pos % A.plan.per_half) * (size_t) A.sl;
+        ck(cudaMemcpyAsync(d, p.src, (size_t) A.bl, cudaMemcpyHostToDevice, gp.s_cp), "stage ahead dma");
+        ++A.n.sent;
+        A.n.bytes += A.bl;
+    }
+    wddm_flush(gp.s_cp);   // they run beside the graph just launched
+}
+
+// Called at the end of layer `layer`'s LAST class pass (its launches queued, before the final sync): stage the next
+// routed layer's predicted batch 0 (see the block above).  Never blocks: s_cp waits on c_used[0] on the device.
+// n: the rows the next layer's call will have (chunk_next_rows: fewer than this call's at the enc-skip cut, maybe none).
+// ccpu_pg: the pool takes the arena's unpinned experts (STRATA_CHUNK_CPU_PAGEABLE) at that n (the caller's own rule).
+static void chunk_nx_issue(Ds41MoeImpl& im, int64_t layer, int n, bool ccpu_pg) {
+    Gpu& gp = *im.gpu;
+    nx_drop(gp, true);   // a record nobody consumed (normally there is none here)
+    const NxEnv& ev = nx_env();
+    if (!ev.on || gp.nx_off || n < ev.min || im.cfg.chunk_prestage || !gp.arena.base || !gp.s_cp || !gp.c_ready || !nx_region_off(gp))
+        return;
+    const int64_t nl = chunk_next_routed(im, layer);
+    if (nl <= layer) return;   // the last routed layer: the next chunk's first layer comes after a stack change - not staged
+    // a next layer with a large file tier (more than STRATA_PRESTAGE_NEXT_FILE experts) is not staged: its waves sync
+    // s_cp and would wait for the staging.  A small one is: its first wave starts behind nx_before, ahead of the copies.
+    ++gp.nx_n.calls;
+    int nfile = 0;
+    for (int64_t e = 0; e < im.g.n_experts; ++e)
+        nfile += !(gp.cache && !im.cfg.no_cache && gp.cache->slot_of(nl, e) >= 0) && !gp.arena.ptr(nl, e);
+    if (nfile > ev.file) return;
+    const int64_t mib = ev.mib > 0 ? ev.mib : n > 2048 ? 1024 : n > 1024 ? 512 : 256;   // about one dense half of bus time
+    const int64_t NX = im.g.n_experts;
+    auto resident = [&](int64_t e) { return gp.cache && !im.cfg.no_cache && gp.cache->slot_of(nl, e) >= 0; };
+    // the first class pass that streams: chunk_classes runs the routed classes in ascending order; predicted = the
+    // lowest class with a non-resident expert (every expert routed)
+    int64_t CI = nl;
+    if (im.g.per_expert()) {
+        int c = INT32_MAX;
+        for (int64_t e = 0; e < NX; ++e)
+            if (!resident(e)) c = std::min(c, im.g.cls(nl, e));
+        if (c == INT32_MAX) return;
+        CI = c;
+    }
+    const int64_t BL = im.bl[(size_t) CI], SL = chunk_stride(im, CI);
+    const int64_t per_half = std::max<int64_t>(1, gp.c_half / SL);
+    const int64_t slots = std::min<int64_t>(per_half, (mib * 1048576) / SL);
+    if (slots <= 0) return;
+    std::vector<int32_t> se((size_t) slots, -1);
+    std::vector<const uint8_t*> ss((size_t) slots, nullptr);
+    int64_t pos = 0, nput = 0;
+    for (int64_t e = 0; e < NX && pos < slots; ++e) {   // order[1] of that pass: arena, not resident, ascending id
+        if (im.g.cls(nl, e) != (im.g.per_expert() ? CI : nl) || resident(e)) continue;
+        const uint8_t* src = gp.arena.ptr(nl, e);
+        if (!src) continue;
+        if (ccpu_pg && !chunk_arena_pinned(gp.arena, nl, e)) continue;   // _PAGEABLE: the pool's, not in the stream list
+        if (nx_src_pinned(gp.arena, src, (uint64_t) BL)) {
+            se[(size_t) pos] = (int32_t) e;
+            ss[(size_t) pos] = src;
+            ++nput;
+        }
+        ++pos;
+    }
+    if (!nput) return;
+    const bool prof = chunk_prof();
+    const int h = 0;   // run_chunk's batch 0 half (h0 = 0: chunk_prestage, the only thing that moves it, is off here)
+    if (!gp.nx_before) ck(cudaEventCreate(&gp.nx_before), "nx event");
+    ck(cudaEventRecord(gp.nx_before, gp.s_cp), "nx before");   // every earlier copy out of a bounce slot is done here
+    ck(cudaStreamWaitEvent(gp.s_cp, gp.c_used[h], 0), "nx wait used");
+    for (int64_t i = 0; i < pos; ++i)
+        if (ss[(size_t) i])
+            ck(cudaMemcpyAsync((uint8_t*) gp.c_stage[h] + (size_t) i * (size_t) SL, ss[(size_t) i], (size_t) BL,
+                               cudaMemcpyHostToDevice, gp.s_cp), "nx dma");
+    if (prof && cudaEventCreate(&gp.nx_done) == cudaSuccess) cudaEventRecord(gp.nx_done, gp.s_cp);
+    else gp.nx_done = nullptr;
+    se.resize((size_t) pos);
+    ss.resize((size_t) pos);
+    wddm_flush(gp.s_cp);   // submit now: the host goes on to the dense half and queues nothing more here
+    gp.nx_from = layer;
+    gp.nx_tick = im.tick;
+    gp.nx_layer = (int) nl;
+    gp.nx_ci = (int) CI;
+    gp.nx_half = h;
+    gp.nx_sl = SL;
+    gp.nx_bl = BL;
+    gp.nx_e = std::move(se);
+    gp.nx_src = std::move(ss);
+    ++gp.nx_n.layers;
+    gp.nx_n.staged += nput;
+    gp.nx_n.mb += nput * BL / 1048576;
 }
 
 // x_dev (run_chunk_xdev, a "wide" call, STRATA_WIDE_PROMPT): the n input rows are already on the card and the sums
@@ -6506,37 +7847,50 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     Ds41MoeStats st;
 
     ds41_heapcheck("chunk:enter", n);
+    // The buffers below are made all or none.  One that does not fit ends this call here, with nothing of this pass computed:
+    // chunk_split gives everything back and runs the rows in narrower pieces.
+    auto no_room = [&](const char* what) { gp.c_oom = what; return false; };
+    auto make = [&](const std::vector<ds41_tier_alloc::Want>& w) {
+        return ds41_tier_alloc::all_or_none(w, try_malloc, [](void* p) { cudaFree(p); });
+    };
     if (n > gp.c_tok) {   // (re)allocate the DEVICE buffers for n tokens (release_chunk gives them back)
-        for (void* p : {gp.c_x, gp.c_xq, gp.c_parts, gp.c_scratch, gp.c_dst, gp.c_tokv, gp.c_w, gp.c_out}) if (p) cudaFree(p);
-        gp.c_x = gp.c_xq = gp.c_scratch = gp.c_out = nullptr;   // a wide call leaves these out
+        for (void** p : {&gp.c_x, &gp.c_xq, &gp.c_parts, &gp.c_scratch, &gp.c_dst, &gp.c_tokv, &gp.c_w, &gp.c_out}) {
+            if (*p) cudaFree(*p);
+            *p = nullptr;       // (a wide call leaves c_x, c_xq, c_scratch and c_out out)
+        }
         gp.c_xq_ok = false;
-        gp.c_tok = n;
+        gp.c_tok = 0;
+        gp.c_mmvq_tok = 0;
         const int64_t ne = (int64_t) n * K;
-        if (!wide) ck(cudaMalloc(&gp.c_x, (size_t) n * (size_t) H * 4), "c_x");
-        if (!wide) ck(cudaMalloc(&gp.c_xq, (size_t) n * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");   // its ncols <= 8
-        ck(cudaMalloc(&gp.c_parts, (size_t) ne * (size_t) H * 4), "c_parts");
-        if (!wide) ck(cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(ne, im.g.n_ff)), "c_scratch");
         // MMQ (moe_mmq.cu Context::run) reads up to J_best - 1 (<= 127) ids past a product's last one: a run ending at
         // the buffer's end read past the allocation - "chunk sync: an illegal memory access" when it ended on a 2 MiB
         // page (upstream f4f17c0).  Every buffer passed as MMQ ids gets this slack.
         const int64_t ids_slack = 128;
-        ck(cudaMalloc(&gp.c_dst, sizeof(int32_t) * (size_t) (ne + ids_slack)), "c_dst");
-        ck(cudaMalloc(&gp.c_tokv, sizeof(int32_t) * (size_t) (ne + ids_slack)), "c_tok");
-        ck(cudaMalloc(&gp.c_w, sizeof(float) * (size_t) ne), "c_w");
-        if (!wide) ck(cudaMalloc(&gp.c_out, (size_t) n * (size_t) H * 4), "c_out");
+        std::vector<ds41_tier_alloc::Want> want;
+        if (!wide) want.push_back({&gp.c_x, (size_t) n * (size_t) H * 4, "c_x"});
+        if (!wide) want.push_back({&gp.c_xq, (size_t) n * strata::kernels::native_q8_1_bytes((int) H, 1), "c_xq"});   // its ncols <= 8
+        want.push_back({&gp.c_parts, (size_t) ne * (size_t) H * 4, "c_parts"});
+        if (!wide) want.push_back({&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(ne, im.g.n_ff), "c_scratch"});
+        want.push_back({&gp.c_dst, sizeof(int32_t) * (size_t) (ne + ids_slack), "c_dst"});
+        want.push_back({&gp.c_tokv, sizeof(int32_t) * (size_t) (ne + ids_slack), "c_tok"});
+        want.push_back({&gp.c_w, sizeof(float) * (size_t) ne, "c_w"});
+        if (!wide) want.push_back({&gp.c_out, (size_t) n * (size_t) H * 4, "c_out"});
+        if (const char* what = make(want)) return no_room(what);
+        gp.c_tok = n;
         gp.c_mmvq_tok = wide ? 0 : n;
     } else if (!wide) {   // a classic call after wide ones: the buffers they left out, at the c_tok capacity
         const int64_t T = gp.c_tok;
-        if (!gp.c_x) ck(cudaMalloc(&gp.c_x, (size_t) T * (size_t) H * 4), "c_x");
+        if (!gp.c_x && !try_malloc(&gp.c_x, (size_t) T * (size_t) H * 4, "c_x")) return no_room("c_x");
         if (gp.c_mmvq_tok < T) {   // none, or a wide call's (sized for its own n)
             for (void* p : {gp.c_xq, gp.c_scratch}) if (p) cudaFree(p);
-            gp.c_xq = gp.c_scratch = nullptr;
             gp.c_xq_ok = false;
-            ck(cudaMalloc(&gp.c_xq, (size_t) T * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");
-            ck(cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(T * K, im.g.n_ff)), "c_scratch");
+            gp.c_mmvq_tok = 0;
+            if (const char* what = make({{&gp.c_xq, (size_t) T * strata::kernels::native_q8_1_bytes((int) H, 1), "c_xq"},
+                                         {&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(T * K, im.g.n_ff), "c_scratch"}}))
+                return no_room(what);
             gp.c_mmvq_tok = T;
         }
-        if (!gp.c_out) ck(cudaMalloc(&gp.c_out, (size_t) T * (size_t) H * 4), "c_out");
+        if (!gp.c_out && !try_malloc(&gp.c_out, (size_t) T * (size_t) H * 4, "c_out")) return no_room("c_out");
     }
     ds41_heapcheck("chunk:devbufs", n);
     if (n > gp.c_pin_tok && !wide) {   // the PINNED landing pad persists across prompts (see Gpu::c_pin_tok)
@@ -6544,9 +7898,10 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             if (gp.c_hparts_pg) bounce_free_pageable((uint8_t*) gp.c_hparts);
             else cudaFreeHost(gp.c_hparts);
         }
-        gp.c_hparts = nullptr;
-        gp.c_pin_tok = n;
+        gp.c_pin_tok = 0;
         gp.c_hparts = (float*) host_stage_alloc((size_t) n * (size_t) H * 4, "c_hparts", gp.c_hparts_pg);   // the summed rows
+        if (!gp.c_hparts) return no_room("c_hparts (RAM)");
+        gp.c_pin_tok = n;
     }
     if (!gp.c_ready) {
         const char* mib = std::getenv("MIMO_CHUNK_STAGE_MIB");
@@ -6574,19 +7929,36 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 }
             }
         }
-        if (gp.c_bhalf <= 0) gp.c_bhalf = gp.c_half;   // the pinned bounce halves persist; keep their size
-        else gp.c_bhalf = std::min<int64_t>(gp.c_bhalf, gp.c_half);   // a stage smaller than the bounce would overflow it
+        // the pinned bounce halves persist: their real size, or less of it (a stage smaller than the bounce would overflow it)
+        gp.c_bhalf = gp.c_bcap > 0 ? std::min<int64_t>(gp.c_bcap, gp.c_half) : gp.c_half;
+        // STRATA_CHUNK_BOUNCE_MIB=N (off by default): the bounce halves only carry experts read from the drive, yet both are
+        // pinned at the stage's size (2 x 1 GiB) even when every expert is in the arena.  With no file tier: one blob a
+        // half, never read; with one: at most N MiB a half (more, smaller waves).  Exact either way: which bytes are
+        // copied does not depend on the wave size.
+        static const int64_t bounce_mib = std::getenv("STRATA_CHUNK_BOUNCE_MIB") ? std::atoll(std::getenv("STRATA_CHUNK_BOUNCE_MIB")) : 0;
+        if (bounce_mib > 0 && !gp.c_bounce[0]) {
+            const bool none = gp.arena.built && gp.arena.file_tier == 0 && gp.arena.used >= im.g.n_routed() * im.g.n_experts;
+            const int64_t want = std::max<int64_t>(im.blob, none ? 0 : bounce_mib << 20);
+            if (want < gp.c_bhalf) {
+                std::fprintf(stderr, "ds41_moe: chunk bounce halves %.0f -> %.0f MiB each (STRATA_CHUNK_BOUNCE_MIB; %s)\n",
+                             gp.c_bhalf / 1048576.0, want / 1048576.0, none ? "every expert is in the arena" : "experts on the drive");
+                gp.c_bhalf = want;
+            }
+        }
         // prestage: one device half holds a whole layer (every expert at the MMQ stride, <= blob + 1 MiB each)
         if (im.cfg.chunk_prestage)
             gp.c_half = std::max<int64_t>(gp.c_half, im.g.n_experts * (im.blob + 1048576));
         const int64_t ng = im.g.n_experts;
-        ck(cudaMalloc(&gp.c_ptr, sizeof(unsigned long long) * (size_t) ng), "c_ptr");
-        ck(cudaMalloc(&gp.c_start, sizeof(int32_t) * (size_t) (ng + 1)), "c_start");
-        ck(cudaMalloc(&gp.c_ng, sizeof(int32_t)), "c_ng");
+        // (a failure from here to c_ready leaves a half-made set: chunk_free_device gives back whatever is there)
+        if (const char* what = make({{&gp.c_ptr, sizeof(unsigned long long) * (size_t) ng, "c_ptr"},
+                                     {&gp.c_start, sizeof(int32_t) * (size_t) (ng + 1), "c_start"},
+                                     {&gp.c_ng, sizeof(int32_t), "c_ng"},
+                                     {&gp.c_stage[0], (size_t) gp.c_half + 1048576, "c_stage"},
+                                     {&gp.c_stage[1], (size_t) gp.c_half + 1048576, "c_stage"}}))
+            return no_room(what);
         for (int h = 0; h < 2; ++h) {
             // + 1 MiB: the MMQ slot stride rounds a blob up (<= ~0.3 MiB) and MMQ reads up to 4 KiB past a matrix;
             // zeroed once, so whatever MMQ reads past a blob decodes to finite numbers (llama.cpp zero-pads too)
-            ck(cudaMalloc(&gp.c_stage[h], (size_t) gp.c_half + 1048576), "c_stage");
             ck(cudaMemset(gp.c_stage[h], 0, (size_t) gp.c_half + 1048576), "c_stage zero");
             // The bounce halves are PINNED host memory, and the arena's pin already takes all but ~4 GiB of the GPU's
             // shared-memory budget on Windows (WDDM): two 1 GiB halves can fail there ("c_bounce: out of memory" -
@@ -6604,13 +7976,14 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 if (e != cudaSuccess) {
                     (void) cudaGetLastError();
                     gp.c_bounce[h] = bounce_alloc_pageable((size_t) want);
-                    if (!gp.c_bounce[h]) ck(e, "c_bounce");
+                    if (!gp.c_bounce[h]) return no_room("c_bounce (RAM)");
                     gp.c_bounce_pg[h] = true;
                 }
                 if (want < gp.c_bhalf || gp.c_bounce_pg[h])
                     std::fprintf(stderr, "ds4_moe: chunk bounce half %d: %.0f -> %.0f MiB%s (the pinned budget is full)\n", h,
                                  (double) gp.c_bhalf / 1048576.0, (double) want / 1048576.0, gp.c_bounce_pg[h] ? ", pageable" : "");
                 gp.c_bhalf = want;   // the other half (and later prompts) use at most this; a bigger half 0 is fine
+                gp.c_bcap = want;
             }
             ck(cudaEventCreateWithFlags(&gp.c_copied[h], cudaEventDisableTiming), "ev");
             ck(cudaEventCreateWithFlags(&gp.c_used[h], cudaEventDisableTiming), "ev");
@@ -6666,7 +8039,9 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
 #endif
     if (use_mmq) {
         SL = MP.SL;
-        int64_t cap = std::max<int64_t>(16384, n);
+        // (in pieces because the card is full: no more rows than the piece needs)
+        const int64_t cap_min = gp.c_mmvq_fit > 0 ? 512 : 16384;
+        int64_t cap = std::max<int64_t>(cap_min, n);
         // wide: a sub-run's rows are bounded by the call's largest expert run, not by its token count (the sub-run
         // split below keeps every launch under m_rows).  Up to 16384 tokens this is the classic cap; past it the MMQ
         // scratch (~35 KB a row) stops growing with the batch, and sub-runs split at m_rows instead of n rows.
@@ -6675,19 +8050,20 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             int32_t mx = 0;
             for (int64_t j = 0; j < NE; ++j)
                 if (ids[j] >= 0 && ids[j] < im.g.n_experts) mx = std::max(mx, ++c[(size_t) ids[j]]);
-            cap = std::max<int64_t>(16384, mx);
+            cap = std::max<int64_t>(cap_min, mx);
         }
         if (use_mmq && gp.m_rows < cap) {
             gp.free_mmq();
-            gp.m_rows = cap;
             const int64_t FF = GL.n_ff;
-            ck(cudaMalloc(&gp.m_gu, (size_t) cap * (size_t) (2 * FF) * 4), "m_gu");
-            ck(cudaMalloc(&gp.m_h, (size_t) cap * (size_t) FF * 4), "m_h");
-            ck(cudaMalloc(&gp.m_xg, mmq::q8_bytes(cap, H)), "m_xg");
-            ck(cudaMalloc(&gp.m_xu, mmq::q8_bytes(cap, H)), "m_xu");
-            ck(cudaMalloc(&gp.m_xd, mmq::q8_bytes(cap, FF)), "m_xd");
-            ck(cudaMalloc(&gp.m_bnd, sizeof(int32_t) * (size_t) (im.g.n_experts + 1)), "m_bnd");
-            ck(cudaMalloc(&gp.m_iota, sizeof(int32_t) * (size_t) (cap + 128)), "m_iota");   // + MMQ's id over-read (see c_dst)
+            if (const char* what = make({{&gp.m_gu, (size_t) cap * (size_t) (2 * FF) * 4, "m_gu"},
+                                         {&gp.m_h, (size_t) cap * (size_t) FF * 4, "m_h"},
+                                         {&gp.m_xg, mmq::q8_bytes(cap, H), "m_xg"},
+                                         {&gp.m_xu, mmq::q8_bytes(cap, H), "m_xu"},
+                                         {&gp.m_xd, mmq::q8_bytes(cap, FF), "m_xd"},
+                                         {&gp.m_bnd, sizeof(int32_t) * (size_t) (im.g.n_experts + 1), "m_bnd"},
+                                         {&gp.m_iota, sizeof(int32_t) * (size_t) (cap + 128), "m_iota"}}))   // + MMQ's id over-read (see c_dst)
+                return no_room(what);
+            gp.m_rows = cap;
             mmq::iota((int32_t*) gp.m_iota, cap + 128, gp.s);
             ds41_heapcheck("chunk:mmq-bufs", n);
             if (!gp.m_ctx) gp.m_ctx = new mmq::Context();   // never deleted (see Gpu::m_ctx)
@@ -6717,7 +8093,6 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         slot_e[(size_t) e] = sl;
         order[sl >= 0 ? 0 : gp.arena.ptr(layer, e) ? 1 : 2].push_back((int32_t) e);
     }
-    if (first_pass) rebal_count(im, layer, ids, NE);   // the conversation-adaptive arena's usage counts (all classes)
     // STRATA_ROUTE_LOG=<file> (diagnostic, off by default): every routed expert of this batch pass with its tier
     // (0 VRAM cache, 1 RAM arena, 2 file) and token count - turnbench's cross-turn overlap analysis reads it
     if (static FILE* rlog = std::getenv("STRATA_ROUTE_LOG") ? std::fopen(std::getenv("STRATA_ROUTE_LOG"), "a") : nullptr; rlog) {
@@ -6769,7 +8144,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     // a wide call's MMVQ inputs, made on its first MMVQ launch (VRAM-resident experts, a class MMQ does not cover, a
     // run that is not strided, a PTQ1_0 run with no room for m_tc): c_xq and c_scratch for THIS call's n tokens
     // (cap_entries stays NE = n * K, so the scratch layout, the kernels and their choices are the classic call's).  A
-    // failed allocation gives both back and fails this call with c_mmvq_oom set; chunk_xdev_split then reruns it in
+    // failed allocation gives both back and fails this call with c_mmvq_oom set; chunk_split then reruns it in
     // narrower pieces (the scratch is ~n * K rows, so it shrinks with the piece).
     bool mmvq_oom = false;
     auto ensure_mmvq = [&]() -> bool {
@@ -6778,8 +8153,24 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             for (void* p : {gp.c_xq, gp.c_scratch}) if (p) cudaFree(p);
             gp.c_xq = gp.c_scratch = nullptr;
             gp.c_mmvq_tok = 0;
-            const bool got = cudaMalloc(&gp.c_xq, (size_t) n * xq_col) == cudaSuccess &&
-                             cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(NE, im.g.n_ff)) == cudaSuccess;
+            auto take = [&]() {
+                return cudaMalloc(&gp.c_xq, (size_t) n * xq_col) == cudaSuccess &&
+                       cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(NE, im.g.n_ff)) == cudaSuccess;
+            };
+            bool got = take();
+            if (!got && ah_give_back()) {   // STRATA_STAGE_AHEAD's region first
+                (void) cudaGetLastError();
+                if (gp.c_xq) cudaFree(gp.c_xq);
+                gp.c_xq = gp.c_scratch = nullptr;
+                got = take();
+            }
+            if (!got && strata::core::ExpertCache::trim_parked(INT64_MAX) > 0) {   // STRATA_CACHE_PARK gives way, as in try_malloc
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "ds4_moe: MMVQ buffers: no room beside the parked expert cache - it is given back\n");
+                if (gp.c_xq) cudaFree(gp.c_xq);
+                gp.c_xq = gp.c_scratch = nullptr;
+                got = take();
+            }
             if (!got) {
                 (void) cudaGetLastError();
                 if (gp.c_xq) cudaFree(gp.c_xq);   // (c_scratch is null: its cudaMalloc failed or never ran)
@@ -6799,6 +8190,53 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     // MMQ over experts es[q0, q1) at ptrs[q0] + (q - q0) * SL: three products (gate, up -> SwiGLU -> down) over their
     // sorted entries [r0, r1); the down product writes each entry's parts row through c_dst
     std::vector<int32_t> mbnd;
+    // ---- STRATA_MMQ_FUSE (see mmq_fuse): what this call may fuse; every choice gives the old bytes
+    const int64_t FFc = GL.n_ff;
+    const bool fz = use_mmq && !use_fused && mmq_fuse();
+    const int lay_g = fz ? mmq::q8_layout(gt) : -1, lay_u = fz ? mmq::q8_layout(ut) : -1;
+    const bool fz_h = fz && mmq::q8_layout(dt) >= 0 && FFc % 4 == 0;          // (ii)
+    const bool fz_same = lay_g >= 0 && lay_g == lay_u;                          // gate and up read one q8_1 input
+    static const bool stream_k_moe = [] { const char* v = std::getenv("GGML_CUDA_MMQ_STREAM_K_MOE"); return v && v[0] == '1'; }();
+    const size_t gu_rowb = fz ? mmq::matrix_bytes(gt, 1, H) : 0;
+    const bool fz_m = fz && gt == ut && FFc % 128 == 0 && !stream_k_moe;     // (i), when the rows are contiguous
+    bool fz_x = lay_g >= 0 && lay_u >= 0;                                       // (iii)
+    if (fz_x) {   // quantize once only when the MMQ sub-runs would quantize at least n rows (non-resident entries)
+        int64_t nonres = 0;
+        for (int t = 1; t < 3; ++t)
+            for (int32_t e : order[t]) nonres += cnt[(size_t) e];
+        fz_x = nonres >= n;
+    }
+    void* xl_buf[2] = {nullptr, nullptr};   // the call's quantized input per slot (0: gate's layout, 1: up's)
+    bool xl_tried[2] = {false, false};
+    auto layer_xq = [&](int slot) -> void* {   // made on first use; nullptr = no room (quantize per sub-run)
+        if (xl_tried[slot]) return xl_buf[slot];
+        xl_tried[slot] = true;
+        void* b = nullptr;
+        if (slot == 0 && fz_same && n <= gp.m_rows) {
+            b = gp.m_xu;   // free: with one layout the up product reads m_xg
+        } else {
+            if (gp.m_xl_rows[slot] < n) {
+                if (gp.m_xl[slot]) cudaFree(gp.m_xl[slot]);
+                gp.m_xl[slot] = nullptr;
+                gp.m_xl_rows[slot] = 0;
+                // only with room to spare (1.5 GiB stays free: the dense pass buffer grows with the prompt); none ->
+                // quantize per sub-run, the same bytes
+                const size_t want = mmq::q8_bytes(n, H);
+                size_t fr = 0, tot = 0;
+                cudaMemGetInfo(&fr, &tot);
+                fr += gp.ah.cap;   // STRATA_STAGE_AHEAD's region counts as free: it goes when the pass buffer needs it
+                if (fr > want + ((size_t) 3 << 29) && cudaMalloc(&gp.m_xl[slot], want) == cudaSuccess) gp.m_xl_rows[slot] = n;
+                else { (void) cudaGetLastError(); gp.m_xl[slot] = nullptr; }
+            }
+            b = gp.m_xl[slot];
+        }
+        if (b) {
+            mmq::quantize(XD, nullptr, b, slot == 0 ? gt : ut, H, H, n, gp.s);
+            if (prof) ++g_cprof.fz_xl;
+        }
+        xl_buf[slot] = b;
+        return b;
+    };
     auto mmq_launch = [&](const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs, size_t q0,
                           size_t q1) {
         const int64_t r0 = first[(size_t) es[q0]], r1 = first[(size_t) es[q1 - 1]] + cnt[(size_t) es[q1 - 1]];
@@ -6840,8 +8278,18 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             return;
         }
 #endif
-        mmq::quantize(XD, tokr, gp.m_xg, gt, H, H, R, gp.s);
-        if (ut != gt) mmq::quantize(XD, tokr, gp.m_xu, ut, H, H, R, gp.s);
+        const void* xq_up = gp.m_xg;   // the up product's q8_1 input
+        if (void* xl = fz_x ? layer_xq(0) : nullptr) {   // STRATA_MMQ_FUSE (iii): gather, not re-quantize
+            mmq::gather_q8(xl, n, tokr, gp.m_xg, H, R, gp.s);
+            if (prof) ++g_cprof.fz_gather;
+        } else {
+            mmq::quantize(XD, tokr, gp.m_xg, gt, H, H, R, gp.s);
+        }
+        if (ut != gt && !fz_same) {   // (fz_same: m_xg already holds the bytes quantize would write for ut)
+            if (void* xl = fz_x ? layer_xq(1) : nullptr) mmq::gather_q8(xl, n, tokr, gp.m_xu, H, R, gp.s);
+            else mmq::quantize(XD, tokr, gp.m_xu, ut, H, H, R, gp.s);
+            xq_up = gp.m_xu;
+        }
         // PTQ1_0 matrices of the run -> their Q2_0 copies in m_tc (one launch per transcoded role; the staged blobs
         // are SL apart, the copies SL2 apart; same stream, so the copies are done before the products read them)
         const int nq = (int) (q1 - q0);
@@ -6867,18 +8315,33 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         p.bounds = (const int32_t*) gp.m_bnd;
         p.total_rows = R;
         p.max_rows = maxr;
-        p.w = MP.tg ? tc + MP.g2 : base; p.expert_bytes = MP.tg ? MP.SL2 : (size_t) SL;
+        const uint8_t* w_g = MP.tg ? tc + MP.g2 : base;
+        const uint8_t* w_u = MP.tu ? tc + MP.u2 : base + GL.up_off;
+        const size_t s_g = MP.tg ? MP.SL2 : (size_t) SL, s_u = MP.tu ? MP.SL2 : (size_t) SL;
+        p.w = w_g; p.expert_bytes = s_g;
         p.type = gt; p.w_rows = FF; p.w_cols = H; p.xq = gp.m_xg;
         p.ids = (const int32_t*) gp.m_iota; p.dst = (float*) gp.m_gu; p.ld_dst = 2 * FF;
-        gp.m_ctx->run(p, gp.s);
-        p.w = MP.tu ? tc + MP.u2 : base + GL.up_off; p.expert_bytes = MP.tu ? MP.SL2 : (size_t) SL;
-        p.type = ut; p.xq = ut != gt ? gp.m_xu : gp.m_xg; p.dst = (float*) gp.m_gu + FF;
-        gp.m_ctx->run(p, gp.s);
-        if (std::isfinite(GL.swiglu_limit))   // DeepSeek-V4 (every layer clamps at 10)
-            mmq::swiglu_clamp((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, GL.swiglu_limit, gp.s);
-        else
-            mmq::swiglu((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, gp.s);
-        mmq::quantize((const float*) gp.m_h, nullptr, gp.m_xd, dt, FF, FF, R, gp.s);
+        if (fz_m && s_g == s_u && w_u == w_g + (size_t) FF * gu_rowb) {   // STRATA_MMQ_FUSE (i): [gate | up] rows
+            p.w_rows = 2 * FF;
+            gp.m_ctx->run(p, gp.s);
+            p.w_rows = FF;
+            if (prof) ++g_cprof.fz_merged;
+        } else {
+            gp.m_ctx->run(p, gp.s);
+            p.w = w_u; p.expert_bytes = s_u;
+            p.type = ut; p.xq = xq_up; p.dst = (float*) gp.m_gu + FF;
+            gp.m_ctx->run(p, gp.s);
+        }
+        if (fz_h) {   // STRATA_MMQ_FUSE (ii): swiglu(_clamp) + quantize, h never leaves registers
+            mmq::swiglu_quantize((const float*) gp.m_gu, gp.m_xd, dt, R, FF, GL.swiglu_limit, gp.s);
+            if (prof) ++g_cprof.fz_swq;
+        } else {
+            if (std::isfinite(GL.swiglu_limit))   // DeepSeek-V4 (every layer clamps at 10)
+                mmq::swiglu_clamp((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, GL.swiglu_limit, gp.s);
+            else
+                mmq::swiglu((const float*) gp.m_gu, (float*) gp.m_h, R, FF, false, gp.s);
+            mmq::quantize((const float*) gp.m_h, nullptr, gp.m_xd, dt, FF, FF, R, gp.s);
+        }
         p.w = MP.td ? tc + MP.d2 : base + GL.down_off; p.expert_bytes = MP.td ? MP.SL2 : (size_t) SL;
         p.type = dt; p.w_rows = H; p.w_cols = FF; p.xq = gp.m_xd;
         p.ids = (const int32_t*) gp.c_dst + r0; p.dst = (float*) gp.c_parts; p.ld_dst = H;
@@ -7105,35 +8568,66 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     static const int ccpu_big = std::getenv("STRATA_CHUNK_CPU_BIG") ? std::max(0, std::atoi(std::getenv("STRATA_CHUNK_CPU_BIG"))) : ccpu_k;
     static const int ccpu_big_n = std::getenv("STRATA_CHUNK_CPU_BIG_N") ? std::atoi(std::getenv("STRATA_CHUNK_CPU_BIG_N")) : 1024;
     const int ccpu_now = ccpu_k > 0 && n > ccpu_big_n ? ccpu_big : ccpu_k;   // STRATA_CHUNK_CPU=0 is off at every size (ds41_local.py sets it under 170 GB)
+    static const int share = prompt_share::parse([](const char* k) { return (const char*) std::getenv(k); });
+    if (gp.sh_open && cudaEventQuery(gp.sh_ev[1]) == cudaSuccess) {   // an earlier layer's copies: how fast they were
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, gp.sh_ev[0], gp.sh_ev[1]) == cudaSuccess) gp.sh_bus.took(gp.sh_gb[0], gp.sh_gb[1], ms);
+        else (void) cudaGetLastError();
+        gp.sh_open = false;
+    } else if (gp.sh_open) {
+        (void) cudaGetLastError();   // not done yet: the next layer asks again
+    }
     static bool ccpu_said = false;
     if (first_pass) g_ccpu.off = 0;   // the last layer's rows were consumed before its final sync
     std::thread ccpu_th;
     int64_t ccpu_rows = 0, ccpu_r0 = 0;
     double ccpu_ms = 0;
-    if ((ccpu_now > 0 || ccpu_pg) && n <= ccpu_maxn && im.pool && x_host && !im.cfg.saliency && !arena_e.empty()) {
+    const bool xrows = wide && !x_host && chunk_xrows_on();
+    if ((ccpu_now > 0 || ccpu_pg) && n <= ccpu_maxn && im.pool && (x_host || xrows) && !im.cfg.saliency && !arena_e.empty()) {
         std::vector<int32_t> keep, ce;
         int ccls = -1;
-        for (int32_t e : arena_e) {
-            bool c = cnt[(size_t) e] <= ccpu_now || (ccpu_pg && !chunk_arena_pinned(gp.arena, layer, e));
+        std::vector<char> sh;   // STRATA_CHUNK_CPU_SHARE's choice, by place in arena_e (empty: the fixed k)
+        if (share && ccpu_now > 0) {
+            std::vector<prompt_share::Item> it;
+            const bool ahead = share == 1 && gp.ah.plan.open() && gp.ah.plan.layer == layer && gp.ah.tick == im.tick;   // STRATA_STAGE_AHEAD
+            for (int32_t e : arena_e)
+                it.push_back({(int32_t) cnt[(size_t) e], share == 2 || chunk_arena_pinned(gp.arena, layer, e),
+                              ahead && gp.ah.plan.take(e, 0, gp.arena.ptr(layer, e)) >= 0});
+            sh = prompt_share::choose(it, (double) BL / 1e9, n, g_share, gp.sh_bus);
+        }
+        for (size_t at = 0; at < arena_e.size(); ++at) {
+            const int32_t e = arena_e[at];
+            bool c = (sh.empty() ? cnt[(size_t) e] <= ccpu_now : sh[at] != 0) || (ccpu_pg && !chunk_arena_pinned(gp.arena, layer, e));
             const int k = im.g.cls(layer, e);
             if (c && ccls >= 0 && k != ccls) c = false;   // one format (one activation) per pool batch
             if (c) { ccls = k; ce.push_back(e); ccpu_rows += cnt[(size_t) e]; }
             else keep.push_back(e);
         }
-        if (!ce.empty() && chunk_cpu_reserve(ccpu_rows, NE, H)) {
+        if (share == 1 && ccpu_rows < prompt_share::kLearnRows) g_share.idle(n);
+        bool room = !ce.empty();   // the pool's activations first: without RAM for them the card computes these experts too
+        if (room) {
+            try {
+                if (cpu::q2_native_kernels(im.fl[(size_t) ccls].gu_type)) {
+                    if ((int64_t) g_ccpu.aq.size() < n) g_ccpu.aq.resize((size_t) n);
+                } else if ((int64_t) g_ccpu.na.size() < (int64_t) n * (int64_t) cpu::kNativeActBytes) {
+                    g_ccpu.na.resize((size_t) n * cpu::kNativeActBytes);
+                }
+            } catch (const std::bad_alloc&) { room = false; }
+        }
+        if (room && chunk_cpu_reserve(gp, ccpu_rows, NE, H)) {
             if (!ccpu_said) {
                 ccpu_said = true;
                 std::fprintf(stderr, "ds4_moe: STRATA_CHUNK_CPU=%d%s: batch experts of <= %d tokens (%d over 1,024)%s on the CPU pool (batches <= %d tokens)\n",
                              ccpu_k, ccpu_pg ? " +PAGEABLE" : "", ccpu_k, ccpu_big, ccpu_pg ? " and the arena's unpinned ones" : "", ccpu_maxn);
+                if (share)
+                    std::fprintf(stderr, "ds4_moe: STRATA_CHUNK_CPU_SHARE=%d: those limits are not used; the pool and the bus end each layer together, by %s speeds\n",
+                                 share, share == 1 ? "measured" : "fixed");
             }
             arena_e = std::move(keep);
             ccpu_r0 = g_ccpu.off;
             g_ccpu.off += ccpu_rows;
             const cpu::NativeFmt& fc = im.fl[(size_t) ccls];
             const bool q2 = cpu::q2_native_kernels(fc.gu_type);
-            if (q2 && (int64_t) g_ccpu.aq.size() < n) g_ccpu.aq.resize((size_t) n);
-            if (!q2 && (int64_t) g_ccpu.na.size() < (int64_t) n * (int64_t) cpu::kNativeActBytes)
-                g_ccpu.na.resize((size_t) n * cpu::kNativeActBytes);
             std::vector<char> need((size_t) n, 0);
             g_ccpu.jobs.clear();
             int64_t r = ccpu_r0;
@@ -7157,12 +8651,35 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                     ++jb->nt;
                 }
             }
-            ccpu_th = std::thread([&im, &fc, q2, need = std::move(need), x_host, H, n, r0 = ccpu_r0, rows = ccpu_rows, &ccpu_ms]() {
-                const double c0 = now_ms();
+            if (xrows && !gp.s_xr) ck(cudaStreamCreateWithFlags(&gp.s_xr, cudaStreamNonBlocking), "xrows stream");
+            ccpu_th = std::thread([&im, &fc, q2, need = std::move(need), x_host, x_dev, xs = xrows ? gp.s_xr : nullptr, H, n, r0 = ccpu_r0,
+                                   rows = ccpu_rows, &ccpu_ms]() {
+                // STRATA_CHUNK_XROWS: the needed input rows, packed, into this pass's own pinned result rows: there are at most
+                // `rows` of them (each entry has one token), and the results are written only after the quantization below has
+                // read them.  x_dev is complete (the dense half waited for its graph) and not written before this call returns,
+                // and the thread is joined before the results are uploaded.  Neighbouring tokens go in one copy.
+                float* const xh = g_ccpu.h + (size_t) r0 * (size_t) H;
+                if (xs) {
+                    if (im.cfg.device >= 0) ck(cudaSetDevice(im.cfg.device), "xrows device");
+                    size_t at = 0;
+                    for (int t = 0; t < n;) {
+                        if (!need[(size_t) t]) { ++t; continue; }
+                        int e = t + 1;
+                        while (e < n && need[(size_t) e]) ++e;
+                        ck(cudaMemcpyAsync(xh + at * (size_t) H, x_dev + (size_t) t * (size_t) H, (size_t) (e - t) * (size_t) H * 4,
+                                           cudaMemcpyDeviceToHost, xs), "xrows d2h");
+                        at += (size_t) (e - t);
+                        t = e;
+                    }
+                    ck(cudaStreamSynchronize(xs), "xrows sync");
+                }
+                const double c0 = now_ms();   // (the pool's own time: STRATA_CHUNK_CPU_SHARE learns its speed from it)
+                size_t xi = 0;
                 for (int t = 0; t < n; ++t) {
                     if (!need[(size_t) t]) continue;
-                    if (q2) cpu::act_quant_any(x_host + (size_t) t * H, (int) H, g_ccpu.aq[(size_t) t]);
-                    else cpu::native_quant_act(fc, x_host + (size_t) t * H, g_ccpu.na.data() + (size_t) t * cpu::kNativeActBytes);
+                    const float* x = xs ? xh + xi++ * (size_t) H : x_host + (size_t) t * H;
+                    if (q2) cpu::act_quant_any(x, (int) H, g_ccpu.aq[(size_t) t]);
+                    else cpu::native_quant_act(fc, x, g_ccpu.na.data() + (size_t) t * cpu::kNativeActBytes);
                 }
                 std::memset(g_ccpu.h + (size_t) r0 * (size_t) H, 0, (size_t) rows * (size_t) H * 4);
                 im.pool->run_split_multi_native(fc, g_ccpu.jobs.data(), (int) g_ccpu.jobs.size());
@@ -7210,10 +8727,12 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 if (q >= 0 && rs.state[ra_s][(size_t) q].load(std::memory_order_acquire) != 3) {
                     ra_q[k] = q;
                     ++g_ra.hit;
+                    g_ra.n_hit += rs.narrow[ra_s];
                 } else {
                     ra_wpos[k] = ra_wv.size();
                     ra_wv.push_back(order[2][k]);
                     ++g_ra.miss;
+                    g_ra.n_miss += rs.narrow[ra_s];
                 }
             }
         }
@@ -7300,13 +8819,19 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             }
             if (ok) {
                 const size_t np = wm_piece.size(), nb = (size_t) piece + 8192;
-                const int nth = (int) std::min<size_t>((size_t) wave_threads, np);
+                int nth = (int) std::min<size_t>((size_t) wave_threads, np);
                 if (gp.wm_bytes != nb) {
                     for (uint8_t* p : gp.wm_buf) ds41_sys::aligned_free(p);
                     gp.wm_buf.clear();
                     gp.wm_bytes = nb;
                 }
-                while ((int) gp.wm_buf.size() < nth) gp.wm_buf.push_back((uint8_t*) ds41_sys::aligned_alloc(4096, nb));
+                while ((int) gp.wm_buf.size() < nth) {
+                    uint8_t* const b = (uint8_t*) ds41_sys::aligned_alloc(4096, nb);
+                    if (!b) break;
+                    gp.wm_buf.push_back(b);
+                }
+                nth = std::min(nth, (int) gp.wm_buf.size());   // RAM is short: fewer readers; none = the parts reader below
+                if (nth > 0) {
                 rnext.store(0);
                 for (int k = 0; k < nth; ++k)
                     readers.emplace_back([&, np, k]() {
@@ -7332,8 +8857,9 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                         }
                     });
                 return;
+                }
             }
-            wm_seg.clear();   // a blob without a file layout: this wave reads in parts
+            wm_seg.clear();   // no such buffer, or a blob without a file layout: this wave reads in parts
             wm_piece.clear();
         }
         rnext.store(w0 * P);
@@ -7355,21 +8881,119 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     if (nW && pf_slab < 0) {
         // the bounce slots are shared by every class pass: the previous pass returned (non-last passes do not
         // sync) with its DMAs out of them possibly still queued on s_cp - the readers must not overwrite them yet
-        ck(cudaStreamSynchronize(gp.s_cp), "bounce free");
+        if (gp.nx_layer >= 0 && gp.nx_before) ck(cudaEventSynchronize(gp.nx_before), "bounce free");   // only STRATA_PRESTAGE_NEXT's copies are behind it
+        else ck(cudaStreamSynchronize(gp.s_cp), "bounce free");
         t_rd0 = now_ms();
         start_wave();
     }
+    // STRATA_PRESTAGE_NEXT: the staged batch 0 of this (layer, class) - used slot by slot below where it holds exactly
+    // what the off path copies there; any other pass that streams overwrites half 0, so the record goes either way
+    bool nx_ok = false;
+    std::vector<int32_t> nx_slot;   // nx_ok: expert id -> its staged slot (-1 = not staged)
+    std::vector<char> nx_hit;       // nx_ok: staged slot used (in place or as a card-side copy's source)
+    if (gp.nx_layer >= 0) {
+        if (layer == gp.nx_from) {
+            // a later call of the layer that staged: the layer runs in pieces, and each piece but the last would stage
+            // for nothing (and delay the next piece's copies) - off for the rest of this prompt
+            gp.nx_off = true;
+            nx_drop(gp, true);
+        } else {
+            const bool mine = gp.nx_layer == (int) layer && gp.nx_ci == (int) CI && gp.nx_tick == im.tick;
+            nx_ok = mine && !stream_e.empty() && gp.nx_sl == SL && gp.nx_bl == BL && h0 == gp.nx_half;
+            if (!nx_ok && (mine || !stream_e.empty())) nx_drop(gp, true);
+        }
+    }
+    if (nx_ok) {
+        nx_slot.assign((size_t) im.g.n_experts, -1);
+        for (size_t j = 0; j < gp.nx_e.size(); ++j)
+            if (gp.nx_e[j] >= 0) nx_slot[(size_t) gp.nx_e[j]] = (int32_t) j;
+        nx_hit.assign(gp.nx_e.size(), 0);
+    }
+    // STRATA_STAGE_AHEAD: the plan is for this very pass, or it goes (any other pass that streams overwrites the halves)
+    auto& AH = gp.ah;
+    size_t ah_used = 0;
+    if (AH.plan.open() && (AH.plan.layer != layer || !stream_e.empty())) {
+        if (AH.plan.layer != layer || AH.ci != CI || AH.sl != SL || AH.bl != BL || AH.tick != im.tick || AH.plan.per_half != per_half ||
+            h0 != 0 || nF > 0)
+            ah_drop(gp, 0);
+        else if (AH.plan.sent > 0 && cudaStreamQuery(gp.s_cp) == cudaErrorNotReady) {
+            (void) cudaGetLastError();
+            ++AH.n.late;   // the routing came before the last copy was done
+        }
+    }
+    const bool ah_on = AH.plan.open() && !stream_e.empty();
     int h_last = used_pre ? 1 - h0 : -1;
+    // STRATA_CHUNK_CPU_SHARE=1: these copies are timed, when all of them come out of RAM and there are enough of them
+    bool sh_time = share == 1 && ccpu_now > 0 && !nF && !nx_ok && !ah_on && !gp.sh_open && nA >= 8;
+    for (cudaEvent_t& ev : gp.sh_ev)
+        if (sh_time && !ev && cudaEventCreate(&ev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            sh_time = false;
+        }
     for (size_t b0 = 0, bi = 0; b0 < stream_e.size(); b0 += (size_t) per_half, ++bi) {
         const size_t b1 = std::min(stream_e.size(), b0 + (size_t) per_half);
         const int h = (int) ((h0 + bi) & 1);
         h_last = h;
         // the half is free once the kernel that last read it is done
         ck(cudaStreamWaitEvent(gp.s_cp, gp.c_used[h], 0), "wait used");
+        if (sh_time && bi == 0) ck(cudaEventRecord(gp.sh_ev[0], gp.s_cp), "share start");
+        const bool nx_b = nx_ok && bi == 0;   // STRATA_PRESTAGE_NEXT: this batch's half holds the staged slots
+        cudaEvent_t nx_ta = nullptr;          // MIMO_CHUNK_PROF: the compute stream reaches this batch
+        if (nx_b && prof && gp.nx_done) {
+            if (cudaEventQuery(gp.nx_done) == cudaErrorNotReady) {   // the routing came before the staging was done
+                ++g_cprof.nx_late;
+                (void) cudaGetLastError();
+            }
+            if (cudaEventCreate(&nx_ta) == cudaSuccess) {
+                gp.nx_pend.push_back({nx_ta, gp.nx_done});   // harvested (and destroyed) after a final sync
+                gp.nx_done = nullptr;
+            } else {
+                nx_ta = nullptr;
+            }
+        }
         std::vector<int32_t> es;
         std::vector<unsigned long long> ps;
         for (size_t i = b0; i < b1; ++i) {
             const uint8_t* src;
+            if (nx_b && i < nA) {
+                const int32_t j = nx_slot[(size_t) stream_e[i]];
+                if (j >= (int32_t) i && gp.nx_src[(size_t) j] == gp.arena.ptr(layer, stream_e[i])) {
+                    // staged from this very arena blob.  j == i: already in slot i (b0 = 0) - no copy.  j > i (the
+                    // prediction shifted: an earlier predicted expert is not in the list): a card-side copy of the
+                    // same BL bytes into slot i.  Slot j is intact: this batch writes slots in ascending order and
+                    // only up to i so far, and the copy is on s_cp behind the staging.  Same pointer as the off path.
+                    uint8_t* d = (uint8_t*) gp.c_stage[h] + i * (size_t) SL;
+                    if (j > (int32_t) i) {
+                        ck(cudaMemcpyAsync(d, (const uint8_t*) gp.c_stage[h] + (size_t) j * (size_t) SL, (size_t) BL,
+                                           cudaMemcpyDeviceToDevice, gp.s_cp), "nx move");
+                        ++gp.nx_n.moved;
+                    }
+                    nx_hit[(size_t) j] = 1;
+                    es.push_back(stream_e[i]);
+                    ps.push_back((unsigned long long) d);
+                    ++gp.nx_n.used;
+                    continue;
+                }
+            }
+            if (ah_on && i < nA) {   // STRATA_STAGE_AHEAD (the plan is empty once its region was given back: from RAM then)
+                const int j = AH.plan.take(stream_e[i], (int64_t) i, gp.arena.ptr(layer, stream_e[i]));
+                if (j >= 0) {
+                    uint8_t* const d = (uint8_t*) gp.c_stage[h] + (i - b0) * (size_t) SL;
+                    if (AH.plan.in_place(j, (int64_t) i)) ++AH.n.placed;
+                    else {
+                        const stage_ahead::Put& p = AH.plan.put[(size_t) j];
+                        const uint8_t* from = p.at >= 0 ? (const uint8_t*) AH.buf + p.at
+                                                        : (const uint8_t*) gp.c_stage[p.pos / per_half] + (size_t) (p.pos % per_half) * (size_t) SL;
+                        ck(cudaMemcpyAsync(d, from, (size_t) BL, cudaMemcpyDeviceToDevice, gp.s_cp), "stage ahead move");
+                    }
+                    ++ah_used;
+                    ++AH.n.used;
+                    AH.n.used_bytes += BL;
+                    es.push_back(stream_e[i]);
+                    ps.push_back((unsigned long long) d);
+                    continue;
+                }
+            }
             if (i < nA) {
                 src = gp.arena.ptr(layer, stream_e[i]);   // (arena_e: not prestaged)
             } else if (pf_slab >= 0) {
@@ -7410,11 +9034,26 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                 src = slot_ptr(k);
             }
             uint8_t* d = (uint8_t*) gp.c_stage[h] + (i - b0) * (size_t) SL;
+            const int up = prof && i < nA ? (chunk_arena_pinned(gp.arena, layer, stream_e[i]) ? 0 : 1) : -1;   // MIMO_CHUNK_PROF's counter
+            double t_ar = 0;
+            if (up >= 0) {
+                if (cudaStreamQuery(gp.s_cp) == cudaErrorNotReady) {
+                    ++g_cprof.ar_busy[up];
+                    (void) cudaGetLastError();
+                }
+                t_ar = now_ms();
+            }
             ck(cudaMemcpyAsync(d, src, (size_t) BL, cudaMemcpyHostToDevice, gp.s_cp), "stream dma");
+            if (up >= 0) {
+                ++g_cprof.ar_n[up];
+                g_cprof.ar_gb[up] += (double) BL / 1e9;
+                g_cprof.ar_ms[up] += now_ms() - t_ar;
+            }
             es.push_back(stream_e[i]);
             ps.push_back((unsigned long long) d);
         }
         ck(cudaEventRecord(gp.c_copied[h], gp.s_cp), "copied");
+        if (nx_ta) cudaEventRecord(nx_ta, gp.s);
         ck(cudaStreamWaitEvent(gp.s, gp.c_copied[h], 0), "wait copied");
         // one launch per adjacent run inside the batch (the arena / file boundary can split one)
         std::vector<int32_t> re;
@@ -7431,6 +9070,17 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         launch(re, rp);
         ck(cudaEventRecord(gp.c_used[h], gp.s), "used");
     }
+    if (sh_time) {
+        ck(cudaEventRecord(gp.sh_ev[1], gp.s_cp), "share end");
+        gp.sh_gb[0] = gp.sh_gb[1] = 0;
+        for (int32_t e : arena_e) gp.sh_gb[chunk_arena_pinned(gp.arena, layer, e) ? 0 : 1] += (double) BL / 1e9;
+        gp.sh_open = true;
+    }
+    if (ah_on) ah_drop(gp, ah_used);
+    if (nx_ok) {   // STRATA_PRESTAGE_NEXT: consumed - the staged slots neither used in place nor moved were wasted
+        for (size_t j = 0; j < gp.nx_e.size(); ++j) gp.nx_n.wasted += gp.nx_e[j] >= 0 && !nx_hit[j];
+        nx_drop(gp);
+    }
     if (ra_dma) {   // the read-ahead slab is reused (ra_hint) only once these DMAs are done
         ck(cudaEventRecord(im.rstage->used[ra_s], gp.s_cp), "read-ahead used");
         im.rstage->used_rec[ra_s] = true;
@@ -7441,11 +9091,14 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         ccpu_th.join();
         if (prof) g_cprof.ccpu_wait += now_ms() - tj;
         if (prof) g_cprof.ccpu_ms += ccpu_ms;
+        if (share == 1) g_share.took(n, ccpu_rows, ccpu_ms);
         const size_t o = (size_t) ccpu_r0;
-        ck(cudaMemcpyAsync(g_ccpu.d + o * (size_t) H, g_ccpu.h + o * (size_t) H, (size_t) ccpu_rows * (size_t) H * 4,
+        float* const cd = (float*) gp.c_cpu.d + o * (size_t) H;
+        int32_t* const cdj = (int32_t*) gp.c_cpu.dj + o;
+        ck(cudaMemcpyAsync(cd, g_ccpu.h + o * (size_t) H, (size_t) ccpu_rows * (size_t) H * 4,
                            cudaMemcpyHostToDevice, gp.s), "ccpu rows");
-        ck(cudaMemcpyAsync(g_ccpu.dj + o, g_ccpu.hj + o, (size_t) ccpu_rows * 4, cudaMemcpyHostToDevice, gp.s), "ccpu idx");
-        strata::kernels::scatter_rows_f32(g_ccpu.d + o * (size_t) H, (float*) gp.c_parts, g_ccpu.dj + o, ccpu_rows, H, gp.s);
+        ck(cudaMemcpyAsync(cdj, g_ccpu.hj + o, (size_t) ccpu_rows * 4, cudaMemcpyHostToDevice, gp.s), "ccpu idx");
+        strata::kernels::scatter_rows_f32(cd, (float*) gp.c_parts, cdj, ccpu_rows, H, gp.s);
         st.cpu += ccpu_rows;
         st.cpu_ms += ccpu_ms;
     }
@@ -7471,6 +9124,15 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             if (im.g.routed(nl)) break;
         }
         chunk_prestage(im, nl, h_last >= 0 ? 1 - h_last : 0);
+    }
+    // ---- STRATA_PRESTAGE_NEXT (default off: chunk_nx_issue returns at once): the next routed layer's predicted
+    // batch 0 into half 0 on s_cp - it starts once this layer's last kernel out of half 0 is done (c_used[0]), so it
+    // overlaps the rest of this pass and the next dense half; the host does not wait for it
+    if (last_pass) {
+        rebal_count(im, layer, ids, NE);   // the conversation-adaptive arena's usage counts (all classes); a pass that failed did not get here
+        const int nn = std::min(n, gp.nx_rows);
+        const bool ccpu_at = nn <= ccpu_maxn && im.pool && (x_host || xrows) && !im.cfg.saliency;
+        chunk_nx_issue(im, layer, nn, ccpu_at && ccpu_pg);
     }
 
     if (!last_pass) {   // the weighted sum waits for the last class pass
@@ -7539,6 +9201,17 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
             cudaEventDestroy(e.first);
             cudaEventDestroy(e.second);
         }
+        // STRATA_PRESTAGE_NEXT: how long each consuming batch 0 waited on its staging copies (GPU time from "the
+        // compute stream reaches the batch" to "staging done", when positive).  Both events are complete: nx_ta is on
+        // s (just synced) and the staging's done event precedes c_copied on s_cp, which s waited on.
+        for (auto& pr : gp.nx_pend) {
+            float ms = 0;
+            if (cudaEventElapsedTime(&ms, pr.first, pr.second) == cudaSuccess && ms > 0) g_cprof.nx_stall += ms;
+            (void) cudaGetLastError();
+            cudaEventDestroy(pr.first);
+            cudaEventDestroy(pr.second);
+        }
+        gp.nx_pend.clear();
         g_cprof.tc_launches += (int64_t) tcev.size();
         g_cprof.launches += (int64_t) kev.size();
         g_cprof.calls += 1;
@@ -7568,7 +9241,7 @@ void chunk_pstage_next(Ds41MoeImpl& im, int64_t layer, int n) {
         nl = (nl + 1) % im.g.n_layers;
         if (im.g.routed(nl)) break;
     }
-    if (n < chunk_pstage_min()) {
+    if (n < chunk_pstage_min() || (im.gpu && im.gpu->ps_rows < chunk_pstage_min())) {
         if (im.gpu) {
             im.gpu->p_layer = -1;
             // what chunk_pstage_issue would have filled (it returns early on these conditions, so then nothing)
@@ -7606,38 +9279,102 @@ bool chunk_classes(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     return true;
 }
 
-// run_chunk_xdev's call: chunk_classes, and when it failed only because its MMVQ buffers (c_xq + c_scratch, ~n * K
-// scratch rows) did not fit - a PTQ1_0 class whose m_tc could not be had, VRAM-resident experts, a non-strided
-// prestage run - the same rows again as two halves (recursively, down to one token), and every later wide call of
-// this prompt cut to the widest piece that went through (c_mmvq_fit) so each layer does not fail first.  A piece is a
-// contiguous token range: the same thing feed() does with STRATA_CHUNK_BUDGET_GB pieces, and nothing is written to
-// out_dev by a failed call (the weighted sum is its last step), so a rerun is exact per piece.
-bool chunk_xdev_split(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, const float* w, const float* x_host,
-                      const float* x_dev, void* out_dev) {
-    Gpu& gp = *im.gpu;
-    const int64_t H = im.g.n_embd, K = im.g.top_k;
-    auto sub = [&](int s, int m) {
-        return chunk_xdev_split(im, layer, m, ids + (size_t) s * K, w + (size_t) s * K,
-                                x_host ? x_host + (size_t) s * H : nullptr, x_dev + (size_t) s * H,
-                                (float*) out_dev + (size_t) s * H);
-    };
-    const int fit = gp.c_mmvq_fit;
-    if (fit > 0 && n > fit) {   // balanced pieces of at most `fit` tokens
-        const int np = (n + fit - 1) / fit;
-        const int p = (n + np - 1) / np;
-        for (int s = 0; s < n; s += p)
-            if (!sub(s, std::min(p, n - s))) return false;
-        return true;
+// Every device buffer the prompt path made (whole or half made), with its copy stream and events; the pinned ones stay.  What
+// the prompt has learned (piece width, staging off, the rows of the next layer) is the caller's.
+static void chunk_free_device(Gpu& gp) {
+    if (gp.s) cudaStreamSynchronize(gp.s);
+    if (gp.s_cp) cudaStreamSynchronize(gp.s_cp);
+    // The DEVICE buffers go back (the deferred VRAM seed wants the memory).  The PINNED landing pads (c_bounce,
+    // c_hparts) and the chunk_prefetch slabs stay: cudaMallocHost was 13 calls / 3.4 s per prompt (nsys), and a
+    // pinned slab's pages must not be churned.  Only close() (or a manual release) frees them.
+    for (void* p : {gp.c_x, gp.c_xq, gp.c_parts, gp.c_scratch, gp.c_ptr, gp.c_start, gp.c_ng, gp.c_dst, gp.c_tokv,
+                    gp.c_stage[0], gp.c_stage[1], gp.c_w, gp.c_out})
+        if (p) cudaFree(p);
+    gp.free_mmq();   // MMQ scratch + the PTQ1_0 transcode copies (GBs): the deferred VRAM seed wants them back
+    chunk_cpu_release(gp);   // STRATA_CHUNK_CPU's row buffers
+    for (int i = 0; i < 2; ++i) {
+        if (gp.c_copied[i]) cudaEventDestroy(gp.c_copied[i]);
+        if (gp.c_used[i]) cudaEventDestroy(gp.c_used[i]);
     }
-    gp.c_mmvq_oom = false;
-    if (chunk_classes(im, layer, n, ids, w, x_host, nullptr, out_dev, x_dev)) return true;
-    if (!gp.c_mmvq_oom || n < 2) return false;
-    gp.c_mmvq_oom = false;
-    const int h = (n + 1) / 2;
-    gp.c_mmvq_fit = fit > 0 ? std::min(fit, h) : h;
-    std::fprintf(stderr, "ds4_moe: run_chunk (wide): layer %lld reruns as pieces of <= %d tokens (MMVQ buffers)\n",
-                 (long long) layer, gp.c_mmvq_fit);
-    return sub(0, h) && sub(h, n - h);
+    if (gp.s_cp) cudaStreamDestroy(gp.s_cp);
+    gp.c_x = gp.c_xq = gp.c_parts = gp.c_scratch = gp.c_ptr = gp.c_start = gp.c_ng = gp.c_dst = gp.c_tokv = nullptr;
+    gp.c_w = gp.c_out = nullptr;
+    gp.c_xq_ok = false;
+    gp.c_mmvq_tok = 0;
+    gp.c_stage[0] = gp.c_stage[1] = nullptr;
+    for (int i = 0; i < 2; ++i) gp.c_copied[i] = gp.c_used[i] = nullptr;
+    gp.s_cp = nullptr;
+    gp.c_tok = gp.c_half = 0;
+    gp.c_ready = false;
+    gp.c_pre_layer = gp.c_pre_half = -1;
+    gp.c_pre_e.clear();
+    nx_drop(gp);   // STRATA_PRESTAGE_NEXT: the halves are gone
+    ah_drop(gp, 0);
+    if (gp.ah.buf) {   // STRATA_STAGE_AHEAD: its region too (both streams are done, above)
+        cudaFree(gp.ah.buf);
+        gp.ah.buf = nullptr;
+        gp.ah.cap = 0;
+        g_ah_gp = nullptr;
+    }
+    for (auto& pr : gp.nx_pend) {   // (pairs of a prompt that ended without a profiled final sync; both synced above)
+        cudaEventDestroy(pr.first);
+        cudaEventDestroy(pr.second);
+    }
+    gp.nx_pend.clear();
+    if (gp.nx_before) cudaEventDestroy(gp.nx_before);
+    gp.nx_before = nullptr;
+    if (gp.p_buf) cudaFree(gp.p_buf);
+    if (gp.p_copied) cudaEventDestroy(gp.p_copied);
+    if (gp.p_used) cudaEventDestroy(gp.p_used);
+    gp.p_buf = nullptr;
+    gp.p_copied = gp.p_used = nullptr;
+    gp.p_cap = 0;
+    gp.p_layer = -1;
+    gp.p_lazy_layer = -1;
+    gp.p_used_rec = false;
+}
+
+// Every prompt call: chunk_classes, and when it failed only because a buffer did not fit, the same rows again as two halves
+// (recursively, down to one token), and every later call of this prompt cut to the widest piece tried since (c_mmvq_fit) so
+// each layer does not fail first.  Two failures lead here:
+//   - a prompt buffer (c_oom; try_malloc): another program or the picture encoder took VRAM after the batch was sized.  It
+//     used to end the engine for everybody.  All the prompt path's device buffers go back first, so the piece makes them
+//     anew at its own width, with the stage halves sized from what is free now;
+//   - a wide call's MMVQ buffers (c_xq + c_scratch, ~n * K scratch rows): a PTQ1_0 class whose m_tc could not be had,
+//     VRAM-resident experts, a non-strided prestage run.
+// The batch itself does not start over: its earlier layers' states are written.  A piece is a contiguous token range, the
+// same thing feed() does with STRATA_CHUNK_BUDGET_GB pieces, and nothing is written to out / out_dev by a failed call (the
+// weighted sum is its last step), so a rerun is exact per piece.  When one token does not fit: false, with c_err.
+bool chunk_split(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, const float* w, const float* x_host, float* out,
+                 const float* x_dev, void* out_dev) {
+    Gpu& gp = *im.gpu;
+    const size_t H = (size_t) im.g.n_embd, K = (size_t) im.g.top_k;
+    gp.c_err.clear();
+    const char* full = nullptr;   // the buffer the last call had no room for
+    const bool ok = ds41_tier_alloc::in_pieces(0, n, gp.c_mmvq_fit, [&](int s, int m) {
+        const size_t a = (size_t) s;
+        gp.c_oom = nullptr;
+        gp.c_mmvq_oom = false;
+        return chunk_classes(im, layer, m, ids + a * K, w + a * K, x_host ? x_host + a * H : nullptr, out ? out + a * H : nullptr,
+                             out_dev ? (void*) ((float*) out_dev + a * H) : nullptr, x_dev ? x_dev + a * H : nullptr);
+    }, [&]() {
+        full = gp.c_oom ? gp.c_oom : gp.c_mmvq_oom ? "the MMVQ buffers" : nullptr;
+        if (gp.c_oom) {
+            nx_drop(gp, true);
+            chunk_free_device(gp);
+            gp.p_off = true;      // no prestage region for the rest of this prompt (release_chunk re-arms it)
+        }
+        gp.c_oom = nullptr;
+        gp.c_mmvq_oom = false;
+        return full != nullptr;
+    }, [&](int fit) {
+        std::fprintf(stderr, "ds4_moe: run_chunk: layer %lld reruns as pieces of <= %d tokens (%s did not fit)\n",
+                     (long long) layer, fit, full);
+    });
+    if (!ok && full)
+        gp.c_err = std::string("the graphics card is full: no room for the prompt's expert buffers (") + full +
+                   "), even one token at a time.  Close other programs that use the card, then send the request again";
+    return ok;
 }
 #endif
 
@@ -7683,6 +9420,157 @@ void Ds41MoeTier::gpu_tier_snap(int64_t layer, bool eligible) {
     (void) layer; (void) eligible;
 #endif
 }
+
+void Ds41MoeTier::late_hold(int64_t layer, const LateEntry* it, int n) {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->cfg.arena_adapt || !it) return;
+    Ds41MoeImpl& im = *im_;
+    const int64_t NX = im.g.n_experts;
+    if (im.last_use.empty()) im.last_use.assign((size_t) (im.g.n_layers * NX), -1);
+    for (int i = 0; i < n; ++i) im.last_use[(size_t) (layer * NX + it[i].expert)] = ds41_excl::hold(im.tick);
+#else
+    (void) layer; (void) it; (void) n;
+#endif
+}
+
+bool Ds41MoeTier::late_begin(int64_t layer, int nt, const LateEntry* it, int n, const float* x) {
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->inited || !im_->gpu || !im_->pool || im_->cfg.cpu_only || !it || !x) return false;
+    if (n < 1 || n > ds41_late::kMaxEntries || nt < 1 || nt > kMaxTok || !im_->g.routed(layer)) return false;
+    static_assert(ds41_late::kMaxEntries <= strata::kernels::kLateRowsMax, "a layer's late rows must fit one launch");
+    Ds41MoeImpl& im = *im_;
+    Gpu& gp = *im.gpu;
+    auto& L = im.late;
+    if (L.pending) return false;   // the caller adds a layer's batch before it begins the next
+    // late_hold kept their RAM copies through the layer's call; one that is gone all the same is left out and counted (its row
+    // then lacks it, as with STRATA_EXPERTS_SKIP_W), the answer goes on
+    LateEntry have[ds41_late::kMaxEntries];
+    int nh = 0;
+    for (int i = 0; i < n; ++i)
+        if (gp.arena.ptr(layer, it[i].expert)) have[nh++] = it[i];
+        else ++L.st.gone;
+    if (nh == 0) return true;
+    it = have;
+    n = nh;
+    const double t0 = now_ms();
+    const size_t H = (size_t) im.g.n_embd, NA = std::max<size_t>(1, im.nact_multi_act.size());
+    if (!L.rows[0]) {
+        for (float*& r : L.rows)
+            if (cudaMallocHost((void**) &r, (size_t) ds41_late::kMaxEntries * H * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (float*& q : L.rows) { if (q) cudaFreeHost(q); q = nullptr; }
+                return false;
+            }
+        L.nact.assign((size_t) kMaxTok * NA * cpu::kNativeActBytes, 0);
+        L.actq.resize((size_t) kMaxTok);
+        L.jobs.resize((size_t) ds41_late::kMaxEntries);
+    }
+    std::vector<char> done((size_t) kMaxTok * NA, 0);
+    bool q2_done[kMaxTok] = {};
+    double mb = 0;
+    int nj = 0, experts = 0;
+    int job_u[ds41_late::kMaxEntries];   // the job an expert's next row goes to
+    float* const rows = L.rows[L.at];
+    for (int i = 0; i < n; ++i) {
+        const int32_t e = it[i].expert;
+        const int t = it[i].row;
+        if (t < 0 || t >= nt) return false;
+        const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, e)];
+        int j = -1;
+        for (int q = 0; q < i && j < 0; ++q)
+            if (it[q].expert == e) j = job_u[q];
+        if (j < 0) { ++experts; mb += (double) im.bl[(size_t) im.g.cls(layer, e)] / 1048576.0; }
+        if (j < 0 || L.jobs[(size_t) j].nt == cpu::MAXT) {
+            const uint8_t* blob = gp.arena.ptr(layer, e);
+            j = nj++;
+            cpu::ExpertJobMulti& b = L.jobs[(size_t) j];
+            b = cpu::ExpertJobMulti{};
+            b.blob = blob;
+            b.fmt = &fc;
+            b.nt = 0;
+        }
+        for (int q = 0; q < i; ++q)
+            if (it[q].expert == e) job_u[q] = j;
+        job_u[i] = j;
+        cpu::ExpertJobMulti& b = L.jobs[(size_t) j];
+        const float* xt = x + (size_t) t * H;
+        if (cpu::q2_native_kernels(fc.gu_type)) {
+            if (!q2_done[t]) { cpu::act_quant_any(xt, (int) fc.n_embd, L.actq[(size_t) t]); q2_done[t] = true; }
+            b.act[b.nt] = &L.actq[(size_t) t];
+        } else {
+            const size_t a = (size_t) t * NA + (size_t) std::max(0, nact_act_idx(im, fc.gu_act));
+            uint8_t* slot = L.nact.data() + a * cpu::kNativeActBytes;
+            if (!done[a]) { cpu::native_quant_act(fc, xt, slot); done[a] = 1; }
+            b.nact[b.nt] = slot;
+        }
+        b.out[b.nt] = rows + (size_t) i * H;
+        ++b.nt;
+        L.w[i] = it[i].w;
+        L.row[i] = t;
+    }
+    if (im.l3warm) im.l3warm->halt();
+    L.layer = layer; L.nt = nt; L.n = n;
+    L.next = 0;
+    L.t0 = now_ms();
+    L.due = 0;
+    if (im.split && nt <= ds41_split::kRows && im.split->s.pool[nt - 1].n >= ds41_split::kMinPool) L.due = L.t0 + im.split->s.pool[nt - 1].at(mb);
+    // one batch, whatever STRATA_POOL_DEP says for the layers' own ones: nobody is here to start a second half
+    const bool dep = im.pool->pool_dep();
+    im.pool->stamp_end(true);
+    im.pool->set_pool_dep(true);
+    im.pool->start_split_multi_native(im.fl[(size_t) im.g.cls(layer, it[0].expert)], L.jobs.data(), nj);
+    im.pool->set_pool_dep(dep);
+    L.pending = L.out = true;
+    ++L.st.layers;
+    L.st.experts += experts;
+    L.st.entries += n;
+    L.st.start_ms += now_ms() - t0;
+    return true;
+#else
+    (void) layer; (void) nt; (void) it; (void) n; (void) x;
+    return false;
+#endif
+}
+
+bool Ds41MoeTier::late_pending() const { return im_ && im_->late.pending; }
+
+bool Ds41MoeTier::late_add(int64_t layer, int nt, void* ready_ev, const float* post, const float* comb, float* hap, int hc) {
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu || !ready_ev || !post || !comb || !hap || hc < 1) return false;
+    Ds41MoeImpl& im = *im_;
+    Gpu& gp = *im.gpu;
+    auto& L = im.late;
+    if (!L.pending || L.layer + 1 != layer || L.nt != nt) return false;
+    late_join(im);
+    ck(cudaStreamWaitEvent(gp.s, (cudaEvent_t) ready_ev, 0), "late wait");
+    strata::kernels::late_rows_add(L.rows[L.at], L.w, L.row, L.n, nt, hc, im.g.n_embd, post, comb, hap, gp.s);
+    if (!gp.ev_sum) ck(cudaEventCreateWithFlags(&gp.ev_sum, cudaEventDisableTiming), "ev_sum");
+    ck(cudaEventRecord(gp.ev_sum, gp.s), "record late sum");
+    im.sum_rec = im.sum_take = true;
+    // the other buffer next: the card has read this one before the routing after next is home
+    L.at ^= 1;
+    L.pending = false;
+    return true;
+#else
+    (void) layer; (void) nt; (void) ready_ev; (void) post; (void) comb; (void) hap; (void) hc;
+    return false;
+#endif
+}
+
+void Ds41MoeTier::late_drop() {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->late.pending) return;
+    late_join(*im_);
+    im_->late.pending = false;
+    ++im_->late.st.stale;
+#endif
+}
+
+void Ds41MoeTier::hold_cache(bool on) { if (im_) im_->hold = on; }
+
+ds41_late::Stats Ds41MoeTier::late_stats() const { return im_ ? im_->late.st : ds41_late::Stats{}; }
 
 void* Ds41MoeTier::take_sum_event() {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
@@ -7747,7 +9635,12 @@ bool Ds41MoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const flo
             if (!gpu_run(*im_, layer, ids + t * K, w + t * K, x + (size_t) t * H, nullptr, out + (size_t) t * H)) return false;
         return true;
     }
-    return gpu_run_n(*im_, layer, nt, ids, w, x, out);
+    if (gpu_run_n(*im_, layer, nt, ids, w, x, out)) return true;
+    for (int t = 0; t < nt; ++t) {   // it declined (RAM short): token by token
+        const int64_t K = im_->g.top_k, H = im_->g.n_embd;
+        if (!gpu_run(*im_, layer, ids + t * K, w + t * K, x + (size_t) t * H, nullptr, out + (size_t) t * H)) return false;
+    }
+    return true;
 #else
     return false;
 #endif
@@ -7761,7 +9654,45 @@ void Ds41MoeTier::profiler(bool on) {
 #endif
 }
 
+bool Ds41MoeTier::xq_early_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_XQ_EARLY");
+        return v && std::atoi(v) != 0 && !cpu::cpu_q8_1_on();   // STRATA_CPU_Q8_1 makes the rows on the host
+    }();
+    return on;
+}
+
+void Ds41MoeTier::xq_early(int64_t layer, int nt, const float* x_dev, void* ready_ev) {
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->inited || !im_->gpu || im_->cfg.cpu_only || !x_dev || !ready_ev || nt < 1 || nt > kMaxTok) return;
+    if (!im_->g.per_expert() || !im_->g.routed(layer)) return;
+    Gpu& gp = *im_->gpu;
+    // on gp.s behind the last call's kernels, which are done with their own rows by then
+    ck(cudaStreamWaitEvent(gp.s, (cudaEvent_t) ready_ev, 0), "early x wait");
+    quantize_rows_q8_1(x_dev, gp.d_xq, im_->g.n_embd, nt, gp.s);
+    wddm_flush(gp.s);   // on the card now, while the host waits for the routing
+    im_->xq_layer = layer;
+    im_->xq_nt = nt;
+    static const bool said = std::fprintf(stderr, "ds41_moe: STRATA_XQ_EARLY: on\n") > 0;   // once, when it acts
+    (void) said;
+#else
+    (void) layer; (void) nt; (void) x_dev; (void) ready_ev;
+#endif
+}
+
+void Ds41MoeTier::xq_drop() {
+    if (im_) im_->xq_layer = -1;
+}
+
 bool Ds41MoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, void* out_dev) {
+    struct AheadOnce {   // STRATA_PF_AHEAD: set_ahead is for this call only
+        Ds41MoeImpl* im;
+        ~AheadOnce() {
+            if (im && im->ah_ev) { im->ah_ev = nullptr; im->ah_fn = nullptr; }
+            if (im && im->ea_launch) { im->ea_launch = nullptr; im->ea_send = nullptr; }   // STRATA_PF_EARLY
+        }
+    } ahead_once { im_.get() };
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
     if (!im_->inited || !im_->pool) return false;
     if (!ids || !w || !x || !out_dev || nt < 1 || nt > kMaxTok) return false;
@@ -7807,13 +9738,15 @@ bool Ds41MoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, co
                 }
                 return true;
             }
-            for (int t = 0; t < nt; ++t)   // per-expert fallback (a q2 class): per-token run_to_dev, NOT gpu_run_n
-                if (!run_to_dev(layer, ids + t * K, w + t * K, x + (size_t) t * H,
-                                (uint8_t*) out_dev + (size_t) t * (size_t) H * 4)) return false;
+            for (int t = 0; t < nt; ++t)   // the call declined (RAM short): token by token (the uses are counted above)
+                if (!gpu_run(*im_, layer, ids + t * K, w + t * K, x + (size_t) t * H, nullptr, nullptr,
+                             (uint8_t*) out_dev + (size_t) t * (size_t) H * 4)) return false;
             return true;
         }
         std::vector<float> tmp((size_t) nt * H);
-        if (!gpu_run_n(*im_, layer, nt, ids, w, x, tmp.data())) return false;
+        if (!gpu_run_n(*im_, layer, nt, ids, w, x, tmp.data()))   // it declined (RAM short): token by token
+            for (int t = 0; t < nt; ++t)
+                if (!gpu_run(*im_, layer, ids + t * K, w + t * K, x + (size_t) t * H, nullptr, tmp.data() + (size_t) t * H)) return false;
         ck(cudaMemcpyAsync(out_dev, tmp.data(), (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, im_->gpu->s), "multi h2d");
         ck(cudaStreamSynchronize(im_->gpu->s), "multi sync");
         return true;
@@ -7928,11 +9861,61 @@ bool Ds41MoeTier::build_arena_from_routes(const std::string& routes_bin, int bat
 const std::vector<double>& Ds41MoeTier::saliency_sum() const { return im_->sal_sum; }
 const std::vector<int64_t>& Ds41MoeTier::saliency_count() const { return im_->sal_cnt; }
 
+#if defined(DS4_MOE_CUDA)
+/// STRATA_ARENA_EXCLUSIVE: the experts in card slots `keep` and up are about to leave: those without a RAM copy into the RAM
+/// slots ds41_excl::write_back picks.  The caller drained the device; the rebalance's reader writes only slots nobody
+/// maps, and a STRATA_PIN_LIVE move out of a slot written here is void (touch), so its copy is never used.
+static void exclusive_write_back(Ds41MoeImpl& im, int64_t keep) {
+    if (!arena_excl(im) || im.last_use.empty()) return;
+    const double t0 = now_ms();
+    Gpu& gp = *im.gpu;
+    Arena& A = gp.arena;
+    strata::core::ExpertCache& c = *gp.cache;
+    const int64_t NX = im.g.n_experts;
+    int64_t n = 0, left = 0, twice = 0;
+    std::vector<std::array<int32_t, 4>> done;   // layer, expert, victim, RAM slot
+    for (int64_t l = 0; l < im.g.n_layers; ++l) {
+        if (!im.g.routed(l)) continue;
+        std::vector<int32_t> going;
+        for (int64_t e = 0; e < NX; ++e) {
+            const int32_t s = c.slot_of(l, e);
+            if (s < 0) continue;
+            const bool ram = A.slot_of[(size_t) (l * NX + e)] >= 0;
+            twice += ram;
+            if (s >= keep) { going.push_back((int32_t) e); left += !ram; }
+        }
+        const std::vector<ds41_excl::Move> mv = ds41_excl::write_back(NX, going,
+            [&](int32_t e) { return A.slot_of[(size_t) (l * NX + e)]; },
+            [&](int32_t e) { const int32_t s = c.slot_of(l, e); return s >= 0 && s < keep; },
+            [&](int32_t e) { return im.last_use[(size_t) (l * NX + e)]; },
+            [&](int32_t e, int32_t s) { return (uint64_t) im.bl[(size_t) im.g.cls(l, e)] <= A.off[(size_t) s + 1] - A.off[(size_t) s]; });
+        for (const ds41_excl::Move& m : mv) {
+            ck(cudaMemcpyAsync((uint8_t*) A.base + (size_t) A.off[(size_t) m.slot], c.device_slot(c.slot_of(l, m.e)),
+                               (size_t) im.bl[(size_t) im.g.cls(l, m.e)], cudaMemcpyDeviceToHost, gp.s), "arena write-back");
+            done.push_back({ (int32_t) l, m.e, m.victim, m.slot });
+        }
+    }
+    ck(cudaStreamSynchronize(gp.s), "arena write-back sync");
+    for (const auto& d : done) {   // home: the slots change hands
+        A.slot_of[(size_t) (d[0] * NX + d[2])] = -1;
+        A.slot_of[(size_t) (d[0] * NX + d[1])] = d[3];
+        A.touch(d[3]);
+        ++n;
+    }
+    for (const auto& d : done) arena_check_swap(im, d[0], d[1], d[3]);
+    g_excl_back += n;
+    std::fprintf(stderr, "arena exclusive: %lld of %lld experts that leave the card without a RAM copy written back in %.0f ms; %lld on the card "
+                 "held twice; so far %lld RAM copies given to experts from the drive, %lld written back\n", (long long) n, (long long) left,
+                 now_ms() - t0, (long long) twice, (long long) g_excl_took, (long long) g_excl_back);
+}
+#endif
+
 void Ds41MoeTier::release_cache() {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
     if (!im_->gpu || !im_->gpu->cache) return;
     sync_or_end("release_cache");   // no copy or kernel may still read a slot
+    exclusive_write_back(*im_, 0);
     im_->shrunk.clear();
     im_->pseed_on = false;   // STRATA_PROMPT_SEED_VRAM: no regrow follows a release
     // warm_reseed (STRATA_WARM_RESEED=1 = on; OFF by default until it shows an effect): before the slots go, record
@@ -7959,6 +9942,7 @@ void Ds41MoeTier::release_cache() {
         im_->warm.reserve(ord.size());
         for (const auto& p : ord) im_->warm.emplace_back((int32_t) (p.second / NX), (int32_t) (p.second % NX));
     }
+    if (cache_park()) im_->gpu->cache->close_parked();   // (a cache that is not segmented is closed as always)
     im_->gpu->cache.reset();
     im_->admitted = 0;
     idle_reset(*im_);          // STRATA_IDLE_PREFETCH: its banks too
@@ -7969,12 +9953,52 @@ void Ds41MoeTier::release_cache() {
 #endif
 }
 
+int64_t Ds41MoeTier::park_bytes() const {
+#if defined(DS4_MOE_CUDA)
+    return strata::core::ExpertCache::parked_bytes();
+#else
+    return 0;
+#endif
+}
+
+double Ds41MoeTier::park_trim_for(double need_bytes) {
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    const int64_t had = strata::core::ExpertCache::parked_bytes();
+    if (had <= 0) return 0.0;
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void) cudaGetLastError(); park_drop(); return 0.0; }
+    // STRATA_CACHE_PARK_MORE_GIB=x (default 0): x GiB more stay than the width rule leaves free (it counts generously; a
+    // buffer that then does not fit gets all of it back)
+    static const double more = std::getenv("STRATA_CACHE_PARK_MORE_GIB") ? std::max(0.0, std::atof(std::getenv("STRATA_CACHE_PARK_MORE_GIB"))) : 0.0;
+    const double lack = need_bytes - more * 1073741824.0 - (double) fr;
+    int64_t out = 0;
+    if (lack >= (double) had) out = strata::core::ExpertCache::trim_parked(INT64_MAX);   // not beside any of it
+    else if (lack > 0) out = strata::core::ExpertCache::trim_parked((int64_t) lack);
+    std::fprintf(stderr, "serve: cache park: %.2f of %.2f GiB stay on the card beside the prompt (it counts %.2f GiB)\n",
+                 (had - out) / 1073741824.0, had / 1073741824.0, need_bytes / 1073741824.0);
+    return out >= had ? 0.0 : std::max(0.0, need_bytes - (double) fr - (double) out);
+#else
+    (void) need_bytes;
+    return 0.0;
+#endif
+}
+
+bool Ds41MoeTier::park_drop() {
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    return strata::core::ExpertCache::trim_parked(INT64_MAX) > 0;
+#else
+    return false;
+#endif
+}
+
 bool Ds41MoeTier::keep_cache_mode() {
     static const bool on = std::getenv("STRATA_SERVE_KEEP_CACHE") && std::getenv("STRATA_SERVE_KEEP_CACHE")[0] == '1';
     return on;
 }
 
-int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
+int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool more) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
     // every refusal says why (s6: the first A/B never kept the cache and logged nothing)
@@ -7988,7 +10012,7 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
     static const bool keep_lru = std::getenv("STRATA_SERVE_KEEP_LRU") && std::getenv("STRATA_SERVE_KEEP_LRU")[0] == '1';
     if (im_->cfg.vram_lru && !keep_lru) { err = "--vram-lru (STRATA_SERVE_KEEP_LRU=1 allows it)"; return -1; }
     static const bool keep_lazy = std::getenv("STRATA_KEEP_LAZY") && std::atoi(std::getenv("STRATA_KEEP_LAZY")) > 0;   // a turn may start still shrunk
-    if (!keep_lazy && !im_->shrunk.empty()) { err = "still shrunk from the last batch (regrow_cache did not run)"; return -1; }
+    if (!more && !keep_lazy && !im_->shrunk.empty()) { err = "still shrunk from the last batch (regrow_cache did not run)"; return -1; }
     strata::core::ExpertCache& c = *im_->gpu->cache;
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "shrink_cache_for: device failed"; return -1; }
     size_t fr = 0, tot = 0;
@@ -8002,6 +10026,7 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
         return 0;
     }
     const int64_t keep_bytes = c.bytes() - deficit;
+    if (keep_bytes <= 0 && more) return 0;   // the batch runs in more than one part instead
     if (keep_bytes <= 0) {   // the whole cache would go: release_cache is the same thing, done properly
         err = "the batch needs the whole cache (deficit " + std::to_string(deficit >> 20) + " MiB, cache " +
               std::to_string(c.bytes() >> 20) + " MiB)";
@@ -8018,6 +10043,7 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
             if (sl >= keep) gone.push_back({sl, (int32_t) l, (int32_t) e});
         }
     std::sort(gone.begin(), gone.end());
+    exclusive_write_back(*im_, keep);
     const int64_t n = c.evict_from(keep);
     if (!c.shrink(c.bytes_of(keep), err)) return -1;
     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
@@ -8029,11 +10055,12 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
     im_->shrunk = std::move(gone);
     if (d11_prompt_seed_on()) {   // STRATA_PROMPT_SEED_VRAM: count this batch's routing (rebal_count) until regrow_cache
         im_->pseed.assign((size_t) (im_->g.n_layers * im_->g.n_experts), 0);
+        im_->pseed_rows.assign((size_t) im_->g.n_layers, {});
         im_->pseed_on = true;
     }
     return n;
 #else
-    (void) need_bytes; (void) err;
+    (void) need_bytes; (void) err; (void) more;
     return -1;
 #endif
 }
@@ -8122,11 +10149,74 @@ static void d11_prompt_seed_plan(Ds41MoeImpl& im, strata::core::ExpertCache& c) 
                  slots.size(), n_prompt, (long long) n_new, (long long) n_back, (long long) cnt_sum, slots.size() - plan.size());
     im.shrunk = std::move(plan);
 }
+
+/// STRATA_PROMPT_SEED_VRAM=2: the freed slots of each layer take what the VRAM LRU would hold had the prompt's last rows been
+/// read by passes, and their uses and misses are stamped, so the decode admits a prompt expert at its first miss
+/// (ds41_prompt_lru.hpp).  The number of slots per layer and the experts that stayed resident do not change, a new expert
+/// is never read from the drive, and an evicted one without a copy in RAM (an LRU demotion) always comes back.  Placement
+/// only, as mode 1.
+static void d11_prompt_lru_plan(Ds41MoeImpl& im, strata::core::ExpertCache& c) {
+    const double t0 = now_ms();
+    const int64_t NX = im.g.n_experts, NL = im.g.n_layers;
+    const size_t NT = (size_t) (NL * NX);
+    if (im.pseed_rows.size() != (size_t) NL || im.vlast.size() != NT) return;
+    if (im.vmiss.size() != NT) im.vmiss.assign(NT, -1);
+    if (im.lcalls.size() != (size_t) NL) im.lcalls.assign((size_t) NL, 0);
+    static const int64_t win = std::getenv("STRATA_LRU_WIN") ? std::atoll(std::getenv("STRATA_LRU_WIN")) : 4;   // the passes' window
+    std::vector<std::array<int32_t, 3>> plan;
+    plan.reserve(im.shrunk.size());
+    std::vector<int32_t> cls((size_t) NX);
+    int64_t np = 0, fresh = 0, n_slots = 0;
+    for (int64_t l = 0; l < NL; ++l) {
+        if (!im.g.routed(l)) continue;
+        std::vector<int32_t> evicted;
+        std::vector<char> must, stays((size_t) NX, 0);
+        std::vector<prompt_lru::Slot> slots;
+        prompt_lru::Layer L;
+        L.NX = NX;
+        L.in.assign((size_t) NX, 0);
+        for (int64_t e = 0; e < NX; ++e) {
+            cls[(size_t) e] = (int32_t) im.g.cls(l, e);
+            if (c.slot_of(l, e) >= 0) L.in[(size_t) e] = stays[(size_t) e] = 1;
+        }
+        for (const auto& j : im.shrunk) {
+            if (j[0] >= c.slots()) break;   // sorted by slot; a short grow leaves the tail out, as the plain path does
+            if (j[1] != l || j[2] < 0 || j[2] >= NX || stays[(size_t) j[2]] || L.in[(size_t) j[2]]) continue;
+            L.in[(size_t) j[2]] = 1;
+            evicted.push_back(j[2]);
+            must.push_back(im.gpu->arena.ptr(l, j[2]) == nullptr);
+            slots.push_back({ j[0], c.bytes_of((int64_t) j[0] + 1) - c.bytes_of((int64_t) j[0]) });
+        }
+        L.cls = cls.data();
+        L.vlast = im.vlast.data() + (size_t) (l * NX);
+        L.vmiss = im.vmiss.data() + (size_t) (l * NX);
+        L.lcalls = im.lcalls[(size_t) l];
+        np = std::max(np, prompt_lru::replay(L, im.pseed_rows[(size_t) l], im.g.top_k, win, im.tick));
+        im.lcalls[(size_t) l] = L.lcalls;
+        n_slots += (int64_t) slots.size();
+        std::vector<std::array<int32_t, 2>> out;
+        fresh += prompt_lru::fill(L, stays, evicted, must, slots, [&](int32_t e) { return im.gpu->arena.ptr(l, e) != nullptr; },
+                                  [&](int32_t e) { return (int64_t) im.bl[(size_t) im.g.cls(l, e)]; }, out);
+        for (const auto& o : out) plan.push_back({ o[0], (int32_t) l, o[1] });
+    }
+    im.tick += np;   // the passes' next tick is after every replayed one
+    std::sort(plan.begin(), plan.end());
+    std::fprintf(stderr, "serve: prompt seed (LRU replay of the last rows): %lld free slots, %lld new experts + %lld evicted back, "
+                 "%lld virtual passes, %.1f ms\n", (long long) n_slots, (long long) fresh, (long long) ((int64_t) plan.size() - fresh),
+                 (long long) np, now_ms() - t0);
+    im.shrunk = std::move(plan);
+}
 #endif
+
+void Ds41MoeTier::refill_ms(double& open, double& fill) const {
+    open = im_ ? im_->rf_open_ms : 0;
+    fill = im_ ? im_->rf_fill_ms : 0;
+}
 
 int64_t Ds41MoeTier::regrow_cache(std::string& err) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
+    im_->rf_open_ms = im_->rf_fill_ms = 0;
     const bool pseed = im_->pseed_on;   // STRATA_PROMPT_SEED_VRAM: counts taken since the shrink
     im_->pseed_on = false;
     if (im_->shrunk.empty() || !im_->gpu || !im_->gpu->cache) { im_->shrunk.clear(); return 0; }
@@ -8134,9 +10224,22 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
     const double t0 = now_ms();
     std::string ge;
     if (!c.grow(c.full_bytes(), ge)) { err = "regrow_cache: grow: " + ge; im_->shrunk.clear(); return -1; }
-    if (pseed) d11_prompt_seed_plan(*im_, c);   // rewrites im_->shrunk: the prompt's most-routed experts first
+    const double t_grown = now_ms();
+    im_->rf_open_ms = t_grown - t0;
+    if (pseed) {   // rewrites im_->shrunk
+        if (d11_prompt_seed_mode() == 2 && im_->cfg.vram_lru && !im_->vlast.empty()) d11_prompt_lru_plan(*im_, c);   // the LRU's own picks
+        else d11_prompt_seed_plan(*im_, c);   // the prompt's most-routed experts first
+    }
     std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert (not in the arena: read from the file)
     int64_t added = 0, others = 0;
+    // A failed copy: the slots given out below (all from the first freed one on) may not hold their expert.  They are taken
+    // back, so that the caller's release_cache neither writes them to the RAM nor parks them as filled (STRATA_CACHE_PARK).
+    auto undo = [&]() {
+        int32_t lo = INT32_MAX;
+        for (const auto& j : im_->shrunk) lo = std::min(lo, j[0]);
+        if (lo != INT32_MAX) (void) c.evict_from(lo);
+        im_->shrunk.clear();
+    };
     for (auto& j : im_->shrunk) {
         if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): the rest stay out
         if (c.admit_at(j[1], j[2], j[0]) < 0) {
@@ -8160,7 +10263,7 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
         }
         const int64_t BL = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
         if (const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2])) {
-            if (!c.fill_slot_queued(j[0], p, err, BL)) { im_->shrunk.clear(); return -1; }
+            if (!c.fill_slot_queued(j[0], p, err, BL)) { undo(); return -1; }
         } else {
             fjobs.push_back({j[0], j[1], j[2]});
         }
@@ -8197,9 +10300,10 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
                 cudaFreeHost(buf);
             });
         for (auto& t : th) t.join();
-        if (bad) { err = terr; im_->shrunk.clear(); return -1; }
+        if (bad) { err = terr; undo(); return -1; }
     }
-    if (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) { err = "regrow_cache: queued fills failed"; im_->shrunk.clear(); return -1; }
+    if (cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) { err = "regrow_cache: queued fills failed"; undo(); return -1; }
+    im_->rf_fill_ms = now_ms() - t_grown;
     static const bool check = std::getenv("DS41_CHECK_ARENA") != nullptr;
     if (check) {   // every refilled slot against the file, byte for byte
         std::vector<uint8_t> ref((size_t) im_->blob), got((size_t) im_->blob);
@@ -8246,10 +10350,173 @@ bool Ds41MoeTier::release_prestage() {
 #endif
 }
 
+void Ds41MoeTier::stage_ahead_begin(int64_t layer, int rows, int spans) {
+    (void) layer; (void) rows; (void) spans;
+#if defined(DS4_MOE_CUDA)
+    const AhEnv& ev = ah_env();
+    if (!ev.on || !im_ || !im_->inited || !im_->gpu || im_->cfg.cpu_only || rows < ev.min || spans < 1) return;
+    DevGuard dev_guard(im_->cfg.device);
+    Ds41MoeImpl& im = *im_;
+    Gpu& gp = *im.gpu;
+    auto& A = gp.ah;
+    ah_drop(gp, 0);
+    if (nx_env().on || im.cfg.chunk_prestage || im.cfg.saliency || !nx_region_off(gp) || !gp.arena.base || !gp.s_cp || !gp.c_ready ||
+        !im.g.routed(layer))
+        return;
+    const int64_t NX = im.g.n_experts;
+    auto resident = [&](int64_t e) { return gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0; };
+    int64_t CI = im.g.per_expert() ? -1 : layer;
+    for (int64_t e = 0; e < NX; ++e) {
+        if (resident(e)) continue;
+        if (!gp.arena.ptr(layer, e)) {   // drive reads share the bounce halves and wait for s_cp
+            static const bool said = (std::fprintf(stderr, "ds4_moe: STRATA_STAGE_AHEAD: not for layers with experts on the drive\n"), true);
+            (void) said;
+            return;
+        }
+        if (im.g.per_expert() && (CI < 0 || im.g.cls(layer, e) < CI)) CI = im.g.cls(layer, e);   // the class that streams first
+    }
+    if (CI < 0) return;
+    const int64_t BL = im.bl[(size_t) CI], SL = chunk_stride(im, CI);
+    std::vector<stage_ahead::Item> list;   // the pass's stream list as it will be when every expert is routed
+    int64_t pinned = 0;
+    for (int64_t e = 0; e < NX; ++e) {
+        if (resident(e) || (im.g.per_expert() && im.g.cls(layer, e) != CI)) continue;
+        const uint8_t* src = gp.arena.ptr(layer, e);
+        const bool p = nx_src_pinned(gp.arena, src, (uint64_t) BL);
+        pinned += p;
+        list.push_back({ (int32_t) e, p ? src : nullptr });
+    }
+    if (pinned == 0) return;   // a PC that pins little: no region for nothing
+    if (!A.asked) {   // once a batch, after its first layer: the call's own buffers are there by now
+        A.asked = true;
+        int64_t keep = ev.keep << 20;
+#if defined(DS4_MOE_MMQ)
+        for (size_t c = 0; c < gp.gll.size() && im.cfg.chunk_mmq && strata::prefill::mmq::built(); ++c) {
+            const MmqPlan P = mmq_plan(gp.gll[c], im.bl[c]);
+            if (P.ok && P.SL2 > 0) keep = std::max<int64_t>(keep, (int64_t) 4 << 30);   // m_tc asks for more than 2 GiB free, and a kernel hangs on it
+        }
+#endif
+        size_t fr = 0, tot = 0;
+        if (!g_ah_gp && ev.mib > 0 && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const int64_t want = std::min<int64_t>(ev.mib << 20, (int64_t) fr - keep);
+            if (want >= ((int64_t) 128 << 20) && cudaMalloc(&A.buf, (size_t) want) == cudaSuccess) {
+                A.cap = (size_t) want;
+                g_ah_gp = &gp;
+            } else {
+                A.buf = nullptr;
+            }
+        }
+        (void) cudaGetLastError();
+        A.cap_max = std::max(A.cap_max, A.cap);
+    }
+    A.plan.make(layer, list, NX, std::max<int64_t>(1, gp.c_half / SL), (int64_t) A.cap, SL);
+    if (!A.plan.open()) return;
+    A.sl = SL;
+    A.bl = BL;
+    A.ci = CI;
+    A.tick = im.tick;
+    A.spans = spans;
+    if (A.n.layers++ == 0) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "ds4_moe: STRATA_STAGE_AHEAD: in use: up to %zu experts of the next layer are copied during its attention\n", A.plan.put.size());
+        said = true;
+    }
+    // the last call returned behind a sync: its kernels are done with the halves (the events say it again)
+    for (int h = 0; h < 2; ++h) ck(cudaStreamWaitEvent(gp.s_cp, gp.c_used[h], 0), "stage ahead wait used");
+    // until the attention's first inputs go up only the last layer's closing graphs run, which upload nothing: ~15 ms at 16K rows
+    ah_send(gp, std::min<size_t>(24, (size_t) (rows / 700)));
+#endif
+}
+
+bool Ds41MoeTier::stage_ahead_open() const {
+#if defined(DS4_MOE_CUDA)
+    return im_ && im_->gpu && im_->gpu->ah.plan.left() > 0;
+#else
+    return false;
+#endif
+}
+
+void Ds41MoeTier::stage_ahead_feed() {
+#if defined(DS4_MOE_CUDA)
+    if (!stage_ahead_open()) return;
+    DevGuard dev_guard(im_->cfg.device);
+    Gpu& gp = *im_->gpu;
+    const size_t k = gp.ah.plan.step(gp.ah.spans, 10);   // 10 of ~8 MB: 4 ms of the bus, a graph of 512 columns runs for ~7
+    if (gp.ah.spans > 0) --gp.ah.spans;
+    ah_send(gp, k);
+#endif
+}
+
+bool Ds41MoeTier::stage_ahead_drop() {
+#if defined(DS4_MOE_CUDA)
+    DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+    return ah_give_back();
+#else
+    return false;
+#endif
+}
+
+void Ds41MoeTier::stage_ahead_end() {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu || !im_->gpu->ah.asked) return;
+    DevGuard dev_guard(im_->cfg.device);
+    auto& A = im_->gpu->ah;
+    ah_drop(*im_->gpu, 0);
+    const bool lost = A.lost;
+    size_t fr = 0, tot = 0;   // a prompt's graphs only grow, so this is the lowest point
+    if (A.n.layers > 0 && cudaMemGetInfo(&fr, &tot) == cudaSuccess) A.low = A.low ? std::min(A.low, fr) : fr;
+    ah_give_back();
+    A.lost = lost;
+    A.asked = lost;   // once it was in the way, this prompt goes on without it
+#endif
+}
+
+void Ds41MoeTier::chunk_next_rows(int rows) {
+    (void) rows;
+#if defined(DS4_MOE_CUDA)
+    if (im_ && im_->gpu) im_->gpu->nx_rows = rows < 0 ? INT32_MAX : rows;
+#endif
+}
+
+void Ds41MoeTier::prestage_next_rows(int rows) {
+    (void) rows;
+#if defined(DS4_MOE_CUDA)
+    if (im_ && im_->gpu) im_->gpu->ps_rows = rows < 0 ? INT32_MAX : rows;
+#endif
+}
+
+void Ds41MoeTier::count_prompt_rows(int64_t layer, int n, const int32_t* ids) {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->inited || !ids || n < 1 || !im_->g.routed(layer)) return;
+    rebal_count(*im_, layer, ids, (int64_t) n * im_->g.top_k);
+#else
+    (void) layer; (void) n; (void) ids;
+#endif
+}
+
 void Ds41MoeTier::release_chunk() {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
     if (!im_->gpu) return;
+    nx_drop(*im_->gpu, true);   // STRATA_PRESTAGE_NEXT: a record left at the prompt's end was never used
+    if (im_->gpu->nx_n.calls > 0) {   // always one line a prompt: "0 layers" = the switch is on but nothing was staged
+        auto& c = im_->gpu->nx_n;
+        std::fprintf(stderr, "STRATA_PRESTAGE_NEXT: %lld layers staged, %lld experts (%lld MB): %lld used (%lld moved on the card), "
+                             "%lld wasted%s\n", (long long) c.layers, (long long) c.staged, (long long) c.mb, (long long) c.used,
+                     (long long) c.moved, (long long) c.wasted, im_->gpu->nx_off ? "; off after a layer run in pieces" : "");
+        c = {};
+    }
+    ah_drop(*im_->gpu, 0);
+    if (auto& c = im_->gpu->ah.n; c.layers > 0) {   // STRATA_STAGE_AHEAD: one line a prompt, only when it did something
+        std::fprintf(stderr, "STRATA_STAGE_AHEAD: %lld layers, %lld experts (%.1f GB) copied ahead, %lld used (%.1f GB, %lld where they lay): about "
+                             "%.0f ms of copies out of the experts' time; %lld not needed, %lld not started in time, %lld layers whose copies "
+                             "still ran; region %.2f GiB%s; lowest free %.2f GiB\n",
+                     (long long) c.layers, (long long) c.sent, c.bytes / 1e9, (long long) c.used, c.used_bytes / 1e9, (long long) c.placed,
+                     c.used_bytes / 20.4e6, (long long) c.unused, (long long) c.unsent, (long long) c.late,
+                     im_->gpu->ah.cap_max / 1073741824.0, im_->gpu->ah.lost ? ", given back on the way" : "",
+                     im_->gpu->ah.low / 1073741824.0);
+        c = {};
+    }
     if (chunk_prof() && g_cprof.calls) {
         const ChunkProf& c = g_cprof;
         std::fprintf(stderr, "chunk prof: %lld calls, %lld launches: wall %.0f ms = waits on reads %.0f + wave/copy waits "
@@ -8261,8 +10528,25 @@ void Ds41MoeTier::release_chunk() {
         std::fprintf(stderr, "chunk prof MMQ: %lld sub-runs; PTQ1_0 -> Q2_0 transcode %.0f ms GPU (inside the grouped "
                              "kernels) over %lld sub-runs, %.1f GB of ternary read = %.0f GB/s\n",
                      (long long) c.mmq_subruns, c.tc, (long long) c.tc_launches, c.tc_gb, c.tc > 0 ? c.tc_gb / (c.tc / 1000.0) : 0.0);
+        if (c.fz_merged + c.fz_swq + c.fz_gather + c.fz_xl > 0)
+            std::fprintf(stderr, "chunk prof MMQ_FUSE: %lld gate+up products merged, %lld fused swiglu+quantize, %lld "
+                                 "sub-runs gathered from %lld once-per-layer quantizations\n",
+                         (long long) c.fz_merged, (long long) c.fz_swq, (long long) c.fz_gather, (long long) c.fz_xl);
         if (c.ccpu_ms > 0)
             std::fprintf(stderr, "chunk prof CPU (STRATA_CHUNK_CPU): pool %.0f ms, the stream loop waited %.0f ms for it\n", c.ccpu_ms, c.ccpu_wait);
+        if (const prompt_share::Bus& sb = im_->gpu->sh_bus; g_share.layers + sb.layers > 0)
+            std::fprintf(stderr, "chunk prof share (STRATA_CHUNK_CPU_SHARE): processor %.3f / %.3f ms a token of an expert (calls up to %d / over), "
+                                 "pinned copies %.1f GB/s; %lld / %lld layers measured\n",
+                         g_share.row_ms[0], g_share.row_ms[1], prompt_share::kFewTokens, 1000.0 / sb.gb_ms,
+                         (long long) g_share.layers, (long long) sb.layers);
+        if (c.ar_n[0] + c.ar_n[1] > 0)
+            std::fprintf(stderr, "chunk prof arena copies: pinned %lld, %.1f GB, %.0f ms in the calls (%lld behind a running copy); "
+                                 "not pinned %lld, %.1f GB, %.0f ms in the calls (%lld behind a running copy)\n",
+                         (long long) c.ar_n[0], c.ar_gb[0], c.ar_ms[0], (long long) c.ar_busy[0],
+                         (long long) c.ar_n[1], c.ar_gb[1], c.ar_ms[1], (long long) c.ar_busy[1]);
+        if (c.nx_late > 0 || c.nx_stall > 0)
+            std::fprintf(stderr, "chunk prof NEXT (STRATA_PRESTAGE_NEXT): %lld batches found the staging still running, compute "
+                                 "waited %.0f ms on it\n", (long long) c.nx_late, c.nx_stall);
         g_cprof = ChunkProf{};
     }
     if (chunk_prof() && (g_pf.blobs || g_pf.used)) {
@@ -8285,47 +10569,23 @@ void Ds41MoeTier::release_chunk() {
                                  "a slab / %lld missed; run_chunk waited %.0f ms on guesses\n",
                          (long long) r.hints, (long long) r.guessed, (long long) r.read, r.gb, r.ms, (long long) r.dropped,
                          (long long) r.wasted, (long long) r.hit, (long long) r.miss, r.wait_ms);
+        if (r.n_hints)
+            std::fprintf(stderr, "prefill read-ahead: of these narrow (STRATA_PREFILL_READAHEAD_NARROW): %lld layers, %lld experts "
+                                 "queued (%lld guessed by too few rows), %lld read but not routed; routed file-tier DMAs %lld "
+                                 "from a slab / %lld missed\n", (long long) r.n_hints, (long long) r.n_guessed,
+                         (long long) r.n_low, (long long) r.n_wasted, (long long) r.n_hit, (long long) r.n_miss);
         g_ra = RaProf{};
     }
     Gpu& gp = *im_->gpu;
-    if (gp.s) cudaStreamSynchronize(gp.s);
-    if (gp.s_cp) cudaStreamSynchronize(gp.s_cp);
-    // The DEVICE buffers go back (the deferred VRAM seed wants the memory).  The PINNED landing pads (c_bounce,
-    // c_hparts) and the chunk_prefetch slabs stay: cudaMallocHost was 13 calls / 3.4 s per prompt (nsys), and a
-    // pinned slab's pages must not be churned.  Only close() (or a manual release) frees them.
-    for (void* p : {gp.c_x, gp.c_xq, gp.c_parts, gp.c_scratch, gp.c_ptr, gp.c_start, gp.c_ng, gp.c_dst, gp.c_tokv,
-                    gp.c_stage[0], gp.c_stage[1], gp.c_w, gp.c_out})
-        if (p) cudaFree(p);
-    gp.free_mmq();   // MMQ scratch + the PTQ1_0 transcode copies (GBs): the deferred VRAM seed wants them back
-    chunk_cpu_release();   // STRATA_CHUNK_CPU's row buffers
-    for (int i = 0; i < 2; ++i) {
-        if (gp.c_copied[i]) cudaEventDestroy(gp.c_copied[i]);
-        if (gp.c_used[i]) cudaEventDestroy(gp.c_used[i]);
-    }
-    if (gp.s_cp) cudaStreamDestroy(gp.s_cp);
-    gp.c_x = gp.c_xq = gp.c_parts = gp.c_scratch = gp.c_ptr = gp.c_start = gp.c_ng = gp.c_dst = gp.c_tokv = nullptr;
-    gp.c_w = gp.c_out = nullptr;
-    gp.c_xq_ok = false;
-    gp.c_mmvq_tok = 0;
+    chunk_free_device(gp);
     gp.c_mmvq_oom = false;
     gp.c_mmvq_fit = 0;   // the next prompt tries full-width calls again
-    gp.c_stage[0] = gp.c_stage[1] = nullptr;
-    for (int i = 0; i < 2; ++i) gp.c_copied[i] = gp.c_used[i] = nullptr;
-    gp.s_cp = nullptr;
-    gp.c_tok = gp.c_half = 0;
-    gp.c_ready = false;
-    gp.c_pre_layer = gp.c_pre_half = -1;
-    gp.c_pre_e.clear();
-    if (gp.p_buf) cudaFree(gp.p_buf);
-    if (gp.p_copied) cudaEventDestroy(gp.p_copied);
-    if (gp.p_used) cudaEventDestroy(gp.p_used);
-    gp.p_buf = nullptr;
-    gp.p_copied = gp.p_used = nullptr;
-    gp.p_cap = 0;
-    gp.p_layer = -1;
-    gp.p_lazy_layer = -1;
-    gp.p_off = gp.p_used_rec = false;
-    gp.free_mmq();
+    gp.nx_off = false;   // the next prompt may run its layers whole
+    gp.ah.asked = gp.ah.lost = false;
+    gp.ah.cap_max = gp.ah.low = 0;
+    gp.nx_rows = INT32_MAX;
+    gp.ps_rows = INT32_MAX;
+    gp.p_off = false;
 #endif
 }
 
@@ -8334,7 +10594,7 @@ bool Ds41MoeTier::run_chunk(int64_t layer, int n, const int32_t* ids, const floa
     if (!im_->inited || !ids || !w || !x || !out || n < 1) return false;
     if (!im_->g.routed(layer)) return false;
 #if defined(DS4_MOE_CUDA)
-    if (im_->gpu && !im_->cfg.cpu_only) return chunk_classes(*im_, layer, n, ids, w, x, out, nullptr);
+    if (im_->gpu && !im_->cfg.cpu_only) return chunk_split(*im_, layer, n, ids, w, x, out, nullptr, nullptr);
 #endif
     // CPU tier: token by token
     const int64_t K = im_->g.top_k, H = im_->g.n_embd;
@@ -8353,7 +10613,7 @@ bool Ds41MoeTier::prefill_readahead_on() {
 
 int Ds41MoeTier::prefill_readahead_min_rows() {
 #if defined(DS4_MOE_CUDA)
-    return ra_min_rows();
+    return ra_floor_rows();
 #else
     return 1 << 30;
 #endif
@@ -8362,8 +10622,9 @@ int Ds41MoeTier::prefill_readahead_min_rows() {
 void Ds41MoeTier::prefill_readahead(int64_t layer, const int32_t* ids, int n, int k) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
-    if (!ra_env_on() || !im_ || !im_->inited || !im_->gpu || im_->cfg.cpu_only || !ids || n < ra_min_rows() || k < 1) return;
+    if (!ra_env_on() || !im_ || !im_->inited || !im_->gpu || im_->cfg.cpu_only || !ids || n < ra_floor_rows() || k < 1) return;
     if (layer < 0 || layer >= im_->g.n_layers || !im_->g.routed(layer)) return;
+    if (ra_fit_on() && !im_->rstage && !im_->gpu->c_bounce[1]) return;   // FIT: the first run_chunk pins its halves first
     ra_hint(*im_, layer, ids, n, k);
 #else
     (void) layer; (void) ids; (void) n; (void) k;
@@ -8375,7 +10636,7 @@ bool Ds41MoeTier::run_chunk_dev(int64_t layer, int n, const int32_t* ids, const 
     if (!im_->inited || !ids || !w || !x || !out_dev || n < 1) return false;
     if (!im_->g.routed(layer)) return false;
 #if defined(DS4_MOE_CUDA)
-    if (im_->gpu && !im_->cfg.cpu_only) return chunk_classes(*im_, layer, n, ids, w, x, nullptr, out_dev);
+    if (im_->gpu && !im_->cfg.cpu_only) return chunk_split(*im_, layer, n, ids, w, x, nullptr, nullptr, out_dev);
 #endif
     return false;
 }
@@ -8386,11 +10647,41 @@ bool Ds41MoeTier::run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const
     if (!im_->inited || !ids || !w || !x_dev || !out_dev || n < 1) return false;
     if (!im_->g.routed(layer) || !chunk_xdev_ok()) return false;
 #if defined(DS4_MOE_CUDA)
-    return chunk_xdev_split(*im_, layer, n, ids, w, x_host, x_dev, out_dev);
+    return chunk_split(*im_, layer, n, ids, w, x_host, nullptr, x_dev, out_dev);
 #else
     (void) x_host;
     return false;
 #endif
+}
+
+bool Ds41MoeTier::file_stage_ready(std::string& err) {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->inited || !im_->gpu || im_->cfg.cpu_only) return true;
+    DevGuard dev_guard(im_->cfg.device);
+    Gpu& gp = *im_->gpu;
+    if (!gp.arena.built || gp.arena.file_tier <= 0 || gp.fs_slots == kMaxFg) return true;
+    if (gp.fs_slots > 0) {
+        fstage_regrow(gp, im_->blob);
+        return true;
+    }
+    static const bool off = std::getenv("STRATA_FILE_GPU") && std::getenv("STRATA_FILE_GPU")[0] == '0';
+    if (off) return true;
+    gp.fs_retry = 0;
+    const bool ok = fstage_slots(gp, im_->blob) > 0;
+    if (!ok) err = "this PC is out of memory (RAM): no room to read the model's experts from the drive.  Close other programs, then "
+                   "send the request again";
+    return ok;
+#else
+    (void) err;
+    return true;
+#endif
+}
+
+std::string Ds41MoeTier::chunk_error() const {
+#if defined(DS4_MOE_CUDA)
+    if (im_ && im_->gpu) return im_->gpu->c_err;
+#endif
+    return {};
 }
 
 bool Ds41MoeTier::chunk_xdev_ok() const {
@@ -8445,6 +10736,25 @@ size_t Ds41MoeTier::chunk_mmq_bytes(int n) const {
 #else
     (void) n;
     return 0;
+#endif
+}
+
+std::string Ds41MoeTier::host_ram_parts() const {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu) return "no GPU tier";
+    const Gpu& gp = *im_->gpu;
+    const double G = 1073741824.0;
+    double slabs = 0;
+    if (im_->cstage) slabs += 2.0 * (double) im_->cstage->cap;
+    if (im_->rstage) slabs += 2.0 * (double) im_->rstage->cap;
+    char b[256];
+    std::snprintf(b, sizeof b, "arena %.1f (%lld experts, %lld on the drive), prompt buffers: rows %.2f, bounce %.2f, read-ahead %.2f",
+                  (double) gp.arena.bytes / G, (long long) gp.arena.used, (long long) gp.arena.file_tier,
+                  gp.c_hparts ? (double) gp.c_pin_tok * (double) im_->g.n_embd * 4.0 / G : 0.0,
+                  gp.c_bounce[0] ? 2.0 * (double) gp.c_bhalf / G : 0.0, slabs / G);
+    return b;
+#else
+    return "CPU tier";
 #endif
 }
 
@@ -8528,6 +10838,17 @@ bool Ds41MoeTier::vram_probe(const std::vector<size_t>& sizes, std::string& err)
     (void) sizes;
     (void) err;
     return true;
+#endif
+}
+
+size_t Ds41MoeTier::chunk_cpu_bytes(int n) const {
+#if defined(DS4_MOE_CUDA)
+    if (n <= 0 || !chunk_cpu_wants(1)) return 0;
+    const int64_t ne = (int64_t) std::min(n, chunk_cpu_env().maxn) * im_->g.top_k;   // chunk_cpu_reserve: every entry of the call
+    return (size_t) ne * ((size_t) im_->g.n_embd * 4 + 4);                           // Gpu::c_cpu
+#else
+    (void) n;
+    return 0;
 #endif
 }
 
@@ -8624,6 +10945,8 @@ void rebal_count(Ds41MoeImpl& im, int64_t layer, const int32_t* ids, int64_t n) 
         int32_t* pc = im.pseed.data() + (size_t) (layer * PX);
         for (int64_t i = 0; i < n; ++i)
             if (ids[i] >= 0 && ids[i] < PX) ++pc[ids[i]];
+        if (d11_prompt_seed_mode() == 2 && im.pseed_rows.size() == (size_t) im.g.n_layers)
+            prompt_lru::keep_rows(im.pseed_rows[(size_t) layer], ids, n, im.g.top_k);
     }
     if (!im.rebal || layer < 0 || layer >= im.g.n_layers) return;
     const int64_t NX = im.g.n_experts;
@@ -8669,6 +10992,7 @@ static void rebal_publish(Ds41MoeImpl& im) {
             if (!good) std::fprintf(stderr, "[rebal-chk] L%d e%d slot %d BAD\n", j.layer, j.e, j.slot);
             if (n_chk % 500 == 0) std::fprintf(stderr, "[rebal-chk] %lld published swaps checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
         }
+        gp.arena.touch(j.slot);
         if (so < 0) { so = j.slot; ++r.published; }
         else { r.free_slots.push_back(j.slot); ++r.wasted; }   // arena_adapt brought it in first: keep the slot for later
     }
@@ -8687,6 +11011,7 @@ static void rebal_retire(Ds41MoeImpl& im, int max_n) {
         const Rebal::Pair p = r.queue[r.qpos++];
         int32_t& sc = gp.arena.slot_of[(size_t) (p.layer * NX + p.cand)];
         if (sc >= 0) { ++r.skip[0]; continue; }                           // already in (arena_adapt)
+        if (cache && arena_excl(im) && gp.cache->slot_of(p.layer, p.cand) >= 0) { ++r.skip[0]; continue; }   // on the card meanwhile
         const uint64_t need = (uint64_t) im.bl[(size_t) im.g.cls(p.layer, p.cand)];
         int32_t slot = -1, victim = -1;
         for (size_t f = 0; f < r.free_slots.size(); ++f)                  // a slot nobody maps first
@@ -8703,6 +11028,7 @@ static void rebal_retire(Ds41MoeImpl& im, int max_n) {
                 { ++r.skip[3]; continue; }                                // decode used it in the last few tokens
             if (gp.arena.off[(size_t) sv + 1] - gp.arena.off[(size_t) sv] < need) { ++r.skip[4]; continue; }
             slot = sv;
+            gp.arena.touch(slot);
             victim = p.victim;
             sv = -1;                                                      // retired: nothing maps to `slot` now
         }
@@ -8827,6 +11153,7 @@ void Ds41MoeTier::rebalance_plan() {
     Gpu& gp = *im.gpu;
     const int64_t NX = im.g.n_experts;
     const bool cache = gp.cache && !im.cfg.no_cache;
+    const bool excl = cache && arena_excl(im);   // STRATA_ARENA_EXCLUSIVE
     r.queue.clear();
     r.qpos = 0;
     std::vector<int32_t> cand, vict;
@@ -8837,7 +11164,7 @@ void Ds41MoeTier::rebalance_plan() {
         vict.clear();
         for (int64_t e = 0; e < NX; ++e) {
             if (!im.cfg.exclude.empty() && im.cfg.exclude[(size_t) (l * NX + e)]) continue;
-            if (gp.arena.slot_of[(size_t) (l * NX + e)] < 0) { if (sc[e] >= r.min_score) cand.push_back((int32_t) e); }
+            if (gp.arena.slot_of[(size_t) (l * NX + e)] < 0) { if (sc[e] >= r.min_score && !(excl && gp.cache->slot_of(l, e) >= 0)) cand.push_back((int32_t) e); }
             else if (!cache || gp.cache->slot_of(l, e) < 0) vict.push_back((int32_t) e);
         }
         std::sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) { return sc[a] > sc[b]; });
@@ -8870,6 +11197,12 @@ void Ds41MoeTier::rebalance_plan() {
                  r.queue.size(), (long long) r.retired, (long long) r.published, (long long) r.wasted, (long long) r.cancelled,
                  (long long) r.skip[0],
                  (long long) r.skip[1], (long long) r.skip[2], (long long) r.skip[3], (long long) r.skip[4]);
+    if (const PinLive* q = im.plive.get())
+        std::fprintf(stderr, "pin live: %lld in, %lld out, %lld void, %lld wanted (no free slot %lld, no cold victim %lld); slots free %zu + %zu, "
+                     "moving %zu, of %lld\n",
+                     (long long) q->promoted, (long long) q->demoted, (long long) q->voided, (long long) q->wanted,
+                     (long long) q->no_slot, (long long) q->no_victim, q->pfree.size(), q->ufree.size(), q->inflight.size(),
+                     (long long) gp.arena.n_scratch);
     {
         std::lock_guard<std::mutex> lk(r.mu);
         r.pause = false;
@@ -8878,9 +11211,70 @@ void Ds41MoeTier::rebalance_plan() {
 #endif
 }
 
+#if defined(DS4_MOE_CUDA)
+/// DS41_CHECK_ARENA with STRATA_PIN_LIVE, after each request: every mapped arena slot and every VRAM slot against the
+/// file, no slot with two owners, no slot lost.  Reads the whole arena's worth of experts: a debug run only.
+static void pin_live_sweep(Ds41MoeImpl& im) {
+    static const bool check = std::getenv("DS41_CHECK_ARENA") != nullptr;
+    if (!check || !im.plive) return;
+    Gpu& gp = *im.gpu;
+    Arena& A = gp.arena;
+    const int64_t NX = im.g.n_experts;
+    sync_or_end("pin live sweep");
+    std::vector<int64_t> own;
+    std::vector<char> seen((size_t) (A.used + A.n_scratch), 0);
+    int64_t twice = 0, listed = 0;
+    auto take = [&](int32_t s) { ++listed; if (seen[(size_t) s]++) ++twice; };
+    for (int64_t i = 0; i < (int64_t) A.slot_of.size(); ++i)
+        if (A.slot_of[(size_t) i] >= 0) { own.push_back(i); take(A.slot_of[(size_t) i]); }
+    for (const auto& f : im.plive->pfree) take(f.slot);
+    for (const auto& f : im.plive->ufree) take(f.slot);
+    for (const auto& j : im.plive->inflight) take(j->dst);
+    if (im.rebal) {
+        for (int32_t s : im.rebal->free_slots) take(s);
+        for (const auto& j : im.rebal->inflight) take(j->slot);
+    }
+    std::atomic<size_t> nx{0};
+    std::atomic<int64_t> bad{0};
+    std::vector<std::thread> th;
+    for (int t = 0; t < 8; ++t)
+        th.emplace_back([&] {
+            std::vector<uint8_t> ref((size_t) im.blob);
+            for (size_t k; (k = nx.fetch_add(1)) < own.size();) {
+                const int64_t l = own[k] / NX, e = own[k] % NX;
+                im.blobs->read(l, e, ref.data());
+                if (std::memcmp((const uint8_t*) A.base + A.off[(size_t) A.slot_of[(size_t) own[k]]], ref.data(),
+                                (size_t) im.bl[(size_t) im.g.cls(l, e)]) != 0) {
+                    ++bad;
+                    std::fprintf(stderr, "[sweep-chk] L%lld e%lld arena slot %d BAD\n", (long long) l, (long long) e, A.slot_of[(size_t) own[k]]);
+                }
+            }
+        });
+    for (auto& t : th) t.join();
+    int64_t nv = 0, vbad = 0;
+    std::vector<uint8_t> ref((size_t) im.blob);
+    for (int64_t i = 0; gp.cache && i < (int64_t) A.slot_of.size(); ++i) {
+        const int32_t vs = im.g.routed(i / NX) ? gp.cache->slot_of(i / NX, i % NX) : -1;
+        if (vs < 0) continue;
+        im.blobs->read(i / NX, i % NX, ref.data());
+        std::string e;
+        ++nv;
+        if (!gp.cache->verify_slot(vs, ref.data(), e, im.bl[(size_t) im.g.cls(i / NX, i % NX)])) {
+            ++vbad;
+            std::fprintf(stderr, "[sweep-chk] L%lld e%lld VRAM slot %d BAD\n", (long long) (i / NX), (long long) (i % NX), vs);
+        }
+    }
+    std::fprintf(stderr, "[sweep-chk] %zu arena slots checked, %lld bad; %lld VRAM slots checked, %lld bad; %lld slots with two owners; "
+                 "%lld of %lld slots accounted for\n", own.size(), (long long) bad.load(), (long long) nv, (long long) vbad,
+                 (long long) twice, (long long) listed, (long long) (A.used + A.n_scratch));
+}
+#endif
+
 void Ds41MoeTier::rebalance_tick(bool request_end) {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
 #if defined(DS4_MOE_CUDA)
+    late_drop();   // STRATA_LATE: only after a pass that failed; the pool must not read what moves here
+    if (im_ && im_->gpu && request_end) pin_live_sweep(*im_);
     if (!im_ || !im_->rebal || !im_->gpu) return;
     Rebal& r = *im_->rebal;
     rebal_publish(*im_);
@@ -8896,6 +11290,10 @@ void Ds41MoeTier::rebalance_tick(bool request_end) {
 
 void Ds41MoeTier::close() {
     DevGuard dev_guard(im_ ? im_->cfg.device : -1);
+#if defined(DS4_MOE_CUDA)
+    late_drop();   // STRATA_LATE
+    if (im_ && im_->gpu) pin_live_stop(*im_);
+#endif
     if (im_ && im_->rebal) {   // the reader first: it writes arena memory
         Rebal& r = *im_->rebal;
         {
@@ -8938,6 +11336,42 @@ bool ds41_dma_trace_on() {
     static const bool on = std::getenv("STRATA_DMA_TRACE") && std::getenv("STRATA_DMA_TRACE")[0] == '1';
     return on;
 }
+void Ds41MoeTier::split_report() {
+#if defined(DS4_MOE_CUDA)
+    if (im_ && im_->pf_early) {
+        ds41_ahead::Share& s = im_->ea_share;
+        std::fprintf(stderr, "early: %ld experts copied a layer early, %ld used (%.0f%%), %ld held back; share now %.2f%s\n", s.sent, s.used,
+                     s.sent ? 100.0 * (double) s.used / (double) s.sent : 0.0, s.kept, s.share, s.held ? ", held back" : "");
+        s.sent = s.used = s.kept = 0;
+    }
+    if (!im_ || !im_->split) return;
+    SplitLive& S = *im_->split;
+    long el = 0, cp = 0;
+    std::string per;
+    for (size_t l = 0; l < S.el.size(); ++l) {
+        el += S.el[l]; cp += S.cp[l];
+        if (S.el[l] > 0) per += " " + std::to_string(l) + ":" + std::to_string((int) std::lround(100.0 * S.cp[l] / S.el[l]));
+    }
+    std::string pool;
+    char b[64];
+    for (int r = 0; r < ds41_split::kRows; ++r)
+        if (S.s.pool[r].n >= ds41_split::kMinPool) {
+            std::snprintf(b, sizeof b, " %d:%.3f+%.4f", r + 1, S.s.pool[r].fix(), S.s.pool[r].per_mb());
+            pool += b;
+        }
+    const double n = (double) std::max(1L, S.calls);
+    std::fprintf(stderr, "split: %ld layer calls chosen, %ld at the fixed share | copied %ld of %ld (%.1f%%) | bus %.3f ms + %.4f a MB (%ld), "
+                 "processor ms + ms a MB by rows%s, starts after %.3f ms | a call: bus rest %.3f, card %.3f, processor %.3f ms, "
+                 "its prediction off by %.3f | copied %% by layer%s\n",
+                 S.calls, S.fixed, cp, el, el ? 100.0 * cp / el : 0.0, S.s.bus.fix(), S.s.bus.per_mb(), S.s.bus.n, pool.c_str(),
+                 S.s.lead_ms, S.rest / n, S.card / n, S.pool / n, S.n_err ? S.err / S.n_err : 0.0, per.c_str());
+    S.calls = S.fixed = S.n_err = 0;
+    S.rest = S.err = S.card = S.pool = 0;
+    std::fill(S.el.begin(), S.el.end(), 0L);
+    std::fill(S.cp.begin(), S.cp.end(), 0L);
+#endif
+}
+
 bool Ds41MoeTier::dma_trace_take(Ds41DmaTrace& out) {
     if (!ds41_dma_trace_on() || !im_) return false;
     out = im_->dtr;
@@ -8996,6 +11430,40 @@ bool Ds41MoeTier::resident(int64_t layer, int64_t expert) const {
     (void) layer;
     (void) expert;
     return false;
+}
+
+void Ds41MoeTier::residency_rows(int64_t layer, const int32_t*& vram, const int32_t*& arena) const {
+    vram = arena = nullptr;
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu) return;
+    if (im_->gpu->cache) vram = im_->gpu->cache->slots_row(layer);
+    const Arena& A = im_->gpu->arena;   // as Arena::ptr
+    if (A.base && layer >= 0 && layer < A.n_layers) arena = A.slot_of.data() + (size_t) (layer * A.n_experts);
+#endif
+    (void) layer;
+}
+
+bool Ds41MoeTier::vram_held(int64_t layer, int64_t expert) const {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu || im_->cfg.cpu_only) return false;
+    return im_->gpu->cache && !im_->cfg.no_cache && im_->gpu->cache->slot_of(layer, expert) >= 0;
+#else
+    (void) layer;
+    (void) expert;
+    return false;
+#endif
+}
+
+bool Ds41MoeTier::can_guess(int64_t layer, int64_t expert) const {
+#if defined(DS4_MOE_CUDA)
+    if (!im_ || !im_->gpu || im_->cfg.cpu_only || im_->cfg.no_cache || !im_->gpu->cache) return false;
+    if (expert < 0 || expert >= im_->g.n_experts || !im_->g.routed(layer) || im_->gpu->cache->slot_of(layer, (int32_t) expert) >= 0) return false;
+    return im_->gpu->arena.ptr(layer, (int32_t) expert) && im_->gpu->arena.dma_ok(layer, (int32_t) expert);
+#else
+    (void) layer;
+    (void) expert;
+    return false;
+#endif
 }
 
 bool Ds41MoeTier::vram_hit_now(int64_t layer, int64_t expert, bool multi) const {
@@ -9181,6 +11649,16 @@ bool Ds41FileBlobs::open(std::string& err) {
         smax = std::max<uint64_t>(smax, d_span((int) c));
     }
     scratch_ = (size_t) smax + 8192;   // the largest role span + the 4096-rounding a pread adds on both ends
+    if (const char* sd = std::getenv("STRATA_SECOND_DRIVE"); sd && sd[0]) {   // copies of the shards on another drive (ds41_second_drive.hpp)
+        std::string why = direct_ok_ ? "" : "the model's files are read through the page cache";
+        const int share = ds41_second::share_of(std::getenv("STRATA_SECOND_DRIVE_SHARE"));
+        second_ = std::make_unique<ds41_second::Copies>();
+        const int n = direct_ok_ ? second_->open(sd, files, sdfd_, share, why) : 0;
+        if (!n) second_.reset();
+        if (n) std::fprintf(stderr, "second drive: %d of %zu model files also read from the copies in %s, share %.2f%s%s\n", n, files.size(), sd,
+                            share / 1000.0, why.empty() ? "" : "; not used: ", why.c_str());
+        else std::fprintf(stderr, "second drive: NOT used (%s)\n", why.empty() ? "no copy of a model file in that folder" : why.c_str());
+    }
     const char* mp = std::getenv("STRATA_BLOB_MIRROR");
     if (mp && mp[0] && exl3()) {
         std::fprintf(stderr, "blob mirror: NOT used (EXL3 experts)\n");
@@ -9564,9 +12042,15 @@ bool Ds41FileBlobs::build_mirror(const std::string& out, const std::vector<std::
     return true;
 }
 
-bool Ds41FileBlobs::read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd) const {
+bool Ds41FileBlobs::read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd, uint64_t item) const {
     if (fd < 0) {   // the model file: the shard the tag names (an explicit fd = the mirror, plain offsets)
         if (!direct_ok_) return false;
+        const int f2 = !second_ || !scratch || !n || n + 8192 > scratch_bytes ? -1   // (refused below without a read)
+                       : second_->pick((size_t) (off >> kShardShift), item == kPlace ? ds41_second::place(sloc(off)) : item, sloc(off) + n);
+        if (f2 >= 0) {   // STRATA_SECOND_DRIVE: the same bytes at the same offset of the shard's copy
+            if (read_direct(sloc(off), n, dst, scratch, scratch_bytes, f2)) return true;
+            second_->failed();
+        }
         fd = sdfd(off);
         off = sloc(off);
     }
@@ -9731,11 +12215,20 @@ const uint8_t* Ds41FileBlobs::read_span_direct(uint64_t off, size_t n, uint8_t* 
     const size_t span = (size_t) (a1 - a0);
     if (fd < 0 || span > scratch_bytes) return nullptr;
     size_t got = 0;
-    while (got < span) {
-        const ssize_t k = ds41_sys::pread(fd, scratch + got, span - got, (int64_t) (a0 + got));
-        if (k <= 0) break;
-        got += (size_t) k;
+    auto fill = [&](int f) {
+        for (got = 0; got < span;) {
+            const ssize_t k = ds41_sys::pread(f, scratch + got, span - got, (int64_t) (a0 + got));
+            if (k <= 0) break;
+            got += (size_t) k;
+        }
+        return got >= (size_t) (at + n - a0);
+    };
+    const int f2 = second_ ? second_->pick((size_t) (off >> kShardShift), ds41_second::place(at), at + n) : -1;   // STRATA_SECOND_DRIVE
+    if (f2 >= 0) {
+        if (fill(f2)) return scratch + (at - a0);
+        second_->failed();
     }
+    fill(fd);
     if (got < (size_t) (at + n - a0)) {   // short of the bytes asked for (the file's tail page may be short: fine)
         std::fprintf(stderr, "Ds41FileBlobs: O_DIRECT read failed at %llu\n", (unsigned long long) at);
         ds41_fatal_exit();
@@ -9777,7 +12270,8 @@ void Ds41FileBlobs::read_part(int64_t layer, int64_t expert, int part, int npart
     }
     for (const Span& x : s) {
         const uint64_t a = std::max(lo, at), b = std::min(hi, at + x.bytes);
-        if (a < b && !(bb && read_direct(x.off + (a - at), (size_t) (b - a), dst + a, bb, scratch_)))
+        if (a < b && !(bb && read_direct(x.off + (a - at), (size_t) (b - a), dst + a, bb, scratch_, -1,
+                                         nparts > 1 ? (uint64_t) part : kPlace)))
             pread_any(x.off + (a - at), dst + a, b - a);
         at += x.bytes;
     }

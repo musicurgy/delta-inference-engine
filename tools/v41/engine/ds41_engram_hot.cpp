@@ -228,6 +228,10 @@ int cmd_eval(Ds41Engram & eng, int nel, const std::string & rank_path, const std
 }
 
 int cmd_pack(Ds41Engram & eng, const std::string & rank_path, double gib, const std::string & out, int threads) {
+    if (!eng.fp8_rows()) {   // their raw rows have another size than the pack's, and the engine would skip the pack
+        std::fprintf(stderr, "pack: a hot set holds DeepSeek's FP8 rows, these tables are another format\n");
+        return 1;
+    }
     const auto rank = read_rank(rank_path, eng.geometry_fingerprint());
     const size_t k = std::min(rows_for_gib(gib), rank.size());
     std::vector<uint64_t> keys((size_t) k);

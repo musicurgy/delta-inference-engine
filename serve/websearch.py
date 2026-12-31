@@ -1,31 +1,34 @@
 """Web search and web fetch as server tools (0.94, off until configured).
 
 Anthropic's `web_search_*` and `web_fetch_*` tools (Claude Code's WebSearch sends `web_search_20250305`) and the
-Responses API's hosted `web_search` (Codex) run here, inside the answer, through the same loop as the other server
+Responses API's hosted `web_search` (Codex) and the chat page's web search (`"strata_web": true`) run here, inside the answer, through the same loop as the other server
 tools (serve/server_tools.py, server.run_with_mcp).  The run config's `"web_tools"` block turns them on and picks the
 search backend:
 
     "web_tools": {
-      "search": "searxng",                    # or "brave", "tavily", "mcp"
+      "search": "searxng",                    # or "brave", "tavily", "keenable", "mcp"
       "searxng_url": "http://127.0.0.1:8888", # your own SearXNG (JSON output enabled)
       "brave_api_key": "...",                 # "search": "brave"
       "tavily_api_key": "...",                # "search": "tavily"
+      "keenable_api_key": "...",              # "search": "keenable" (optional: without it, the keyless limit)
       "mcp_tool": "server__tool",             # "search": "mcp": a configured MCP server's search tool
       "fetch": true,                          # web fetch (a page the conversation already names)
-      "max_uses": 5, "max_results": 5, "snippet_chars": 500, "fetch_max_chars": 20000, "timeout_s": 15
+      "max_uses": 5, "max_results": 5, "snippet_chars": 500, "fetch_max_chars": 20000, "timeout_s": 15,
+      "total_s": 45                           # the longest one search or fetch may take; timeout_s is for each read of it
     }
 
 Privacy: a search sends the query (written by the model from your conversation) to the backend you configured; a fetch
-downloads the page from its site.  Nothing is on by default.  A fetch goes only to a public address (the server's
+downloads the page from its site.  Keenable logs each query, its results, your IP address and user agent, with or
+without a key.  Nothing is on by default.  A fetch goes only to a public address (the server's
 public_url check, after DNS and after every redirect), only to a URL that appears in the conversation already (as on
 Anthropic's API: a page cannot make the model send your data to an address it made up), and returns text only.
 """
 from __future__ import annotations
 
 import base64
+import codecs
 import collections
 import html
-import html.parser
 import json
 import re
 import threading
@@ -35,12 +38,14 @@ import urllib.parse
 import urllib.request
 
 from serve import documents
+from serve import limits
 from serve import netguard
+from serve import quietlog
 from serve import server_tools as ST
 
 DEFAULTS = {"max_uses": 5, "max_results": 5, "snippet_chars": 500, "fetch_max_chars": 20000, "timeout_s": 15.0,
-            "fetch_max_bytes": 2 << 20}
-BACKENDS = ("searxng", "brave", "tavily", "mcp")
+            "total_s": 45.0, "fetch_max_bytes": 2 << 20}
+BACKENDS = ("searxng", "brave", "tavily", "keenable", "mcp")
 ENC_PREFIX = "strata.ws1:"
 USER_AGENT = "Mozilla/5.0 (compatible; Strata web tools)"
 MAX_QUERY = 400
@@ -72,13 +77,17 @@ def configure(block, public_url=None, mcp_hub=None, public_peer=None) -> dict:
     if search not in (None, "", *BACKENDS):
         raise ValueError(f'web_tools.search must be one of {", ".join(BACKENDS)}, not {search!r}')
     need = {"searxng": "searxng_url", "brave": "brave_api_key", "tavily": "tavily_api_key", "mcp": "mcp_tool"}
-    if search and not cfg.get(need[search]):
+    if search in need and not cfg.get(need[search]):
         raise ValueError(f'web_tools.search "{search}" needs web_tools.{need[search]}')
     if search == "searxng" and not str(cfg["searxng_url"]).startswith(("http://", "https://")):
         raise ValueError("web_tools.searxng_url must be an http(s) address")
     for k in ("max_uses", "max_results", "snippet_chars", "fetch_max_chars", "fetch_max_bytes"):
         if isinstance(cfg[k], bool) or not isinstance(cfg[k], int) or cfg[k] < 1:
             raise ValueError(f"web_tools.{k} must be a whole number of at least 1")
+    if "total_s" not in block and isinstance(cfg["timeout_s"], (int, float)):
+        cfg["total_s"] = max(cfg["total_s"], 3.0 * cfg["timeout_s"])
+    if isinstance(cfg["total_s"], bool) or not isinstance(cfg["total_s"], (int, float)) or not 0 < cfg["total_s"] < 86400:
+        raise ValueError("web_tools.total_s must be a number of seconds above 0")
     cfg["fetch"] = cfg.get("fetch") is True
     cfg["search"] = search or None
     CONFIG = cfg
@@ -91,6 +100,17 @@ def searching() -> bool:
 
 def fetching() -> bool:
     return bool(CONFIG.get("fetch"))
+
+
+def service() -> str | None:
+    """The search service by the name a person knows (the chat page says who receives a search), or None."""
+    if not searching():
+        return None
+    if CONFIG["search"] == "searxng":
+        return f"your SearXNG ({urllib.parse.urlsplit(str(CONFIG['searxng_url'])).hostname})"   # no user:password
+    if CONFIG["search"] == "mcp":
+        return f"the MCP tool {CONFIG['mcp_tool']}"
+    return {"brave": "Brave Search", "tavily": "Tavily", "keenable": "Keenable"}[CONFIG["search"]]
 
 
 def describe() -> str:
@@ -115,10 +135,13 @@ def _domain_ok(url: str, allowed, blocked) -> bool:
     return not allowed or any(match(d) for d in allowed)
 
 
-def _get(url: str, headers=None, data=None, timeout=None, opener=None) -> tuple[bytes, str, str]:
-    """-> (body, content type, final URL), at most fetch_max_bytes."""
+def _get(url: str, headers=None, data=None, timeout=None, opener=None, cancel=None) -> tuple[bytes, str, str]:
+    """-> (body, content type, final URL), at most fetch_max_bytes, in at most total_s (redirects included; timeout_s is
+    for each connection and read).  Ends when `cancel` is set or the request's client has left."""
     req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **(headers or {})})
-    with (opener or urllib.request.build_opener()).open(req, timeout=timeout or CONFIG.get("timeout_s", 15)) as r:
+    timeout = timeout or CONFIG.get("timeout_s", 15)
+    with netguard.Deadline(CONFIG.get("total_s", DEFAULTS["total_s"]), limits.stopper(cancel)), \
+            (opener or urllib.request.build_opener(*netguard.handlers(None))).open(req, timeout=timeout) as r:
         body = r.read(int(CONFIG.get("fetch_max_bytes", DEFAULTS["fetch_max_bytes"])) + 1)
         return body, r.headers.get("Content-Type", ""), r.geturl()
 
@@ -171,7 +194,18 @@ def _mcp(query: str, n: int, cancel=None) -> list[dict]:
     return [{"url": "", "title": f"{CONFIG['mcp_tool']} results", "snippet": text, "page_age": None}]
 
 
-SEARCH = {"searxng": _searxng, "brave": _brave, "tavily": _tavily}
+def _keenable(query: str, n: int) -> list[dict]:
+    key = str(CONFIG.get("keenable_api_key") or "")
+    # Keyless calls go to /public, which requires X-Keenable-Title (it names the app; nothing else is sent).
+    url, auth = ("https://api.keenable.ai/v1/search", {"X-API-Key": key}) if key else         ("https://api.keenable.ai/v1/search/public", {"X-Keenable-Title": "Delta"})
+    body = {"query": query, "max_results": min(n, 50),
+            "snippet_max_length": max(180, min(10000, int(CONFIG["snippet_chars"])))}
+    d = _json(url, {"Content-Type": "application/json", **auth}, json.dumps(body).encode())
+    return [{"url": r.get("url"), "title": r.get("title"), "snippet": r.get("snippet"),
+             "page_age": r.get("published_at")} for r in d.get("results") or []][:n]
+
+
+SEARCH = {"searxng": _searxng, "brave": _brave, "tavily": _tavily, "keenable": _keenable}
 
 
 def search(query, allowed=None, blocked=None, cancel=None) -> list[dict]:
@@ -194,12 +228,14 @@ def search(query, allowed=None, blocked=None, cancel=None) -> list[dict]:
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise WebError("unavailable", f"{backend}: {e}") from None
     cap = int(CONFIG["snippet_chars"])
+    whole = max(16384, 8 * cap)                      # the most of a snippet that is looked at
     out = []
     for r in rows:
         url = r.get("url") or ""
         if url and (allowed or blocked) and not _domain_ok(url, allowed, blocked):
             continue
-        snippet = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", str(r.get("snippet") or "")))).strip()
+        snippet = re.sub(r"<[^>]+>", "", str(r.get("snippet") or "")[:whole])
+        snippet = re.sub(r"\s+", " ", html.unescape(snippet)).strip()
         if len(snippet) > cap:
             snippet = snippet[:cap].rstrip() + " ..."
         out.append({"url": url, "title": str(r.get("title") or url)[:300], "snippet": snippet,
@@ -257,64 +293,48 @@ def results_of_blocks(blocks) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------------------------ fetch
-class _Text(html.parser.HTMLParser):
-    SKIP = {"script", "style", "noscript", "svg", "template", "iframe", "head"}
-    BLOCK = {"p", "div", "br", "li", "ul", "ol", "tr", "table", "section", "article", "header", "footer", "h1", "h2",
-             "h3", "h4", "h5", "h6", "pre", "blockquote", "hr", "main", "nav", "dd", "dt"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out, self.skip, self.title, self.in_title = [], 0, "", False
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "title":
-            self.in_title = True
-        if tag in self.SKIP:
-            self.skip += 1
-        elif tag in self.BLOCK:
-            self.out.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag == "title":
-            self.in_title = False
-        if tag in self.SKIP:
-            self.skip = max(0, self.skip - 1)
-        elif tag in self.BLOCK:
-            self.out.append("\n")
-
-    def handle_data(self, data):
-        if self.in_title:
-            self.title += data
-        if not self.skip:
-            self.out.append(data)
+_NOT_PAGES = {"idna", "punycode", "undefined", "unicode-escape", "raw-unicode-escape"}   # Python codecs, not page charsets
+# what browsers read these names as (the WHATWG encoding labels): the Windows superset the pages really use
+_AS_BROWSERS = {"iso8859-1": "cp1252", "ascii": "cp1252", "iso8859-9": "cp1254", "shift_jis": "cp932", "x-sjis": "cp932",
+                "euc_kr": "cp949", "gb2312": "gb18030", "gbk": "gb18030"}
 
 
-def html_text(page: str) -> tuple[str, str]:
-    """(title, text) of an HTML page: scripts and styles dropped, blocks on their own lines, spaces collapsed."""
-    p = _Text()
+def page_charset(ctype: str, body: bytes, page: bool) -> str:
+    """The codec of a fetched text: the Content-Type header's charset, else (a `page`: HTML) the one a <meta> in its
+    first 2 KB names, else UTF-8 - also for a name Python does not know.  A byte-order mark wins over all of them."""
+    for bom, name in ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if body.startswith(bom):
+            return name
+    m = re.search(r"""charset\s*=\s*["']?([\w.:-]+)""", ctype, re.I)
+    meta = None if m or not page else re.search(rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?([\w.:-]+)""", body[:2048], re.I)
+    name = (m.group(1) if m else meta.group(1).decode("ascii", "replace") if meta else "utf-8").lower()
     try:
-        p.feed(page)
-        p.close()
-    except Exception:  # noqa: BLE001 - a broken page still gives what was read
-        pass
-    text = "".join(p.out)
-    text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    text = re.sub(r"\n\s*\n\s*(\n\s*)+", "\n\n", text)
-    text = "\n".join(line.strip() for line in text.split("\n"))
-    return re.sub(r"\s+", " ", p.title).strip(), text.strip()
+        name = codecs.lookup(_AS_BROWSERS.get(name, name)).name
+        "".encode(name)                              # "hex", "zlib" ...: a codec, but not one of text
+    except (LookupError, ValueError):
+        return "utf-8"
+    if name in _NOT_PAGES or (meta and name.startswith(("utf-16", "utf-32"))):   # that <meta> was read as ASCII
+        return "utf-8"
+    return _AS_BROWSERS.get(name, name)
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
     max_redirections = 3
 
+    def __init__(self, allowed=None, blocked=None):
+        self.allowed, self.blocked = allowed, blocked       # the request's domains hold for every address on the way
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _domain_ok(newurl, self.allowed, self.blocked):
+            raise ValueError("the page redirects to a domain that is not allowed for this request")
         if _CHECK is not None:
             _CHECK(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(url, allowed=None, blocked=None, seen: str = "") -> dict:
-    """A page as text: {url, title, text} (text trimmed to fetch_max_chars, with a note).  WebError otherwise."""
+def fetch(url, allowed=None, blocked=None, seen: str = "", cancel=None) -> dict:
+    """A page as text: {url, title, text} (text trimmed to fetch_max_chars, with a note).  WebError otherwise.
+    `cancel` (an Event) ends it."""
     if not fetching():
         raise WebError("unavailable", "web fetch is not configured on this server")
     if not isinstance(url, str) or not url.strip():
@@ -335,32 +355,35 @@ def fetch(url, allowed=None, blocked=None, seen: str = "") -> dict:
         raise WebError("url_not_allowed", str(e)) from None
     # 0.94: each connection (the first and every redirect's) also checks the address it reached, so a name that
     # answers a public address to _CHECK and 127.0.0.1 to the connection (DNS rebinding) is refused
-    handlers = netguard.handlers(_PEER) if _PEER is not None else []
+    handlers = netguard.handlers(_PEER)
     try:
         body, ctype, final = _get(url, {"Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5"},
-                                  opener=urllib.request.build_opener(_Redirects, *handlers))
+                                  opener=urllib.request.build_opener(_Redirects(allowed, blocked), *handlers), cancel=cancel)
     except ValueError as e:                          # a redirect into this PC's network (_CHECK), or a peer (_PEER)
         raise WebError("url_not_allowed", str(e)) from None
     except urllib.error.HTTPError as e:
         raise WebError("too_many_requests" if e.code == 429 else "url_not_accessible", f"HTTP {e.code}") from None
     except (urllib.error.URLError, OSError) as e:
         raise WebError("url_not_accessible", str(e)) from None
-    ctype = ctype.split(";")[0].strip().lower()
-    charset = "utf-8"
-    m = re.search(r"charset=([\w-]+)", ctype)
-    if m:
-        charset = m.group(1)
+    header, ctype = ctype, ctype.split(";")[0].strip().lower()
     over = len(body) > int(CONFIG["fetch_max_bytes"])
     body = body[:int(CONFIG["fetch_max_bytes"])]
-    if ctype in ("text/html", "application/xhtml+xml") or (not ctype and body.lstrip()[:1] == b"<"):
-        title, text = html_text(body.decode(charset, "replace"))
+    is_page = ctype in ("text/html", "application/xhtml+xml") or (not ctype and body.lstrip()[:1] == b"<")
+    charset = page_charset(header, body, is_page)
+    if is_page:
+        # 1.0: in the documents' reader process, with its limits, as a PDF is
+        page = documents.read_page(body.decode(charset, "replace"), cancel)
+        if page.get("error"):
+            raise WebError("unsupported_content_type", f"the page could not be read: {page['error']}")
+        title, text = page.get("title") or "", page.get("text") or ""
+        over = over or "chars" in page
     elif ctype.startswith("text/") or ctype in ("application/json", "application/xml", "application/x-yaml", ""):
         title, text = "", body.decode(charset, "replace")
     elif ctype == "application/pdf":
         # 0.94: read like any other document - in serve/documents.py's reader process, with its time and memory
         # limits - never parsed in the server (a hostile PDF could hang or crash it there)
         name = urllib.parse.urlsplit(final or url).path.rsplit("/", 1)[-1][:100] or "page.pdf"
-        doc = documents.extract(body, name, "application/pdf")
+        doc = documents.extract(body, name, "application/pdf", cancel=cancel)
         if doc.error:
             raise WebError("unsupported_content_type", f"the PDF could not be read: {doc.error}")
         title, text = "", doc.text + (f"\n\n[{doc.note}]" if doc.note else "")
@@ -412,6 +435,12 @@ def _note_seen(ctx, text: str) -> None:
         pass
 
 
+def _log_words(e: WebError) -> str:
+    """The error for the log: its code, the page's HTTP status and the kind of error, not the address or the query."""
+    status = re.search(r"HTTP \d{3}", str(e))
+    return e.code + (f", {status[0]}" if status else "") + f" ({quietlog.where(e)})"
+
+
 def _run_search(arguments, ctx, cancel=None, entry=None, use=1):
     if use > _max_uses(entry):
         return "error: max uses exceeded", {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}
@@ -419,7 +448,7 @@ def _run_search(arguments, ctx, cancel=None, entry=None, use=1):
     try:
         results = search(q, _entry_list(entry, "allowed_domains"), _entry_list(entry, "blocked_domains"), cancel)
     except WebError as e:
-        print(f"[strata] web search failed: {e}", flush=True)
+        print(f"[strata] web search failed: {_log_words(e)}", flush=True)
         return f"error: {e.code.replace('_', ' ')}", {"type": "web_search_tool_result_error", "error_code": e.code}
     print(f"[strata] web search ({CONFIG['search']}): {len(results)} results", flush=True)
     text = results_text(results)
@@ -439,9 +468,9 @@ def _run_fetch(arguments, ctx, cancel=None, entry=None, use=1):
         return "error: max uses exceeded", {"type": "web_fetch_tool_error", "error_code": "max_uses_exceeded"}
     try:
         page = fetch(arguments.get("url"), _entry_list(entry, "allowed_domains"), _entry_list(entry, "blocked_domains"),
-                     _seen(ctx))
+                     _seen(ctx), cancel)
     except WebError as e:
-        print(f"[strata] web fetch refused or failed: {e}", flush=True)
+        print(f"[strata] web fetch refused or failed: {_log_words(e)}", flush=True)
         return f"error: {e.code.replace('_', ' ')}", {"type": "web_fetch_tool_error", "error_code": e.code}
     print(f"[strata] web fetch: {len(page['text']):,} characters", flush=True)
     text = page_text(page["url"], page["title"], page["text"])
@@ -492,7 +521,8 @@ def codex_text(item_id) -> str:
 
 
 def codex_context(entry: dict) -> ST.Context:
-    """A Context with the Responses request's hosted web_search as the server tool `web_search`."""
+    """A Context with the Responses request's hosted web_search as the server tool `web_search` ({}: the chat page's
+    search, without filters)."""
     kind = next(k for k in ST.KINDS if k.name == "web_search")
     filters = (entry or {}).get("filters") if isinstance((entry or {}).get("filters"), dict) else {}
     own = {"name": "web_search"}

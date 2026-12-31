@@ -12,6 +12,7 @@ const P4_ICONS = {
   pencil: '<path d="M4 20h4L19 9l-4-4L4 16v4Z" fill="currentColor" opacity=".12"/><path d="M4 20h4L19 9l-4-4L4 16v4ZM13.5 6.5l4 4"/>',
   search: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>',
   upload: '<path d="M12 16V4M7 9l5-5 5 5M5 20h14"/>',
+  globe: '<circle cx="12" cy="12" r="8.5" fill="currentColor" opacity=".12"/><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.5 3.6 5.3 3.6 8.5s-1.2 6-3.6 8.5c-2.4-2.5-3.6-5.3-3.6-8.5s1.2-6 3.6-8.5Z"/>',
   plug: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/>',
 };
 function p4icon(name, cls = "st-icon") {
@@ -58,6 +59,8 @@ async function pollModel() {
 function paintModelState() {
   const card = $("load-card"), btn = $("pause-btn");
   const st = modelState, li = loadInfo || {};
+  const again = st === "failed" && li.retry && !li.gone;   // the server goes on: the user can start DeepSeek again
+  const atEnd = nearBottom(), tall = card.offsetHeight;    // the card comes in above the chat: its end stays in view
   // the card above the chat
   if (st === "loading") {
     const pct = li.last_s ? Math.min(98, (100 * li.elapsed_s) / li.last_s) : (100 * (li.index - 1)) / Math.max(1, li.steps);
@@ -73,7 +76,8 @@ function paintModelState() {
     card.dataset.state = "loading";
     card.hidden = false;
   } else if (st === "failed") {
-    card.innerHTML = `<div class="load-card__head"><span class="card-title">DeepSeek did not start</span></div>` +
+    card.innerHTML = `<div class="load-card__head"><span class="card-title">${li.stopped ? "DeepSeek keeps stopping" : "DeepSeek did not start"}</span>` +
+      (again ? `<button class="st-btn st-btn--primary" type="button" data-resume>${p4icon("play")}Try again</button>` : "") + `</div>` +
       `<div class="msg-error"></div><div class="muted small">The DeepSeek window says more. ` +
       `${li.gone ? "The server has stopped; start DeepSeek again. " : ""}For a bug report, run ` +
       `<b>Start DeepSeek (debug).bat</b>: it packs everything needed into one zip.</div>`;
@@ -99,8 +103,9 @@ function paintModelState() {
   }
   if (!card.hidden && !messages.length) $("chat-empty").hidden = true;
   else if (card.hidden) $("chat-empty").hidden = messages.length > 0;
-  // the header button
-  btn.hidden = !st || st === "gone" || st === "failed";
+  if (atEnd && messages.length && card.offsetHeight !== tall) scrollDown(true);
+  // the header button (in a long chat the card is out of view)
+  btn.hidden = !st || st === "gone" || (st === "failed" && !again);
   btn.disabled = st === "loading" || !!pauseBusy;
   let html;
   if (st === "loading" || pauseBusy) {
@@ -108,6 +113,9 @@ function paintModelState() {
   } else if (st === "paused") {
     html = `${p4icon("play")}<span>Resume</span>`;
     btn.title = "Load DeepSeek again" + (li.last_s ? ` (about ${secs(li.last_s)})` : " (about a minute)");
+  } else if (again) {
+    html = `${p4icon("play")}<span>Try again</span>`;
+    btn.title = "Start DeepSeek again";
   } else {
     html = `${p4icon("pause")}<span>Pause</span>`;
     btn.title = "Pause DeepSeek: frees its RAM and the graphics card (for games or other programs). Resume takes about a minute.";
@@ -116,9 +124,9 @@ function paintModelState() {
   // the header pill and the composer hint
   if (st === "loading") setPill("reading", `Loading model · ${fmt(li.index)}/${fmt(li.steps)}`);
   else if (st === "paused" && !busy) setPill("idle", "Paused");
-  else if (st === "failed") setPill("error", "Start failed");
+  else if (st === "failed") setPill("error", li.stopped ? "Stopped" : "Start failed");
   if (!busy) $("composer-hint").textContent = st === "loading" ? "Sent when the model is ready" :
-    st === "paused" ? "Sending loads the model first" : "Shift+Enter: new line";
+    st === "paused" ? "Sending loads the model first" : again && li.stopped ? "Press Try again first" : "Shift+Enter: new line";
 }
 ext.afterRender.push(() => { if (modelState && modelState !== "loaded") paintModelState(); });
 
@@ -161,7 +169,7 @@ async function resumeModel() {
 function pollNow() { fetch("health", {cache: "no-store"}).then((r) => r.json()).then((h) => {
   modelState = h.model_state || (h.loaded ? "loaded" : "paused"); loadInfo = h.load || null; paintModelState();
 }).catch(() => {}); }
-$("pause-btn").addEventListener("click", () => { if (modelState === "paused") resumeModel(); else pauseModel(); });
+$("pause-btn").addEventListener("click", () => { if (modelState === "paused" || modelState === "failed") resumeModel(); else pauseModel(); });
 $("load-card").addEventListener("click", (e) => { if (e.target.closest("[data-resume]")) resumeModel(); });
 
 // ------------------------------------------------------------------ "answer ready" notifications (opt-in)
@@ -474,7 +482,140 @@ function paintAutoPause(c) {
     } catch (e) { toast("error", "Not changed", String(e.message || e), 6000); }
   };
 }
-ext.afterSetup.push((c) => { paintPhone(c); paintAutoPause(c); });
+// ------------------------------------------------------------------ web search (Setup tab)
+// The service Claude Code's WebSearch and Codex's web_search use (serve/websearch.py).  Off until chosen; Save restarts
+// DeepSeek.  A saved key never comes back to the page, only whether there is one.
+const WEB = {
+  off: {name: "Off", note: "Nothing is sent anywhere. This chat, Claude Code and Codex answer without searching the web."},
+  keenable: {name: "Keenable (no key needed)", key: "optional", link: "https://docs.keenable.ai/data-privacy",
+    note: "Free without a key: 1,000 searches an hour from your internet address; a key lifts that. Keenable logs " +
+          "every search, its results and your IP address, with or without a key."},
+  brave: {name: "Brave Search (API key)", key: "needed", link: "https://brave.com/search/api/",
+    note: "Needs a Brave Search API key. Brave receives each search."},
+  tavily: {name: "Tavily (API key)", key: "needed", link: "https://tavily.com/",
+    note: "Needs a Tavily API key. Tavily receives each search."},
+  searxng: {name: "Your own SearXNG", url: true, link: "https://docs.searxng.org/",
+    note: "Your own SearXNG server, with JSON output turned on. The most private choice: the searches go to your server."},
+};
+function paintWeb(c) {
+  const w = c.web_search;
+  let card = $("web-card");
+  if (!w) { if (card) card.hidden = true; return; }
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "st-card web-card";
+    card.id = "web-card";
+    ($("phone-card") || $("health-card") || $("setup-card")).after(card);
+  }
+  card.hidden = false;
+  const cur = w.search in WEB ? w.search : "off";
+  const draw = (pick, keep) => {
+    const d = WEB[pick];
+    keep = keep || {fetch: !!w.fetch, url: w.searxng_url || ""};
+    const has = (w.has_key || {})[pick];
+    card.innerHTML = `<div class="req-head"><span class="card-title">Web search</span>` +
+      `<span class="muted small">${w.own_config ? (w.own_search === "off" ? "off" : "on: " + esc(w.own_search) +
+        " (ds41-windows.json)") : cur === "off" ? "off" : "on: " + esc(WEB[cur].name.replace(/ \(.*/, ""))}</span></div>` +
+      (w.own_config ? `<p class="muted small">Set in ds41-windows.json ("web_tools"): change it there.</p>` : "") +
+      `<p class="muted small">For this chat page (the globe beside the message box, off in every new chat), Claude ` +
+      `Code's WebSearch and Codex's web search. The model writes the search from your conversation and it goes to the ` +
+      `service you pick.</p>` +
+      `<label class="web-row"><span>Search with</span><select class="st-input" id="web-pick"${w.own_config ? " disabled" : ""}>` +
+      Object.entries(WEB).map(([id, x]) => `<option value="${id}"${id === pick ? " selected" : ""}>${esc(x.name)}</option>`).join("") +
+      `</select></label>` +
+      `<p class="muted small">${esc(d.note)}${d.link ? ` <a href="${d.link}" target="_blank" rel="noopener noreferrer">More</a>` : ""}</p>` +
+      (d.key ? `<label class="web-row"><span>API key${d.key === "optional" ? " (optional)" : ""}</span>` +
+        `<input class="st-input" id="web-key" type="password" autocomplete="off" spellcheck="false" ` +
+        `placeholder="${has ? "saved: leave empty to keep it" : d.key === "optional" ? "none: the free limit" : "paste the key"}"></label>` +
+        (has ? `<label class="web-check"><input type="checkbox" id="web-clear"> Forget the saved key</label>` : "") : "") +
+      (d.url ? `<label class="web-row"><span>Address</span><input class="st-input" id="web-url" type="url" spellcheck="false" ` +
+        `placeholder="http://127.0.0.1:8888" value="${esc(keep.url)}"></label>` : "") +
+      (pick !== "off" ? `<label class="web-check"><input type="checkbox" id="web-fetch"${keep.fetch ? " checked" : ""}> ` +
+        `Also let it read web pages (only pages already named in the conversation; downloaded straight from their site)</label>` : "") +
+      `<div class="web-actions"><button class="st-btn st-btn--primary" type="button" id="web-save"${w.own_config ? " disabled" : ""}>` +
+      `Save and restart</button><span class="muted small" id="web-msg" role="status"></span></div>`;
+    // a new choice redraws the card: what was ticked or typed (not a key: each service has its own) stays
+    $("web-pick").onchange = (e) => draw(e.target.value, {fetch: $("web-fetch") ? $("web-fetch").checked : keep.fetch,
+                                                         url: $("web-url") ? $("web-url").value : keep.url});
+    $("web-save").onclick = async () => {
+      const body = {search: pick, fetch: !!($("web-fetch") || {}).checked};
+      if ($("web-key") && $("web-key").value.trim()) body.key = $("web-key").value.trim();
+      if (($("web-clear") || {}).checked) body.clear_key = true;
+      if ($("web-url")) body.url = $("web-url").value.trim();
+      if (!confirm("DeepSeek restarts (about a minute) with this web search setting. Continue?")) return;
+      try {
+        await postSetup({web_search: body});
+        $("web-save").disabled = true;
+        waitForRestart($("web-msg"));
+      } catch (e) { $("web-msg").textContent = `Not changed: ${e.message || e}`; }
+    };
+  };
+  draw(cur);
+}
+// ------------------------------------------------------------------ version (Setup tab)
+// The version of this copy, and a button that asks GitHub for the latest release (update_check.py).  Nothing is asked
+// before the click.  The release page opens from its link in the answer.
+function paintVersion(c) {
+  if (c.version == null) return;                      // another launcher
+  $("version-row").hidden = false;
+  $("version-text").textContent = c.version ? `Version ${c.version}` : "Version not known";
+}
+$("update-btn").onclick = async () => {
+  const b = $("update-btn"), msg = $("update-msg");
+  b.disabled = true;
+  msg.textContent = "Asking GitHub …";
+  try {
+    const r = await postSetup({check_update: true});
+    msg.textContent = `${r.message} `;
+    if (/^https:\/\/github\.com\//.test(r.url || "")) {
+      const a = document.createElement("a");
+      Object.assign(a, {href: r.url, target: "_blank", rel: "noopener noreferrer", textContent: "Open the release page"});
+      msg.append(a);
+    }
+  } catch (e) { msg.textContent = `Not checked: ${e.message || e}`; }
+  b.disabled = false;
+};
+ext.afterSetup.push((c) => { paintPhone(c); paintAutoPause(c); paintWeb(c); paintVersion(c); });
+
+// ------------------------------------------------------------------ web search in this chat (the globe)
+// Off for every new chat.  On, the request carries "strata_web": true, which the server takes from this page only: the
+// model may then search with the service of the Web search card.  The switch belongs to the open chat (its message
+// list), so another chat, new or saved, starts with it off.  A chat uses the web or MCP tools, never both: text from the
+// web must not reach tools that run on this PC, nor what those tools read end up in a search.
+let webChat = null;
+const webOn = () => webChat === messages && !!mcpInfo.web_search;
+// (an MCP call names its server; a call to a tool this answer did not have, "unknown", ran nothing)
+const usedTool = (web) => messages.some((m) => (m.tools || []).some((t) => t.result != null && t.state !== "skipped" && !t.unknown &&
+                                                                           (!t.server && t.name === "web_search") === web));
+function paintWebSwitch() {
+  const b = $("web-btn"), to = mcpInfo.web_search, on = webOn();
+  b.hidden = !to;
+  b.setAttribute("aria-pressed", String(on));
+  b.title = on ? "Web search is on for this chat" : `Web search for this chat (off): the model's searches would go to ${to}`;
+  const note = $("web-note");
+  const mcpOff = settings.mcp !== false && mcpInfo.tools > 0 && (on || usedTool(true));
+  note.hidden = !on && !mcpOff;
+  note.textContent = (on ? `Web search is on for this chat: the model writes searches from this conversation, and they go to ${to}. ` : "") +
+    (mcpOff ? "MCP tools are off in a chat that uses the web." : "");
+}
+$("web-btn").innerHTML = p4icon("globe");
+$("web-btn").onclick = () => {
+  if (busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (!webOn() && usedTool(false)) {
+    toast("info", "Not in this chat", "It has used MCP tools, and what they read could end up in a search. Start a new chat for web search.", 7000);
+    return;
+  }
+  webChat = webOn() ? null : messages;
+  paintWebSwitch();
+};
+ext.afterMcp.push(paintWebSwitch);
+ext.afterChat.push(paintWebSwitch);
+$("new-btn").addEventListener("click", () => { if (!busy && !messages.length) { webChat = null; paintWebSwitch(); } });
+$("s-apply").addEventListener("click", () => setTimeout(paintWebSwitch, 0));
+ext.beforeSend.push((body) => {
+  body.strata_web = webOn();         // false: this page without the web (the server answers a call to a tool that is off)
+  if (webOn() || usedTool(true)) delete body.strata_mcp;
+});
 
 // ------------------------------------------------------------------ start
 $("history-btn").innerHTML = p4icon("list");

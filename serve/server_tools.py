@@ -111,6 +111,33 @@ def shown(tools):
     return out or None
 
 
+class UncallableTools(list):
+    """The tools of a request with tool_choice "none" (the config's "tool_choice_none": "keep"): the prompt lists them
+    as on every other turn, so the conversation cache stays good, and says after the history that this reply may not
+    call one (Service.encode_prompt).  The reply parser and the forced-call code get no tools at all.  The idea is
+    Basalt's 381f15bc4 (serve: keep the tool prefix when tool_choice is none)."""
+
+
+NO_CALL_NOTE = "Do not call a tool in this reply. Answer in text."
+
+
+def with_no_call_note(messages: list) -> list:
+    """`messages` with NO_CALL_NOTE after the history: at the end of the last user message, in a user message of its
+    own after tool results, and before an assistant message that the reply continues.  Copies; the rest is untouched."""
+    messages = list(messages)
+    last = messages[-1] if messages else {}
+    prefill = [messages.pop()] if last.get("role") == "assistant" and not last.get("tool_calls") else []
+    last = messages[-1] if messages else {}
+    if last.get("role") == "user":
+        content = last.get("content")
+        content = (content + [{"type": "text", "text": "\n\n" + NO_CALL_NOTE}] if isinstance(content, list) else
+                   (content or "") + "\n\n" + NO_CALL_NOTE)
+        messages[-1] = {**last, "content": content}
+    else:
+        messages.append({"role": "user", "content": NO_CALL_NOTE})
+    return messages + prefill
+
+
 def tool_definition_text(names: list[str], ctx: Context) -> str:
     """What the model reads when tools are loaded (a tool search result, or a client's tool_reference blocks): each
     definition in the shape the prompt's own tool list has, at this point of the conversation - never at the top, so
@@ -139,6 +166,10 @@ class Runner:
 
     def names(self) -> set:
         return set(self.ctx.server)
+
+    def definitions(self) -> list:
+        """The function tools the model is offered for them."""
+        return [k.definition(entry, self.ctx) for k, entry in self.ctx.server.values()]
 
     def routes(self) -> dict:
         return {name: (None, name) for name in self.ctx.server}

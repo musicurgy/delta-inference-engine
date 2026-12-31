@@ -7,31 +7,63 @@ rem started again, a failed one is tried again after a pause, and one line shows
 rem finished steps are skipped, the Hugging Face downloads resume, and every large file is checked against the SHA-256
 rem its repository publishes before it is used.  Downloads ~375 GB; needs ~385 GB free while it runs and ~371 GB when
 rem done.  Needs .venv (README.md, Setup step 1) and the build (step 2).
+rem   (nothing)                    says what is missing, asks, and sets it up
+rem   all                          the same without asking (Start DeepSeek.bat has asked)
+rem   tokenizer                    DeepSeek's small files only
+rem   pictures [on|cpu|gpu:N|main] pictures only          voice [cpu|gpu]   voice only       (both ask)
+rem   drafter-imx                  everything, with 0.94's drafter made again
 setlocal
 cd /d "%~dp0"
-call "%~dp0ds41-paths.bat"
+rem (called by its place from here, not by its full path: "call" reads a line twice, and a % or ^ in the folder's name is lost)
+call .\ds41-paths.bat
 set "M=%DS41_MODELS:/=\%"
+rem (one form for the folder: a "\" at its end would swallow the closing quote in the Python calls below)
+for %%I in ("%M%\.") do set "M=%%~fI"
+if "%M:~-1%"=="\" set "M=%M%."
 set "HF=%~dp0.venv\Scripts\hf.exe"
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%HF%" (
   echo No .venv\Scripts\hf.exe - set up the Python environment first ^(README.md, Setup step 1^).
+  if "%~1"=="" pause
   exit /b 1
 )
-if not exist "%M%" mkdir "%M%" || exit /b 1
-echo Model folder: %M%
-rem "setup-ds41-models.bat pictures [on|cpu|gpu:N|main]": the pictures choice (step 5; "on" without one), saved
-rem before the space check counts them
-if /i "%~1"=="pictures" (
-  if "%~2"=="" (>"%~dp0vision-choice.txt" echo(on) else (>"%~dp0vision-choice.txt" echo(%~2)
+if not exist "%M%" mkdir "%M%"
+if not exist "%M%" (
+  echo The model folder "%M%" cannot be made ^(above^).  If its drive is not connected, connect it and start again; to use
+  echo another folder, change DS41_MODELS in ds41-paths.bat.
+  if "%~1"=="" pause
+  exit /b 1
 )
+echo Model folder: "%M%"
+rem "setup-ds41-models.bat pictures [on|cpu|gpu:N|main]": only step 5 - never the drafter or a model.  Without a choice the
+rem one already made stays (off becomes on); it is saved once the downloads are agreed to
+set "PICTURES="
+if /i "%~1"=="pictures" set "PICTURES=1"
+if defined PICTURES if defined DS41_VISION (
+  echo DS41_VISION is set in Windows' environment: it decides where pictures are read, not this script.
+)
+set "VNEW="
+if defined PICTURES if not defined DS41_VISION (
+  for /f "usebackq delims=" %%c in (`""%%PY%%" tools\v41\serve\ds41_local.py --vision-keep %~2"`) do set "VNEW=%%c"
+  if not defined VNEW exit /b 1
+)
+if defined VNEW set "DS41_VISION=%VNEW%"
 rem "setup-ds41-models.bat drafter-imx": an install that has 0.93's drafter downloads the drafter's shards again (7.9 GB)
 rem to make 0.94's slightly better one (step 4); without it that is done only when the full-size drafter is still here
 if /i "%~1"=="drafter-imx" set "DS41_DRAFTER_IMX=1"
-rem "setup-ds41-models.bat voice cpu|gpu": dictation and read-aloud on (step 6)
-if /i "%~1"=="voice" (
-  if /i "%~2"=="gpu" (>"%~dp0voice-choice.txt" echo gpu) else (>"%~dp0voice-choice.txt" echo cpu)
+rem "setup-ds41-models.bat voice [cpu|gpu]": only step 6, dictation and read-aloud, by the same rules as pictures
+set "VOICE="
+if /i "%~1"=="voice" set "VOICE=1"
+if defined VOICE if defined DS41_VOICE (
+  echo DS41_VOICE is set in Windows' environment: it decides where voice runs, not this script.
 )
-rem the drafter: not used under 14 GB of VRAM (Start DeepSeek.bat runs without it there), so not set up there either
+set "VOCNEW="
+if defined VOICE if not defined DS41_VOICE (
+  for /f "usebackq delims=" %%c in (`""%%PY%%" tools\v41\serve\ds41_local.py --voice-keep %~2"`) do set "VOCNEW=%%c"
+  if not defined VOCNEW exit /b 1
+)
+if defined VOCNEW set "DS41_VOICE=%VOCNEW%"
+rem the drafter: not used under 12 GB of VRAM (Start DeepSeek.bat runs without it there), so not set up there either
 rem (step 4) nor counted by the space check.  first-start.bat sets DS41_NO_DRAFTER the same way; Enable Voice.bat,
 rem Enable Pictures.bat and a run by hand come here without it.  A DS41_NO_DRAFTER=1 already set is kept.
 set "VRAM_MIB="
@@ -40,32 +72,64 @@ rem numeric copies that always exist (an empty %X% in an if-comparison aborts th
 rem a number ("[N/A]", "No devices were found") counts as unknown, not as 0 MiB
 echo %VRAM_MIB%| findstr /r "^[0-9][0-9]*$" >nul || set "VRAM_MIB="
 set /a VRAMN=VRAM_MIB+0 2>nul
-if defined VRAM_MIB if %VRAMN% LSS 14000 set "DS41_NO_DRAFTER=1"
+if defined VRAM_MIB if %VRAMN% LSS 11800 set "DS41_NO_DRAFTER=1"
 rem stop before a download fills the drive (the downloader only warns): what is still to do vs the free space
-"%PY%" tools\v41\setup_space.py "%M%" || exit /b 1
+rem ("setup-ds41-models.bat tokenizer": only steps 2 and 3, a few MB - not counted)
+if defined PICTURES "%PY%" tools\v41\setup_space.py --pictures "%M%" || exit /b 1
+if defined VOICE "%PY%" tools\v41\setup_space.py --voice "%M%" || exit /b 1
+if "%~1"=="" goto ask
+if not defined PICTURES if not defined VOICE if /i not "%~1"=="tokenizer" "%PY%" tools\v41\setup_space.py "%M%" || exit /b 1
+goto agreed
+rem started by hand, a double-click for example: what is missing and its size, a question, and the window stays
+:ask
+"%PY%" tools\v41\setup_space.py "%M%"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+echo This sets up everything that is still missing: the tokenizer (a few MB) and what is listed above with its size;
+echo PyTorch for pictures, if it is missing, is 124 MB more (2.0 GB when they are read on a card).
+choice /c YN /m "Download and prepare it now"
+set "RC=%errorlevel%"
+if not "%RC%"=="1" (
+  echo Nothing was downloaded.
+  pause
+  exit /b 1
+)
+call .\setup-ds41-models.bat all
+set "RC=%errorlevel%"
+if not "%RC%"=="0" echo The setup stopped (the reason is above).  Run this again to go on from there.
+pause
+exit /b %RC%
+:agreed
 rem the checkpoint's repositories and file names: data\ds41\checkpoints.json, its "default" row unless DS41_CHECKPOINT
 rem names another (tools\v41\ckpt.py bat).  The defaults below are 1017's, kept if the table cannot be read.  An empty
 rem value: the checkpoint has no such file (yet).
-set "CK_ID=1017"
-set "CK_LABEL=DeepSeek V4.1 Flash 1017"
-set "CK_DS=deepseek-ai/DeepSeek-V4.1-Flash-1017"
-set "CK_SMALL_DIR=deepseek"
+set "CK_ID=1214"
+set "CK_LABEL=DeepSeek V4.1 Flash 1214"
+set "CK_DS=deepseek-ai/DeepSeek-V4.1-Flash-1214"
+set "CK_SMALL_DIR=deepseek-1214"
 set "CK_MTP_HINT=model-00044-of-00048.safetensors model-00045-of-00048.safetensors model-00046-of-00048.safetensors"
-set "CK_Q2=DeepSeek-V4.1-Flash-1017-Q2.gguf"
-set "CK_Q2_REPO=nazeshinjite/DeepSeek-V4.1-Flash-1017-ds4-GGUF"
-set "CK_DRAFT_SRC=V41-1017-MTP.gguf"
-set "CK_DRAFT_UNI=V41-1017-MTP-iq2xxs.gguf"
-set "CK_DRAFT_IMX=V41-1017-MTP-iq2xxs-imx.gguf"
-set "CK_VISION=DeepSeek-V4.1-Flash-1017-Vision.gguf"
-set "CK_VISION_REPO=nazeshinjite/DeepSeek-V4.1-Flash-1017-ds4-GGUF"
+set "CK_Q2="
+set "CK_Q2_REPO="
+set "CK_DRAFT_SRC=V41-1214-MTP.gguf"
+set "CK_DRAFT_UNI=V41-1214-MTP-iq2xxs.gguf"
+set "CK_DRAFT_IMX=V41-1214-MTP-iq2xxs-imx.gguf"
+set "CK_VISION=DeepSeek-V4.1-Flash-1214-Vision.gguf"
+set "CK_VISION_REPO=nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF"
+set "CK_VISION_REV=6b1a570acfdd71991806c86901cfa8cc8b516bf6"
 set "CK_TOKENIZER=tokenizer"
-set "CK_IMATRIX=tools\v41\serve\drafter-imatrix.bin"
-for /f "usebackq tokens=1,* delims==" %%a in (`""%PY%" tools\v41\ckpt.py bat"`) do set "%%a=%%b"
+set "CK_IMATRIX="
+rem (%%PY%% in the for lines: the inner cmd puts the path in - a ")" in the folder's name, "...-main (1)", would end the
+rem "in ( ... )" here and stop the script)
+for /f "usebackq tokens=1,* delims==" %%a in (`""%%PY%%" tools\v41\ckpt.py bat"`) do set "%%a=%%b"
 rem a DS41_CHECKPOINT the table does not have: stop here, never fall back to 1017's files
 if defined DS41_CHECKPOINT if /i not "%DS41_CHECKPOINT%"=="%CK_ID%" echo DS41_CHECKPOINT=%DS41_CHECKPOINT% is not a row of data\ds41\checkpoints.json - nothing was done.
 if defined DS41_CHECKPOINT if /i not "%DS41_CHECKPOINT%"=="%CK_ID%" exit /b 1
 set "DS=%CK_DS%"
 set "Q2=%CK_Q2%"
+if defined PICTURES goto main
+if defined VOICE goto voice
 
 rem 1. Is the main model needed?  It is downloaded LAST (step 7), so a problem in the small steps shows before hours of
 rem    download.  An install from before 2026-10-27 has ds4-q2-slim.gguf + DeepSeek's Engram shards in engram\ instead
@@ -74,13 +138,13 @@ rem    carries its own Engram) stands for the default.
 set "SKIPMAIN="
 rem a checkpoint without a ds4 Q2 GGUF: nothing to download here - a model is picked with Choose Model.bat
 if not defined Q2 set "SKIPMAIN=1"
-if not defined Q2 echo %CK_LABEL% has no ds4 Q2 GGUF: pick its model with Choose Model.bat.
 if exist "%M%\ds4-q2-slim.gguf" if exist "%M%\engram\model-00048-of-00048.safetensors" set "SKIPMAIN=1"
 set "PICK="
 if exist "%~dp0model-choice.txt" set /p PICK=<"%~dp0model-choice.txt"
-if defined PICK set "PICK=%PICK:/=\%"
-if defined PICK if exist "%M%\%PICK%" set "SKIPMAIN=1"
-if defined PICK if exist "%PICK%" set "SKIPMAIN=1"
+rem (Python looks: the file is UTF-8, and a split model needs all its files, not only the first)
+if defined PICK if not defined SKIPMAIN "%PY%" tools\v41\setup_space.py --picked "%M%" >nul 2>&1 && set "SKIPMAIN=1"
+rem (said only when no model is picked: Enable Pictures.bat and the first start come here with one)
+if not defined Q2 "%PY%" tools\v41\setup_space.py --picked "%M%" >nul 2>&1 || if not defined Q2 echo %CK_LABEL% has no ds4 Q2 GGUF: pick its model with Choose Model.bat.
 rem a download the 0.9 setup left in download\ (it slimmed it there) is moved into place, not fetched again
 if not defined SKIPMAIN if not exist "%M%\%Q2%" if exist "%M%\download\%Q2%" (
   move /y "%M%\download\%Q2%" "%M%\%Q2%" >nul || exit /b 1
@@ -102,11 +166,12 @@ if not exist "%M%\%CK_TOKENIZER%\vocab.json" (
   "%PY%" tools\v41\serve\export_tokenizer.py "%D%" "%M%\%CK_TOKENIZER%" || exit /b 1
   "%PY%" tools\v41\ckpt.py stamp "%M%\%CK_TOKENIZER%" --role tokenizer --id %CK_ID% --from %DS% >nul
 )
+if /i "%~1"=="tokenizer" exit /b 0
 
 rem 4. The DSpark drafter (speculative decoding: the biggest single speed-up; the main model checks every drafted token,
 rem    so the output is the main model's own).  DeepSeek's MTP heads come from three small official shards (7.9 GB,
 rem    checked), are repacked into a sidecar GGUF, and its experts shrunk to IQ2_XXS (4.2 GB, ~5 min), which leaves more
-rem    VRAM for the main model.  The three shards are deleted afterwards.  Skipped where it is not used (under 14 GB of
+rem    VRAM for the main model.  The three shards are deleted afterwards.  Skipped where it is not used (under 12 GB of
 rem    VRAM DS41_NO_DRAFTER is set above).
 rem    0.94: the experts are shrunk with the drafter's own importance matrix (drafter-imatrix.bin, beside the engine's
 rem    v41_sidecar_requant.exe, or tools\v41\serve\ in a source checkout) into a NEW file, V41-1017-MTP-iq2xxs-imx.gguf
@@ -120,7 +185,7 @@ if not defined CK_DRAFT_IMX goto main
 if exist "%M%\%CK_DRAFT_IMX%" goto drafter_done
 rem the engine build this CPU runs (cpu_level.py: this PC's own build, else the portable or an older-CPU one)
 set "REQ="
-for /f "usebackq delims=" %%b in (`""%PY%" tools\v41\serve\cpu_level.py --pick-build"`) do set "REQ=%%b\v41_sidecar_requant.exe"
+for /f "usebackq delims=" %%b in (`""%%PY%%" tools\v41\serve\cpu_level.py --pick-build"`) do set "REQ=%%b\v41_sidecar_requant.exe"
 if not defined REQ set "REQ=build-ds41\v41_sidecar_requant.exe"
 rem the checkpoint's own importance matrix (its row's derived.drafter_imatrix; 1017: drafter-imatrix.bin), beside the
 rem engine build or at its place in a source checkout.  A checkpoint without one (CK_IMATRIX empty: a new checkpoint
@@ -143,7 +208,7 @@ if exist "%M%\%CK_DRAFT_UNI%" echo Making the 0.94 drafter: the drafter's 7.9 GB
 rem the shards that hold the MTP blocks, from the checkpoint's shard index (step 2 fetched it) - not a fixed list;
 rem the table's hint (1017: 44-46) only if the index cannot be read
 set "MTP=%CK_MTP_HINT%"
-for /f "usebackq delims=" %%s in (`""%PY%" tools\v41\ckpt.py mtp-shards "%D%\model.safetensors.index.json""`) do set "MTP=%%s"
+for /f "usebackq delims=" %%s in (`""%%PY%%" tools\v41\ckpt.py mtp-shards "%%D%%\model.safetensors.index.json""`) do set "MTP=%%s"
 "%PY%" tools\v41\serve\hf_get.py %DS% %MTP% --local-dir "%D%" || exit /b 1
 "%PY%" tools\v41\hf_verify.py --repo %DS% --dir "%D%" %MTP% || exit /b 1
 set "V41_SRC=%D%"
@@ -192,30 +257,79 @@ rem    gpu:N / main (ds41_local.py --vision-setup says which: "<plan> <the PyTor
 rem    DeepSeek's image code (vision.py, image_processor.py) ships in tools\v41\vision\deepseek.
 set "VPLAN=cpu"
 set "VTORCH=none"
-for /f "usebackq tokens=1,2" %%a in (`""%PY%" tools\v41\serve\ds41_local.py --vision-setup"`) do (
+for /f "usebackq tokens=1,2" %%a in (`""%%PY%%" tools\v41\serve\ds41_local.py --vision-setup"`) do (
   set "VPLAN=%%a"
   set "VTORCH=%%b"
+)
+if defined PICTURES if /i "%VPLAN%"=="off" (
+  echo Pictures are off: DS41_VISION=%DS41_VISION% turns them off.  Remove it from Windows' environment, then run this again.
+  exit /b 1
 )
 if /i "%VPLAN%"=="off" goto voice
 set "VG=%CK_VISION%"
 rem a checkpoint whose vision file is not published (yet): text only - never another checkpoint's vision tower
 if not defined CK_VISION_REPO echo %CK_LABEL%: no vision file to download yet - pictures stay off until there is one.
+if not defined CK_VISION_REPO if defined PICTURES exit /b 1
 if not defined CK_VISION_REPO goto voice
+rem PyTorch: any build does on the CPU; a card needs the CUDA one (a CPU build there is replaced).  What is there is checked
+rem when it does not count as installed, and by Enable Pictures.bat, the repair (ds41_local.py --torch-state):
+rem   ok; missing; record = its installation was interrupted: pip calls it installed and cannot remove it, so it is
+rem   written over; broken = some of its files are gone or damaged; needs = a package it uses is missing;
+rem   fails = its files are whole and it still does not load (little free memory ...): said, and left alone
+set "TORCH=ok"
+if /i "%VTORCH%"=="cpu" if /i "%VPLAN%"=="cuda" set "TORCH=broken"
+if /i "%VTORCH%"=="none" set "TORCH=missing"
+set "TCHECK="
+if /i "%TORCH%"=="missing" set "TCHECK=1"
+if defined PICTURES if /i "%TORCH%"=="ok" set "TCHECK=1"
+if defined TCHECK for /f "usebackq" %%a in (`""%%PY%%" tools\v41\serve\ds41_local.py --torch-state"`) do set "TORCH=%%a"
+if not defined PICTURES goto vision_get
+if /i "%TORCH%"=="fails" exit /b 1
+if exist "%M%\%VG%.ok" if /i "%TORCH%"=="ok" goto vision_agreed
+echo Pictures need, once:
+if not exist "%M%\%VG%.ok" echo   the vision encoder ^(0.97 GB, from Hugging Face^)
+if /i not "%TORCH%"=="ok" if /i "%VPLAN%"=="cuda" echo   PyTorch's CUDA build ^(a 2.0 GB download, ~2.9 GB in .venv^): pictures are read on a card
+if /i not "%TORCH%"=="ok" if /i not "%VPLAN%"=="cuda" echo   PyTorch ^(124 MB^)
+choice /c YN /m "Download them now"
+if not errorlevel 1 goto vision_no
+if errorlevel 2 goto vision_no
+:vision_agreed
+if defined VNEW (>"%~dp0vision-choice.txt" echo(%VNEW%)
+goto vision_get
+:vision_no
+echo Nothing was downloaded or changed.
+exit /b 1
+:vision_get
 if exist "%M%\%VG%.ok" goto vision_torch
-"%PY%" tools\v41\serve\hf_get.py %CK_VISION_REPO% %VG% --local-dir "%M%" || exit /b 1
-"%PY%" tools\v41\hf_verify.py --repo %CK_VISION_REPO% --dir "%M%" %VG% || exit /b 1
+rem the vision file's measured commit (CK_VISION_REV; empty = the repository's main)
+set "VREV="
+if defined CK_VISION_REV set "VREV=--revision %CK_VISION_REV%"
+"%PY%" tools\v41\serve\hf_get.py %CK_VISION_REPO% %VG% %VREV% --local-dir "%M%" || exit /b 1
+"%PY%" tools\v41\hf_verify.py --repo %CK_VISION_REPO% %VREV% --dir "%M%" %VG% || exit /b 1
 "%PY%" tools\v41\ckpt.py stamp "%M%\%VG%" --role vision --id %CK_ID% --from %CK_VISION_REPO% >nul
 :vision_torch
-rem PyTorch: any build does on the CPU; a card needs the CUDA one (a CPU build there is replaced)
-if /i "%VTORCH%"=="cuda" goto voice
-if /i "%VTORCH%"=="cpu" if /i not "%VPLAN%"=="cuda" goto voice
+if /i "%TORCH%"=="ok" goto vision_done
+if /i "%TORCH%"=="fails" goto torch_failed
 set "TORCH_INDEX=https://download.pytorch.org/whl/cpu"
 if /i "%VPLAN%"=="cuda" set "TORCH_INDEX=https://download.pytorch.org/whl/cu130"
 if /i "%VPLAN%"=="cuda" echo Pictures on the second card need PyTorch's CUDA build: a 2.0 GB download, ~2.9 GB in .venv.
 echo Installing PyTorch for pictures from %TORCH_INDEX% ...
-rem not --force-reinstall: that would also replace its dependencies (jinja2 is pinned in requirements.txt)
-"%PY%" -m pip uninstall -y -q torch >nul 2>&1
-"%PY%" -m pip install -q --disable-pip-version-check torch==2.14.1 --index-url %TORCH_INDEX% || exit /b 1
+rem one that is there is replaced only once the new one is downloaded (--force-reinstall; --no-deps: jinja2 is pinned in
+rem requirements.txt).  It was uninstalled first: a download that failed then left pictures without any PyTorch.
+rem --ignore-installed only where pip has no record of the files, so that it cannot remove them
+if /i "%TORCH%"=="record" "%PY%" -m pip install -q --disable-pip-version-check --ignore-installed --no-deps torch==2.14.1 --index-url %TORCH_INDEX% || goto torch_failed
+if /i "%TORCH%"=="broken" "%PY%" -m pip install -q --disable-pip-version-check --force-reinstall --no-deps torch==2.14.1 --index-url %TORCH_INDEX% || goto torch_failed
+"%PY%" -m pip install -q --disable-pip-version-check torch==2.14.1 --index-url %TORCH_INDEX% || goto torch_failed
+rem Enable Pictures.bat says "set up" only when it loads
+if defined PICTURES for /f "usebackq" %%a in (`""%%PY%%" tools\v41\serve\ds41_local.py --torch-state"`) do set "TORCH=%%a"
+if defined PICTURES if /i not "%TORCH%"=="ok" exit /b 1
+:vision_done
+if defined PICTURES exit /b 0
+goto voice
+:torch_failed
+echo PyTorch could not be installed ^(above^): check the internet connection and the free space on this drive.
+echo Enable Pictures.bat tries again; Disable Pictures.bat turns pictures off.  Text works without it.
+exit /b 1
 
 :voice
 rem 6. Voice (off unless voice-choice.txt or DS41_VOICE says cpu or gpu; "Enable Voice.bat" sets it): dictation and
@@ -229,16 +343,51 @@ if defined DS41_VOICE set "VOC=%DS41_VOICE%"
 set "VOCDEV="
 if /i "%VOC%"=="cpu" set "VOCDEV=cpu"
 if /i "%VOC:~0,3%"=="gpu" set "VOCDEV=gpu"
+if not defined VOCDEV if defined VOICE (
+  echo Voice is off: DS41_VOICE=%DS41_VOICE%.  Remove it from Windows' environment, then run this again.
+  exit /b 1
+)
 if not defined VOCDEV goto mainmodel
 set "SP=%M%\speech"
+rem (the same check as first-start.bat's, by a real import; the words are PyTorch's above, ds41_local.py --voice-state)
+set "VRUN=missing"
+for /f "usebackq" %%a in (`""%%PY%%" tools\v41\serve\ds41_local.py --voice-state %VOCDEV%"`) do set "VRUN=%%a"
+if /i "%VRUN%"=="ok" set "VRUN="
+if defined VOICE if /i "%VRUN%"=="fails" exit /b 1
+if not defined VOICE goto voice_get
+set "VMOD="
+if not exist "%SP%\parakeet-tdt-0.6b-v3-int8\encoder.int8.onnx.ok" set "VMOD=1"
+if not exist "%SP%\kokoro-multi-lang-v1_0\model.onnx.ok" set "VMOD=1"
+if not exist "%SP%\silero_vad.onnx.ok" set "VMOD=1"
+if not defined VRUN if not defined VMOD goto voice_agreed
+echo Voice needs, once:
+if defined VMOD echo   the speech models ^(1.1 GB in all, from Hugging Face; those already there are kept^)
+if defined VRUN if "%VOCDEV%"=="cpu" echo   sherpa-onnx, which runs them ^(28 MB^)
+if defined VRUN if "%VOCDEV%"=="gpu" echo   sherpa-onnx's CUDA build and NVIDIA's CUDA 12 libraries ^(~1.8 GB, ~2.3 GB in .venv^)
+choice /c YN /m "Download them now"
+if not errorlevel 1 goto voice_no
+if errorlevel 2 goto voice_no
+:voice_agreed
+if defined VOCNEW (>"%~dp0voice-choice.txt" echo(%VOCNEW%)
+goto voice_get
+:voice_no
+echo Nothing was downloaded or changed.
+exit /b 1
+:voice_get
 if not exist "%SP%" mkdir "%SP%" || exit /b 1
-"%PY%" -c "import importlib.util as u, os, sys; s = u.find_spec('sherpa_onnx'); sys.exit(0 if s and ('%VOCDEV%' == 'cpu' or os.path.exists(os.path.join(list(s.submodule_search_locations)[0], 'lib', 'onnxruntime_providers_cuda.dll'))) else 1)" >nul 2>&1 && goto voice_models
+if not defined VRUN goto voice_models
+if /i "%VRUN%"=="fails" goto voice_models
 echo Installing the speech runtime ^(sherpa-onnx, %VOCDEV%^) ...
 set "VREQ=requirements-voice.txt"
 if "%VOCDEV%"=="gpu" set "VREQ=requirements-voice-gpu.txt"
 rem (the CUDA build carries its own runtime: the CPU build's sherpa-onnx-core is taken out first)
 if "%VOCDEV%"=="gpu" "%PY%" -m pip uninstall -y -q sherpa-onnx-core >nul 2>&1
+if /i "%VRUN%"=="record" "%PY%" -m pip install -q --disable-pip-version-check --ignore-installed --no-deps -r %VREQ% || exit /b 1
+if /i "%VRUN%"=="broken" "%PY%" -m pip install -q --disable-pip-version-check --force-reinstall --no-deps -r %VREQ% || exit /b 1
 "%PY%" -m pip install -q --disable-pip-version-check -r %VREQ% || exit /b 1
+rem Enable Voice.bat says "set up" only when it loads
+if defined VOICE for /f "usebackq" %%a in (`""%%PY%%" tools\v41\serve\ds41_local.py --voice-state %VOCDEV%"`) do set "VRUN=%%a"
+if defined VOICE if /i not "%VRUN%"=="ok" exit /b 1
 :voice_models
 set "ASR=csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 set "TTS=csukuangfj/kokoro-multi-lang-v1_0"
@@ -250,9 +399,11 @@ if exist "%SP%\kokoro-multi-lang-v1_0\model.onnx.ok" goto voice_vad
 "%PY%" tools\v41\serve\hf_get.py %TTS% --revision f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b --local-dir "%SP%\kokoro-multi-lang-v1_0" || exit /b 1
 "%PY%" tools\v41\hf_verify.py --repo %TTS% --revision f7b96bb6bef5c5da4d3aa4f4e0498fbbf62dc78b --dir "%SP%\kokoro-multi-lang-v1_0" voices.bin lexicon-us-en.txt lexicon-zh.txt model.onnx || exit /b 1
 :voice_vad
-if exist "%SP%\silero_vad.onnx.ok" goto mainmodel
+if exist "%SP%\silero_vad.onnx.ok" goto voice_done
 "%PY%" tools\v41\serve\hf_get.py csukuangfj/vad silero_vad.onnx --revision fba88cd2e921609e7675c3aaf51e0b9b295da4bc --local-dir "%SP%" || exit /b 1
 "%PY%" tools\v41\hf_verify.py --repo csukuangfj/vad --revision fba88cd2e921609e7675c3aaf51e0b9b295da4bc --dir "%SP%" silero_vad.onnx || exit /b 1
+:voice_done
+if defined VOICE exit /b 0
 
 :mainmodel
 rem 7. The main model: the ds4 Q2 GGUF of DeepSeek's official 1017 weights (366 GB, checked).  It also carries the

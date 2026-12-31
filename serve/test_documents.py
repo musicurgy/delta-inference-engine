@@ -15,6 +15,8 @@ import io
 import json
 import subprocess
 import sys
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -22,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import documents as D  # noqa: E402
+from serve import limits  # noqa: E402
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages  # noqa: E402
 from serve.responses import ResponsesError, input_messages  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
@@ -273,6 +276,54 @@ class Bombs(Quiet):
         self.assertEqual(r.stdout.split(), ["True", "MemoryError"], r.stderr)
 
 
+class HtmlReader(Quiet):
+    """1.0: HTML and CSV are read in the reader process too, with its limits and with cancel."""
+
+    def test_html_and_csv_are_read_in_the_child(self):
+        for name, data in (("a.html", b"<p>one</p>"), ("a.csv", b"a,b\n1,2\n"), ("a.tsv", b"a\tb\n1\t2\n")):
+            with self.subTest(name), mock.patch.object(D, "_run_child", wraps=D._run_child) as child:
+                doc = D.extract(data, name)
+            self.assertEqual(child.call_count, 1)
+            self.assertEqual((doc.error, doc.text), ("", {"a.html": "one"}.get(name, "| a | b |\n|---|---|\n| 1 | 2 |")))
+
+    def test_a_page_of_unfinished_tags_is_read_at_once(self):
+        # every "<a " was tried as a tag to the end of the text
+        source = "before &amp; <b>bold</b> " + "<a " * 20000
+        t0 = time.perf_counter()
+        self.assertEqual(D.html_text(source), ("before & bold " + "<a " * 20000).strip())
+        self.assertEqual(D.web_page_text(source), ("", ("before & bold " + "<a " * 20000).strip()))
+        self.assertLess(time.perf_counter() - t0, 5)
+
+    def test_the_time_limit(self):
+        with mock.patch.object(D, "CHILD_TIMEOUT_S", 0.0):
+            self.assertIn("longer than", D.extract(b"<p>x</p>", "slow.html").error)
+
+    def test_a_reader_ends_when_nobody_waits_for_it(self):
+        gone = threading.Event()
+        gone.set()
+        doc = D.extract(b"<p>x</p>", "left.html", cancel=gone)
+        self.assertIn("cancelled", doc.error)
+        self.assertEqual(D.extract(b"<p>x</p>", "left.html").text, "x")         # not cached
+        started, real = [], subprocess.Popen
+
+        def popen(*a, **k):                                                      # a child that would take a minute
+            started.append(real([sys.executable, "-I", "-c", "import time; time.sleep(60)"], **k))
+            return started[-1]
+        gone = threading.Event()
+        threading.Timer(0.5, gone.set).start()
+        t0 = time.perf_counter()
+        with mock.patch.object(D.subprocess, "Popen", popen):
+            out = D._run_child("html", b"<p>x</p>", cancel=gone)
+        self.assertIn("cancelled", out["error"])
+        self.assertLess(time.perf_counter() - t0, 20)
+        self.assertIsNotNone(started[0].poll())
+
+    def test_the_client_that_left_ends_its_documents(self):
+        limits.set_client(lambda: True)
+        self.addCleanup(limits.set_client, None)
+        self.assertIn("cancelled", D.extract(b"<p>x</p>", "left.html").error)
+
+
 class ApiParts(Quiet):
     """The three APIs' document parts become text parts in place; a URL or a file id is a note, never fetched."""
     TEXT = b"The secret word is pelican."
@@ -366,6 +417,24 @@ class ExtractEndpoint(Quiet):
         self.httpd = serve(self.svc, port=0)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
+
+    def test_a_client_that_leaves_ends_the_reading(self):
+        started, real = [], subprocess.Popen
+
+        def popen(*a, **k):                                 # a child that would take a minute
+            started.append(real([sys.executable, "-I", "-c", "import time; time.sleep(60)"], **k))
+            return started[-1]
+        body = json.dumps({"name": "a.html", "data": b64(b"<p>x</p>")}).encode()
+        with mock.patch.object(D.subprocess, "Popen", popen):
+            c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=60)
+            c.request("POST", "/v1/extract", body=body, headers={"Content-Type": "application/json"})
+            end = time.monotonic() + 20
+            while not started and time.monotonic() < end:
+                time.sleep(0.05)
+            c.close()
+            while started[0].poll() is None and time.monotonic() < end:
+                time.sleep(0.05)
+        self.assertIsNotNone(started[0].poll())
 
     def post(self, body, ctype="application/json"):
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=60)

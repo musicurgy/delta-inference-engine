@@ -27,6 +27,8 @@
 //    joint distribution of the emitted tokens by simulation, and that the naive form (a fresh coin at the cut) fails.
 #pragma once
 
+#include "ds41_hostscan.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -56,7 +58,7 @@ struct SlotFeat { double q1 = 0.0, margin = 0.0, H = 0.0; };
 // the drafter's distribution at one slot from its CDF row: top-1, top-1 minus top-2, entropy (nats).  The entropy
 // skips q <= 1e-6 (one log per token over 129K tokens x 5 slots would cost milliseconds; the skipped tail carries
 // ~no mass at the drafter's sharpened temperature).  One pass over the row: ~0.1 ms a slot on the host.
-inline SlotFeat slot_features(const float * cdf, int64_t V) {
+inline SlotFeat slot_features_plain(const float * cdf, int64_t V) {
     SlotFeat f;
     double q1 = -1.0, q2 = -1.0, prv = 0.0, H = 0.0;
     for (int64_t x = 0; x < V; ++x) {
@@ -70,6 +72,65 @@ inline SlotFeat slot_features(const float * cdf, int64_t V) {
     f.margin = q1 - std::max(0.0, q2);
     f.H = H;
     return f;
+}
+
+#if defined(DS41_HOSTSCAN_X86)
+// The same three numbers, bit for bit, on an AVX2 CPU (STRATA_HOST_SIMD).  Only steps above 1e-6 enter the entropy, and
+// with two or more of them the top-2 are among them too: AVX2 finds those entries, and the plain loop's arithmetic runs
+// over them alone, in the same order.  One such entry (a drafter that is sure): top-2 is the largest of the other steps,
+// taken in double.  None: the plain loop.
+inline SlotFeat slot_features_avx2(const float * cdf, int64_t V) {
+    if (V < 32) return slot_features_plain(cdf, V);
+    auto step = [&](int64_t x) {   // the plain loop's q
+        const double c = x == V - 1 ? 1.0 : std::min(1.0, (double) cdf[x]);
+        const double p = x == 0 ? 0.0 : std::min(1.0, (double) cdf[x - 1]);
+        return std::max(0.0, c - p);
+    };
+    double q1 = -1.0, q2 = -1.0, H = 0.0;
+    int64_t n = 0, at = -1;
+    auto take = [&](int64_t x) {
+        const double q = step(x);
+        if (!(q > 1e-6)) return;
+        H -= q * std::log(q);
+        if (q > q1) { q2 = q1; q1 = q; } else if (q > q2) q2 = q;
+        ++n;
+        at = x;
+    };
+    take(0);
+    int64_t x = 1;
+    int32_t hit[2048];
+    while (x + 8 <= V - 1) {   // (the last entry, which takes the rest up to 1, is never in a block)
+        const int64_t n8 = std::min<int64_t>(2048, (V - 1 - x) & ~(int64_t) 7);
+        const int nh = ds41_hostscan::cdf_steps_avx2(cdf, x, n8, hit);
+        for (int i = 0; i < nh; ++i) take(hit[i]);
+        x += n8;
+    }
+    for (; x < V; ++x) take(x);
+    if (n == 0) return slot_features_plain(cdf, V);
+    if (n == 1) {
+        auto range = [&](int64_t lo, int64_t hi) {   // [lo, hi) within [1, V - 1)
+            const int64_t n8 = std::max<int64_t>(0, hi - lo) & ~(int64_t) 7;
+            if (n8 > 0) q2 = std::max(q2, ds41_hostscan::cdf_max_step_avx2(cdf, lo, n8));
+            for (int64_t y = lo + n8; y < hi; ++y) q2 = std::max(q2, step(y));
+        };
+        if (at != 0) q2 = std::max(q2, step(0));
+        range(1, std::min(at, V - 1));
+        range(at + 1, V - 1);
+        if (at != V - 1) q2 = std::max(q2, step(V - 1));
+    }
+    SlotFeat f;
+    f.q1 = q1;
+    f.margin = q1 - std::max(0.0, q2);
+    f.H = H;
+    return f;
+}
+#endif
+
+inline SlotFeat slot_features(const float * cdf, int64_t V) {
+#if defined(DS41_HOSTSCAN_X86)
+    if (ds41_hostscan::on()) return slot_features_avx2(cdf, V);
+#endif
+    return slot_features_plain(cdf, V);
 }
 
 // the logistic predictor; constants fitted on a 0.95 drafter trace (all rows), raw units.

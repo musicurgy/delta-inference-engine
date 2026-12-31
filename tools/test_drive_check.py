@@ -2,6 +2,7 @@
 """Tests for tools/v41/serve/drive_check.py (the drive and fit check before the first download): no PowerShell, no
 network.  Run: python -m unittest tools.test_drive_check"""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,6 +48,21 @@ class DriveCheckTest(unittest.TestCase):
         small = drive("G", "NVMe", "SSD", 300)                  # room for the smallest model only
         self.assertIs(D.recommend([full, small], "C"), small)
 
+    def test_recommend_nvme_over_hard_disk(self):
+        hdd = drive("H", "SATA", "HDD", 900)
+        nvme = drive("D", "NVMe", "SSD", 330)                   # room for UD-IQ2_XXS and the drafter: enough
+        self.assertIs(D.recommend([nvme, hdd], "C", 325), nvme)
+        self.assertIs(D.recommend([drive("D", "NVMe", "SSD", 200), hdd], "C", 325), hdd)
+
+    def test_room_asked_for(self):
+        for ck, want in ((None, "325"), ("1214", "325"), ("1017", "385")):
+            env = {k: v for k, v in os.environ.items() if k != "DS41_CHECKPOINT"}
+            if ck:
+                env["DS41_CHECKPOINT"] = ck
+            r = subprocess.run([sys.executable, "-c", "import drive_check as D; print(D.NEED_DEFAULT_GB)"], env=env,
+                               cwd=os.path.dirname(D.__file__), capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), want, (ck, r.stderr))
+
     def test_choose(self):
         c, d = drive("C", "NVMe", "SSD", 50), drive("D", "NVMe", "SSD", 900)
         said = []
@@ -74,6 +90,8 @@ class DriveCheckTest(unittest.TestCase):
             self.assertEqual(len(new.splitlines()), len(src.splitlines()))
             self.assertTrue(D.write_models_folder("F:/Other", bat))        # a second change replaces the first
             self.assertIn(b'"DS41_MODELS=F:/Other"', Path(bat).read_bytes())
+            self.assertTrue(D.write_models_folder("F:/100% new", bat))     # a .bat file needs %% for a %
+            self.assertIn(b'"DS41_MODELS=F:/100%% new"', Path(bat).read_bytes())
             Path(bat).write_bytes(b"@echo off\r\nset DS41_MODELS=X:/y\r\n")
             self.assertFalse(D.write_models_folder("E:/z", bat))           # an edited file is left alone
 
@@ -98,7 +116,7 @@ class DriveCheckTest(unittest.TestCase):
         text = "\n".join(out)
         self.assertIn("NVMe SSD", text)
         self.assertIn("about 50 MB/s", text)
-        self.assertIn("the default model (375 GB) about 2 h 5 min", text)
+        self.assertIn("Unsloth UD-IQ2_XXS (309 GB) about 1 h 43 min", text)
 
 
 if __name__ == "__main__":

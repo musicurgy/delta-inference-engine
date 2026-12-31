@@ -8,7 +8,8 @@ failed() around an engine start, and done() remembers how long the start took (t
 GET /health gains two keys (no API key needed: no prompt text, only the state):
   "model_state": "loaded" | "loading" | "paused" (unloaded: the next request or /load loads it) | "failed"
   "load": {"step": key, "text": words, "index": n, "steps": N, "elapsed_s": s, "last_s": s, "eta_s": s,
-           "error": text (failed only)}
+           "error": text (failed only), "retry": true (failed, and POST /load tries again),
+           "stopped": true (the engine started and ended by itself; failed: too often, it is not started again)}
 """
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ STEPS = [
 _KEYS = [k for k, _ in STEPS]
 
 _lock = threading.Lock()
-_state = {"active": False, "t0": None, "step": None, "detail": None, "error": None, "last_s": None, "reason": None}
+_state = {"active": False, "t0": None, "step": None, "detail": None, "error": None, "last_s": None, "reason": None,
+          "retry": False, "stopped": False}
 last_start_path: str | None = None          # set by main() from the run config: <config>.last-start.json
 # R-6: the run config's "load_key", else its "model_key" (ds41_local.py: the loaded files' sampled hash - main model,
 # drafter, EXL3 experts - + the checkpoint fingerprint).  A
@@ -86,9 +88,11 @@ def done() -> None:
             pass
 
 
-def failed(error: str) -> None:
+def failed(error: str, retry: bool = False, stopped: bool = False) -> None:
+    """`retry`: the server goes on and POST /load tries again (the page shows a "Try again" button).  `stopped`: the
+    engine kept dying (the restart guard), not only this start"""
     with _lock:
-        _state.update(active=False, error=str(error)[:2000])
+        _state.update(active=False, error=str(error)[:2000], retry=retry, stopped=stopped)
 
 
 def clear_error() -> None:
@@ -118,7 +122,7 @@ def health(svc) -> dict:
                          "elapsed_s": round(elapsed, 1), "last_s": last,
                          "eta_s": round(max(0.0, last - elapsed), 1) if last else None}}
     if st["error"]:
-        return {"model_state": "failed", "load": {"error": st["error"]}}
+        return {"model_state": "failed", "load": {"error": st["error"], **{k: True for k in ("retry", "stopped") if st[k]}}}
     load = {"last_s": _read_last()}
     if st["reason"]:
         load["reason"] = st["reason"]

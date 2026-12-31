@@ -82,8 +82,27 @@ class ContextOverflow(unittest.TestCase):
                         if path == "/v1/responses":
                             self.assertEqual(error["code"], "context_length_exceeded")
                             self.assertEqual(error["param"], "input")
+                        elif path == "/v1/chat/completions":
+                            self.assertEqual(set(error), {"type", "code", "message"})
+                            self.assertEqual(error["code"], "context_length_exceeded")
                         else:
                             self.assertEqual(set(error), {"type", "message"})
+
+    def test_the_code_is_only_on_the_context_error(self):
+        too_long = "x" * (CTX + 1)                      # text completions: the prompt as it is, a token a byte
+        for path, body, code in (
+                ("/v1/completions", {"prompt": too_long, "max_tokens": 1}, "context_length_exceeded"),
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": "many"}, None)):
+            with self.subTest(path=path):
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    status, answer = r.status, json.loads(r.read())
+                finally:
+                    c.close()
+                self.assertEqual(status, 400, answer)
+                self.assertEqual(answer["error"].get("code"), code, answer)
 
     def test_messages_lead_with_anthropic_s_wording_so_claude_code_compacts(self):
         # Claude Code decides from the words: "prompt is too long" compacts, "input length and `max_tokens` exceed

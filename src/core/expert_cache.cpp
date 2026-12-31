@@ -268,11 +268,23 @@ CUmemAllocationProp device_prop(int dev) {
     return prop;
 }
 
-// one segment: a physical allocation mapped at `va`, readable and writable by this device
-bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned long long& handle) {
+// STRATA_CACHE_PARK: the physical segments a closed cache left behind ([0, handles) of its address range, in order)
+struct Parked {
+    int dev = -1;
+    int64_t seg = 0;
+    std::vector<unsigned long long> h;
+    std::vector<int64_t> size;
+    std::vector<int64_t> off;   // [n_layers * n_expert] -> the offset of the expert's slot (-1: not resident)
+};
+Parked g_parked;
+
+// one segment: a physical allocation (`have`: a parked one, else a new one) mapped at `va`, readable and writable by
+// this device.  A failure releases it.
+bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned long long& handle,
+                 unsigned long long have = 0) {
     const CUmemAllocationProp prop = device_prop(dev);
-    CUmemGenericAllocationHandle h = 0;
-    if (v.create(&h, bytes, &prop, 0) != CUDA_SUCCESS) return false;
+    CUmemGenericAllocationHandle h = (CUmemGenericAllocationHandle) have;
+    if (h == 0 && v.create(&h, bytes, &prop, 0) != CUDA_SUCCESS) return false;
     if (v.map(va, bytes, 0, h, 0) != CUDA_SUCCESS) {
         v.release(h);
         return false;
@@ -328,9 +340,17 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         segs_.push_back(0);
         seg_size_.push_back((int64_t) std::min<uint64_t>((uint64_t) seg_, total - at));
     }
+    // parked segments of this shape go back to the place they had; whatever does not fit is released before new ones are made
+    Parked old;
+    std::swap(old, g_parked);
+    size_t take = 0;
+    if (old.dev == dev && old.seg == seg_)
+        while (take < old.h.size() && take < segs_.size() && old.size[take] == seg_size_[take]) ++take;
+    for (size_t i = take; i < old.h.size(); ++i) v.release((CUmemGenericAllocationHandle) old.h[i]);
     for (size_t i = 0; i < segs_.size(); ++i) {
         if (!map_segment(v, dev, va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i],
-                         segs_[i])) {
+                         segs_[i], i < take ? old.h[i] : 0)) {
+            for (size_t j = i + 1; j < take; ++j) v.release((CUmemGenericAllocationHandle) old.h[j]);
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
@@ -341,8 +361,60 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         }
         mapped_segs_ = (int64_t) i + 1;
     }
+    for (size_t i = 0; i < take; ++i) kept_bytes_ += old.size[i];
+    if (take > 0) kept_off_ = std::move(old.off);
     return true;
 #endif
+}
+
+void ExpertCache::close_parked() {
+#if !defined(STRATA_EC_NO_VMM)
+    int dev = -1;
+    if (!segs_.empty() && cudaGetDevice(&dev) == cudaSuccess) {
+        trim_parked(INT64_MAX);   // (none is left when a cache is open)
+        g_parked.dev = dev;
+        g_parked.seg = seg_;
+        g_parked.off.assign(residency_.size(), -1);
+        for (size_t i = 0; i < residency_.size(); ++i)
+            if (residency_[i] != kNotResident && residency_[i] < live_slots_)
+                g_parked.off[i] = off_.empty() ? (int64_t) residency_[i] * blob_ : (int64_t) off_[(size_t) residency_[i]];
+        parking_ = true;
+    }
+#endif
+    close();
+    parking_ = false;
+}
+
+int64_t ExpertCache::parked_bytes() {
+    int64_t b = 0;
+#if !defined(STRATA_EC_NO_VMM)
+    for (const int64_t s : g_parked.size) b += s;
+#endif
+    return b;
+}
+
+int64_t ExpertCache::trim_parked(int64_t bytes) {
+    int64_t out = 0;
+#if !defined(STRATA_EC_NO_VMM)
+    while (out < bytes && !g_parked.h.empty()) {
+        vmm().release((CUmemGenericAllocationHandle) g_parked.h.back());
+        out += g_parked.size.back();
+        g_parked.h.pop_back();
+        g_parked.size.pop_back();
+    }
+    if (g_parked.h.empty()) g_parked = Parked();
+#else
+    (void) bytes;
+#endif
+    return out;
+}
+
+bool ExpertCache::slot_kept(int32_t slot, int64_t layer, int64_t expert, int64_t bytes) const {
+    if (kept_bytes_ <= 0 || slot < 0 || slot >= live_slots_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+        return false;
+    const size_t at = (size_t) (layer * n_expert_ + expert);
+    const int64_t o = off_.empty() ? (int64_t) slot * blob_ : (int64_t) off_[(size_t) slot];
+    return at < kept_off_.size() && kept_off_[at] == o && o + (bytes > 0 ? bytes : blob_) <= kept_bytes_;
 }
 
 void ExpertCache::release_segmented() {
@@ -352,14 +424,21 @@ void ExpertCache::release_segmented() {
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) {
-            v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
-            v.release((CUmemGenericAllocationHandle) segs_[i]);
+            const CUresult u = v.unmap(va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_), (size_t) seg_size_[i]);
+            if (parking_ && u == CUDA_SUCCESS && g_parked.h.size() == i) {   // only an unbroken run from the start
+                g_parked.h.push_back(segs_[i]);
+                g_parked.size.push_back(seg_size_[i]);
+            } else {
+                v.release((CUmemGenericAllocationHandle) segs_[i]);
+            }
         }
     if (base_ != nullptr && reserved_ > 0) v.address_free(va, (size_t) reserved_);
 #endif
     segs_.clear();
     seg_size_.clear();
     mapped_segs_ = 0;
+    kept_bytes_ = 0;
+    kept_off_.clear();
     reserved_ = 0;
     base_ = nullptr;
 }
@@ -492,6 +571,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        if (seg_req_ > 0) free_b += (size_t) parked_bytes();   // STRATA_CACHE_PARK: this open takes or releases them
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -529,7 +609,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
+    // (STRATA_CACHE_PARK: the parked part keeps its bytes; the caller copies every slot slot_kept() does not vouch for)
+    const uint64_t zero_from = std::min<uint64_t>((uint64_t) kept_bytes_, want);
+    if (zero_from < want && cudaMemset(base_ + zero_from, 0, (size_t) (want - zero_from)) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;

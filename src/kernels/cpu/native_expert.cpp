@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <cstring>
@@ -157,6 +158,39 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act)->from_float(h, dst, f.n_ff);
+}
+
+// STRATA_IQ_DOWN_MT=1 (default off): from two tokens on, the i-quant down rows (IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S, IQ1_S)
+// and the IQ1_S gate/up rows decode each weight block once for the whole group (iq256_exact_rows) instead of once per
+// token in ggml-cpu's vec_dot.  The same bits as ggml's, so no output changes and no #152 rule is needed.  AVX-512
+// CPUs keep their path.
+namespace {
+bool iq_down_mt() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_IQ_DOWN_MT");
+        const bool want = e != nullptr && e[0] == '1';
+#if defined(STRATA_ISA_FLOOR_AVX) || defined(STRATA_ISA_FLOOR_NONE)
+        const bool ok = false;   // an older-CPU build's ggml-cpu runs its scalar dots: other bits than these rows
+#else
+        const bool ok = want && cpu_avx2_ok() && !cpu_avx512_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+#endif
+        if (want)
+            std::fprintf(stderr, "STRATA_IQ_DOWN_MT: %s\n", ok ? "i-quant down rows and IQ1_S gate/up decode once per token group (ggml's bits)"
+                                                             : "not used here (needs AVX2 without AVX-512, not an older-CPU build, and no STRATA_NO_IQ256)");
+        return ok;
+    }();
+    return on;
+}
+}  // namespace
+
+// STRATA_IQ_FAST=1 (iq_fast_on, default off): one-token gate/up and down rows on iq256_exact_rows instead of ggml-cpu's dot
+// where that is faster.  In a decode pass most CPU experts serve one token, and those rows were always ggml's.  ggml's
+// bits, so no output changes and each core may choose for itself.  Against ggml's dot, one core, one token (13600K, random weights):
+// P-core IQ2_S 1.42x, IQ3_XXS 1.25x, IQ1_S 1.2x, IQ2_XXS 1.2x, IQ2_XS 1.2x; E-core IQ2_S 1.24x, the others 0.76-0.97x,
+// so an E-core keeps ggml's for them.  A CPU without a known performance core takes IQ2_S only.
+static bool iq_one(int type) {
+    if (!iq_fast_on()) return false;
+    return type == 22 || (type >= 16 && type <= 19 && cpu_perf_core_here());
 }
 
 int native_gu_mt_min(int gu_type) {
@@ -306,6 +340,41 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
+    if (f.gu_type == 19 && nt >= 2 && !mixed && !f.tail_off && r1 > r0 && iq_down_mt()) {   // IQ1_S: STRATA_IQ_DOWN_MT
+        float g[MAXT], u[MAXT];
+        float* gp[MAXT];
+        float* upp[MAXT];
+        for (int t = 0; t < nt; ++t) { gp[t] = g + t; upp[t] = u + t; }
+        const float lim = f.swiglu_limit;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* gr = blob + (size_t) r * f.gu_row;
+            iq256_exact_rows(19, gr, f.gu_row, n, act, nt, gp, 0, 1);
+            iq256_exact_rows(19, gr + f.up_off, f.gu_row, n, act, nt, upp, 0, 1);
+            for (int t = 0; t < nt; ++t) {
+                const float gc = std::min(g[t], lim), uc = std::min(std::max(u[t], -lim), lim);
+                ff[t][r] = (gc / (1.f + std::exp(-gc))) * uc;
+            }
+        }
+        return;
+    }
+    if (nt == 1 && !mixed && !f.tail_off && iq_one(f.gu_type)) {   // STRATA_IQ_FAST
+        constexpr int B = 64;
+        float g[B], u[B];
+        float* gp = g;
+        float* upp = u;
+        const float lim = f.swiglu_limit;
+        for (int b = r0; b < r1; b += B) {
+            const int k = std::min(B, r1 - b);
+            const uint8_t* gr = blob + (size_t) b * f.gu_row;
+            iq256_exact_rows(f.gu_type, gr, f.gu_row, n, act, 1, &gp, 0, k);
+            iq256_exact_rows(f.gu_type, gr + f.up_off, f.gu_row, n, act, 1, &upp, 0, k);
+            for (int i = 0; i < k; ++i) {
+                const float gc = std::min(g[i], lim), uc = std::min(std::max(u[i], -lim), lim);
+                ff[0][b + i] = (gc / (1.f + std::exp(-gc))) * uc;
+            }
+        }
+        return;
+    }
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     const ggml_vec_dot_t udot = mixed ? traits(f.up_type)->vec_dot : dot;
     const size_t urow = mixed ? f.up_row : f.gu_row;
@@ -377,6 +446,14 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+    if (nt == 1 && !f.tail_off && iq_one(f.d_type)) {   // STRATA_IQ_FAST
+        iq256_exact_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, 1, out, r0, r1);
+        return;
+    }
+    if (nt >= 2 && !f.tail_off && iq_down_mt() && iq256_exact_supported(f.d_type)) {
+        iq256_exact_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;

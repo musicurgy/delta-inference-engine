@@ -30,6 +30,22 @@ class PublicImageUrls(unittest.TestCase):
             with self.assertRaises(ValueError, msg=ip):
                 server.public_url("http://pics.example/x.png", resolve=resolver(ip))
 
+    def test_ipv6_forms_of_an_ipv4_address_are_judged_by_it(self):
+        for ip in ("10.0.0.5", "127.0.0.1", "169.254.169.254", "192.168.1.1"):
+            tail = ip.split(".")
+            six = "2002:%02x%02x:%02x%02x::1" % tuple(map(int, tail))
+            for form in (f"64:ff9b::{ip}", f"::{ip}", f"::ffff:{ip}", six):
+                with self.subTest(form):
+                    with self.assertRaises(ValueError):
+                        server.public_url("http://pics.example/x.png", resolve=resolver(form))
+                    with self.assertRaises(ValueError):
+                        server.public_peer(form)
+        for form in ("64:ff9b::93.184.216.34", "::ffff:93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"):
+            server.public_peer(form)                            # a NAT64 network reaches the public IPv4 web this way
+        with self.assertRaises(ValueError) as e:
+            server.public_peer("::1")
+        self.assertIn("(::1)", str(e.exception))
+
     def test_any_inward_address_refuses(self):
         with self.assertRaises(ValueError):
             server.public_url("https://pics.example/x.png", resolve=resolver("93.184.216.34", "10.0.0.1"))

@@ -45,11 +45,14 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
+#include "ds41_late.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <limits>
@@ -57,6 +60,8 @@
 #include <utility>
 #include <mutex>
 #include <vector>
+
+namespace ds41_second { class Copies; }   // ds41_second_drive.hpp
 
 namespace strata::v41 {
 
@@ -289,7 +294,10 @@ private:
     void spans(int64_t l, int64_t e, Span s[3]) const;
     /// One 4096-aligned `pread` of [off, off+n) through the O_DIRECT twin fd, sliced out of `scratch`.  False when
     /// there is no twin fd or the bounce is too small (the caller then falls back to the buffered `read`).
-    bool read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd = -1) const;
+    /// `item`: the read's place in its row for STRATA_SECOND_DRIVE (kPlace: by its offset).
+    static constexpr uint64_t kPlace = ~0ull;
+    bool read_direct(uint64_t off, size_t n, uint8_t* dst, uint8_t* scratch, size_t scratch_bytes, int fd = -1, uint64_t item = kPlace) const;
+    std::unique_ptr<ds41_second::Copies> second_;   ///< STRATA_SECOND_DRIVE: copies of the shards on another drive (null = none)
     bool open_mirror(const char* path, std::string& err);
     int mfd_ = -1;                        ///< the mirror (O_DIRECT), -1 = none
     std::vector<uint64_t> moff_;          ///< per (layer, expert): the blob's offset in the mirror, ~0 = not mirrored
@@ -469,7 +477,9 @@ struct Ds41MoeStats {
     int64_t prefetch_dummy = 0;     ///< guesses outside the arena (the DMA happens; the bytes are zeros)
     int64_t advised = 0;            ///< file-tier experts hinted for readahead (advise_file)
     int64_t spec_issued = 0;        ///< speculative file-tier reads started (spec_read)
+    int64_t spec_reused = 0;        ///< STRATA_D3_SPEC_LEARN: guesses served by a blob an earlier guess left (no read)
     int64_t spec_hits = 0;          ///< file-tier misses served from a speculative read
+    int64_t spec_dropped = 0;       ///< STRATA_D3_SPEC_YIELD: of spec_issued, given up unread or half read
     int64_t cpu = 0;                ///< computed by the CPU pool
     int64_t pcie = 0;               ///< misses DMA'd to the GPU and computed there
     int64_t file_tier = 0;          ///< reads served by the blob source instead of the arena
@@ -497,6 +507,7 @@ struct Ds41DmaTrace {
     int64_t file = 0;                ///< file-tier misses read and DMA'd (FILEG)
     int64_t cpu = 0;                 ///< misses the CPU pool computed
     int64_t pf_issued = 0;           ///< prefetch DMAs started (prefetch_multi + prefetch_next)
+    int64_t pf_ahead = 0;            ///< ... of them prefetch_next's (STRATA_PF_AHEAD, STRATA_D3_PF_EARLY)
     int64_t pf_used = 0;             ///< ... whose expert the call then routed (served from the prefetch slot)
     double demand_bytes = 0;         ///< H2D bytes of the demand copies (PCIE + FILEG; LRU straight-to-slot included)
     double pf_bytes = 0;             ///< H2D bytes of the prefetch copies
@@ -600,6 +611,18 @@ public:
     /// copies (so it never delays them): the first `max_slots` candidates go into a second staging that becomes `layer`'s
     /// when it begins (prefetch_multi / run_multi_to_dev); prefetch_multi(layer) then appends to it.  A hint only.
     void prefetch_next(int64_t layer, const int32_t* ids, int n, int max_slots);
+    /// STRATA_PF_AHEAD: `fn` (which calls prefetch_next) runs once inside the next run_multi_to_dev, after that layer's own
+    /// copies and kernels are launched and before the processor's part, if `ev` (a cudaEvent_t) is done by then.  Forgotten
+    /// when that call returns: the caller checks whether it ran.
+    void set_ahead(void* ev, std::function<void()> fn);
+    /// STRATA_PF_EARLY=1: the next layer's guess, made where it costs this layer nothing: inside the next run_multi_to_dev,
+    /// only if experts are missing and while the layer still waits for them, `launch` queues the prediction (returning its
+    /// cudaEvent_t, null = none) after all of that layer's own copies and kernels, and `send` (which calls prefetch_next)
+    /// follows once that event is done.  The host never waits longer than the layer itself does; a prediction that is not
+    /// home by then is dropped.  Forgotten when that call returns.
+    bool early_on() const;               ///< the switch is on and has what it needs
+    int  early_for(int64_t layer) const; ///< copies already sent ahead for this layer
+    void set_early(std::function<void*()> launch, std::function<void()> send);
     /// STRATA_IDLE_PREFETCH=1 (ds41_moe.cpp struct IdlePf): chunked prefetch, issued by a feeder thread
     /// only while no demand copy is pending.  idle_pf_on: it opened (VRAM banks, feeder).  idle_pf_ahead: the
     /// look-ahead its plans target (STRATA_IDLE_PF_AHEAD, 0 when off).  idle_pass(true / false) arms it for one verify
@@ -620,7 +643,9 @@ public:
     void advise_file(int64_t layer, const int32_t* ids, int n);
     /// Decode speculative reads: start O_DIRECT reads of `ids` (a later layer's predicted experts) that are neither
     /// VRAM-resident nor in the arena into a pinned stash; that layer's run takes them from there.  A hint only.
-    void spec_read(int64_t layer, const int32_t* ids, int n, bool d3 = false);
+    /// keep: a blob still in the stash from an earlier pass is used again (STRATA_D3_SPEC_LEARN).  pass_start: no layer of this
+    /// pass has run yet, and every layer's call is this tier's
+    void spec_read(int64_t layer, const int32_t* ids, int n, bool d3 = false, bool keep = false, bool pass_start = false);
 
     /// out[i] = sum_k w6[k] * expert_{ids6[k]}(x)[i], with `x` on the host.  Synchronous.
     bool run(int64_t layer, const int32_t* ids6, const float* w6, const float* x, float* out);
@@ -642,6 +667,8 @@ public:
     const Ds41MoeStats& stats() const;
     /// STRATA_DMA_TRACE: the counters since the last take (then zeroed).  False when the trace is off.
     bool dma_trace_take(Ds41DmaTrace& out);
+    /// STRATA_SPLIT_LIVE: one line on stderr since the last call (speeds, share per layer); nothing when it is off.
+    void split_report();
     /// STRATA_DMA_TRACE: a timing cudaEvent_t (as void*) for the caller to record on the dense stream right after the
     /// layer's attention + router graph; the next gpu_run_n_ex pairs it with its first submission (router_gap_ms).
     /// Null when the trace is off or there is no GPU tier.
@@ -671,18 +698,47 @@ public:
     bool resident(int64_t layer, int64_t expert) const;
     /// Whether `expert` of `layer` is in the host arena (false in CPU-only mode and for the file tier).
     bool in_arena(int64_t layer, int64_t expert) const;
+    /// Both for a whole layer without a call per expert (the per-pass route bias): `vram[e] >= 0` is resident(layer, e),
+    /// `arena[e] >= 0` is in_arena(layer, e); null = false for every expert.  Valid until the tier is next touched.
+    void residency_rows(int64_t layer, const int32_t*& vram, const int32_t*& arena) const;
     /// STRATA_EXPERTS_DROP_MISS: whether the next run / run_to_dev / run_multi / run_multi_to_dev call of `layer` would
     /// serve `expert` from VRAM - its VRAM cache slot, this layer's prefetch staging (prefetch / prefetch_multi), or the
     /// early staging prefetch_next sent ahead for this layer (`multi`: run_multi / run_multi_to_dev take it over first;
     /// run / run_to_dev do not) - the same lookup the call classifies its experts with (slot_of, then pf_e).  False in
     /// CPU-only mode.
     bool vram_hit_now(int64_t layer, int64_t expert, bool multi = true) const;
+    /// The expert has a place in the VRAM cache (copies guessed for this pass do not count).
+    bool vram_held(int64_t layer, int64_t expert) const;
+    /// prefetch_multi could copy the expert now: no place in the VRAM cache, and in RAM where the card can fetch it.
+    bool can_guess(int64_t layer, int64_t expert) const;
+    /// STRATA_LATE (ds41_late.hpp): experts of a layer's call that the caller left out of it, worked out one layer late.
+    /// late_hold, before the layer's own call: that call may read experts from the drive, and must not take these ones' RAM.
+    /// late_begin, after the layer's own call: the processor starts on them (every one in RAM) and the call returns.  late_add,
+    /// after the NEXT layer's call and before the dense half's finish: waits for them and adds them to that layer's `hap` on the
+    /// card (post / comb: Ds41Dense::late_state's, all written behind ready_ev); take_sum_event() then covers it.  late_drop: a
+    /// pass begins or ended early, whatever is out is waited for and forgotten.  Single-card tiers only.
+    struct LateEntry { int row; int32_t expert; float w; };
+    void late_hold(int64_t layer, const LateEntry* it, int n);
+    bool late_begin(int64_t layer, int nt, const LateEntry* it, int n, const float* x);
+    bool late_pending() const;
+    bool late_add(int64_t layer, int nt, void* ready_ev, const float* post, const float* comb, float* hap, int hc);
+    void late_drop();
+    ds41_late::Stats late_stats() const;
+    /// STRATA_SCORE_ARMS: while on, no expert takes a place in the VRAM cache, nor in RAM one that --score-cases' steps read from the drive, so that settings can be compared on the same experts.
+    void hold_cache(bool on);
     /// `nt` (1..4) tokens of one layer at once - draft verification: `ids`/`w` are nt*top_k (token-major), `x` and
     /// `out` nt*n_embd.  Each distinct expert is read/fetched once and applied to every token that routed to it.
     bool run_multi(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, float* out);
     /// run_multi writing the nt * n_embd sums to device memory `out_dev` instead of the host (D3: the verify pass's
     /// per-token routed rows, one call per layer).  nt*top_k token-major ids/w, x nt*n_embd.  GPU tier only.
     bool run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, void* out_dev);
+    /// STRATA_XQ_EARLY=1 (default off): called while the host still waits for `layer`'s routing: the q8_1 rows of its nt
+    /// activations are made from `x_dev`, the dense half's own copy on the card, behind `ready_ev` (a cudaEvent_t recorded
+    /// after the graph that writes them).  The next run_multi_to_dev of this layer and nt then neither uploads x nor
+    /// quantizes it: the same bytes (its host x is the readback of x_dev).  x_dev must stay unchanged until that call.
+    static bool xq_early_on();
+    void xq_early(int64_t layer, int nt, const float* x_dev, void* ready_ev);
+    void xq_drop();   ///< forget it: a pass that ended between xq_early and its tier call
     /// The kernel replay bench.  STRATA_TIER_RECORD=<file> [STRATA_TIER_RECORD_MAX=N calls, default 2000]
     /// makes run_multi_to_dev append each call's {layer, nt, ids, w, x, out} (out read back after the call: the
     /// recording run is slower, its text unchanged).  `tier_replay` runs such a file through this tier `reps` times:
@@ -716,6 +772,11 @@ public:
     /// `x_host` (may be null) is read only by the STRATA_CHUNK_CPU pool; null keeps the pool out of the call.
     bool run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const float* w, const float* x_host,
                         const float* x_dev, void* out_dev);
+    /// Before a request: the RAM buffer the drive's experts are read into for the card exists (made here the first time), or
+    /// a smaller one.  False: not even one expert fits (err: for the user).  True at once when every expert is in RAM.
+    bool file_stage_ready(std::string& err);
+    /// Why the last run_chunk* returned false when the card had no room for its buffers (empty = another reason).
+    std::string chunk_error() const;
     /// run_chunk_xdev can run: an initialized GPU tier (not --cpu-only).
     bool chunk_xdev_ok() const;
     /// Every format class of the model runs its prompt calls on MMQ (so a wide call with no VRAM-resident expert
@@ -732,11 +793,16 @@ public:
     size_t chunk_wide_bytes(int n) const;
     size_t chunk_mmq_bytes(int n) const;
     size_t chunk_stage_bytes() const;
+    /// STRATA_RAM_LEDGER: the tier's host memory in GiB, as text (the arena and the prompt path's buffers that exist now)
+    std::string host_ram_parts() const;
     ///   chunk_keep_bytes(n)  the free VRAM a wide call of n tokens must leave for the buffers it allocates only when
     ///                        there is room (STRATA_PROMPT_SWEEP_PRESTAGE): the PTQ1_0 transcode copies (STRATA_MMQ_TC_GIB
     ///                        over a 2 GiB keep) and the layer prestage region (STRATA_PRESTAGE_GIB over
     ///                        STRATA_PRESTAGE_KEEP_GIB); 0 when neither applies.
     size_t chunk_keep_bytes(int n) const;
+    ///   chunk_cpu_bytes(n)   STRATA_CHUNK_CPU's row buffers on the card at their largest in a prompt read in batches of up
+    ///                        to n tokens (a call the pool takes has at most STRATA_CHUNK_CPU_MAXN); 0 with the pool off.
+    size_t chunk_cpu_bytes(int n) const;
     /// Try to cudaMalloc every size in `sizes` (in order, each its own allocation) on the tier's card and free them
     /// all again: whether a batch whose buffers have these sizes would fit right now.  false names the first that
     /// did not in `err`.  No-op true without a GPU tier.
@@ -748,7 +814,8 @@ public:
     /// (`ids` n * k, e.g. Ds41Dense::guess_route on the previous layer's input).  Its most-picked FILE-TIER experts start
     /// reading into a pinned slab now, so they read while the current layer computes; run_chunk(layer) then DMAs the
     /// routed ones from the slab, drops the unread guesses it does not route and reads the misses as before.  A no-op
-    /// when the switch is off, below STRATA_BM_PREFILL_READAHEAD_MIN rows, or in a CPU tier.
+    /// when the switch is off, below STRATA_BM_PREFILL_READAHEAD_MIN rows (STRATA_PREFILL_READAHEAD_NARROW lowers that),
+    /// or in a CPU tier.
     void prefill_readahead(int64_t layer, const int32_t* ids, int n, int k);
     /// Whether prefill_readahead is switched on (STRATA_BM_PREFILL_READAHEAD) and the minimum rows it acts on.
     static bool prefill_readahead_on();
@@ -757,6 +824,25 @@ public:
     /// WITHOUT opening the VRAM cache - so prompt chunks can run first and `release_chunk` can give their buffers back
     /// before the cache takes the VRAM.  A later `seed_from_routes` keeps this arena and only seeds the cache.
     bool build_arena_from_routes(const std::string& routes_bin, int batch_tokens, std::string& err);
+    /// STRATA_PRESTAGE_NEXT: how many rows the next layer will run (-1, the default: as many as this one).  At the enc-skip
+    /// cut they are fewer, or none.  Only the staged amount depends on it.  release_chunk resets it.
+    void chunk_next_rows(int rows);
+    /// STRATA_STAGE_AHEAD=1 (default off; exact): called when the calls of the layer before are done and `layer` will run
+    /// `rows` rows after `spans` attention graphs: part of its experts starts to the card.  stage_ahead_feed, called right
+    /// after each of those graphs was launched, sends the next few; stage_ahead_open = there are some left to send.
+    void stage_ahead_begin(int64_t layer, int rows, int spans);
+    void stage_ahead_feed();
+    bool stage_ahead_open() const;
+    /// The batch's layers are done: gives the extra region back (the next batch makes its own).
+    void stage_ahead_end();
+    /// Gives it back for a buffer that does not fit; false = there was none.  It is not made again in this prompt.
+    bool stage_ahead_drop();
+    /// STRATA_LAST_LAYER_SKIP: the next layer runs the experts of only `rows` rows (-1, the default: of as many as this one),
+    /// so the layer prestage must not copy its whole share of the arena.  release_chunk resets it.
+    void prestage_next_rows(int rows);
+    /// Rows a prompt layer routed without running their experts (STRATA_LAST_LAYER_SKIP), into the use counts run_chunk
+    /// keeps: the adaptive arena's and STRATA_PROMPT_SEED_VRAM's.  Before the layer's run_chunk call: rows in order.
+    void count_prompt_rows(int64_t layer, int n, const int32_t* ids);
     /// Frees run_chunk's device and pinned buffers (the next run_chunk allocates them again).
     void release_chunk();
     /// The conversation-adaptive arena (on by default; STRATA_ARENA_REBAL=0 turns it off) - routed-token counts per expert, a swap
@@ -780,14 +866,29 @@ public:
     /// expert until the next seed_from_ranked, which reopens the cache (sized by set_slot_gib) and refills it; the
     /// arena is kept (an LRU-demoted expert stays in the arena slot it took).  No-op without a cache.
     void release_cache();
+    /// STRATA_CACHE_PARK=1 (default off): release_cache keeps the cache's VRAM with this process, still filled, and
+    /// park_trim_for then gives back what the prompt needs: parked segments go until `need_bytes` are free (all of them
+    /// when that is not enough).  The next seed_from_ranked maps the rest again and copies only the experts whose bytes
+    /// are not there.  park_bytes: how much is parked - a free-VRAM reading does not count it.
+    /// park_trim_for returns the bytes free after it that `need_bytes` still lacks beside what stays (0, or up to
+    /// STRATA_CACHE_PARK_MORE_GIB): the rule that sizes the batch must count them as free, or it cuts the batch in two.
+    int64_t park_bytes() const;
+    double park_trim_for(double need_bytes);
+    /// Gives all of it back.  False when nothing was parked.
+    bool park_drop();
     /// Xolotl s6 (STRATA_SERVE_KEEP_CACHE=1; the cache opens segmented then): give back only the VRAM a small batch
     /// prompt needs instead of the whole cache.  Evicts the cache's TAIL slots (the lowest-ranked seeds) until
     /// `need_bytes` are free, remembering slot -> expert; returns the number evicted (0: it already fits), or -1 when
     /// the cache is not segmented (the caller then falls back to release_cache).
-    int64_t shrink_cache_for(int64_t need_bytes, std::string& err);
+    /// `more`: again for the same batch, before regrow_cache - the slots add up, and 0 (nothing changed) instead of -1 when
+    /// the whole cache would have to go.
+    int64_t shrink_cache_for(int64_t need_bytes, std::string& err, bool more = false);
     /// After that prompt: map the tail back and refill exactly the evicted experts into exactly their slots (from the
     /// RAM arena, else the file).  Returns the number refilled, or -1 with `err`.
     int64_t regrow_cache(std::string& err);
+    /// What the last seed_from_ranked / regrow_cache spent on the cache's VRAM (allocating it) and on the experts' copies
+    /// (ms; a seed's arena build is not in it).  For the MIMO_CHUNK_PROF line between a prompt and its reply.
+    void refill_ms(double& open, double& fill) const;
     static bool keep_cache_mode();
     /// REAP accumulators (Ds41MoeConfig::saliency), [layer * n_experts + expert]; empty when off.
     const std::vector<double>& saliency_sum() const;

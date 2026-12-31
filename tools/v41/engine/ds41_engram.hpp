@@ -5,7 +5,8 @@
 // same 256 weight bytes then the 8 scale bytes, one pread per row; nazeshinjite's ds4 GGUF is byte-identical), or
 // re-quantized to IQ4_NL (144-byte rows, dequantized at read): ISTA-DASLab's Engram GGUF (blk.{1,14}.engram_embd.weight
 // IQ4_NL [256, rows]) and llama.cpp mainline's GGUFs (Unsloth's: per_layer_token_embd.weight, both tables in one
-// tensor, layer after layer; IQ4_NL, MXFP8, or Q5_K in UD-IQ2_XXS / UD-Q2_K_XL - 176-byte rows, upstream PR #84).  The hot
+// tensor, layer after layer; IQ4_NL, MXFP8, or Q5_K in UD-IQ2_XXS / UD-Q2_K_XL - 176-byte rows, upstream PR #84; with
+// STRATA_ENGRAM_Q6Q8=1 also Q6_K, 210-byte rows, and Q8_0, 272-byte rows).  The hot
 // set holds FP8 rows: it is not used with the GGUF-quantized tables.  A row dequantizes to 256 floats = fp8 * 2^(e8m0 - 127) per 32 (model.py ParallelEngramEmbedding;
 // exactly representable in bf16, so model.py's bf16 cast is a no-op on them).
 //
@@ -24,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -43,11 +45,21 @@ public:
     void setup_hash(const Ds41Geometry & g);
     /// Hot-set pack to load at open() (overrides STRATA_ENGRAM_HOT; "" = env / none).
     void set_hot_path(const std::string & p) { hot_path_ = p; }
-    /// Raw bytes of one row (FP8: dim weight bytes then dim/32 scale bytes; IQ4_NL: its 144 bytes) from the tables.
+    /// Raw bytes of one row (FP8: dim weight bytes then dim/32 scale bytes; IQ4_NL: its 144 bytes) from the tables:
+    /// raw_row_bytes() of them.
     bool read_raw(int e, uint32_t row, uint8_t * dst) const;
+    int64_t raw_row_bytes() const { return wrow_ + srow_; }
+    /// The tables are DeepSeek's FP8 rows (weight bytes, then scale bytes), the only ones a hot set can hold.
+    bool fp8_rows() const { return qtype_ < 0; }
     /// Fingerprint of the hash geometry (rows, primes, multipliers, token map): a hot set is only valid for the same one.
     uint64_t geometry_fingerprint() const;
     bool enabled() const { return !tables_.empty(); }
+    /// STRATA_ENGRAM_EARLY=1 (read at open(); off by default).  Here: the tables of a GGUF nothing maps are read unbuffered
+    /// (on NTFS more than twice the small reads a second), a blocked batch is sorted on a few threads, and rows go
+    /// into the row cache a chunk at a time.  The same rows in the same slots: exact.  Ds41Dense::engram_early is the rest.
+    static bool early_env();
+    /// STRATA_ENGRAM_EARLY, once a prompt with no reads under way: unbuffered again if an earlier prompt's reads went buffered.
+    void direct_again();
     int64_t n_cols() const { return cols_; }                    ///< hash columns per token per layer (24)
     int64_t row_dim() const { return dim_; }                    ///< 256
     /// Record token `tid` at position `pos` (history for the hashes; positions may be rewritten).
@@ -71,7 +83,9 @@ public:
     /// `blk` tokens and per table, and the reads are queued table 0's blocks first, in token order, then table 1's - so
     /// wait_cols() can hand a layer's first columns over while the rest is still being read.  The same rows land in the same
     /// slots of `out` (exact); only the read order and the cross-block dedup differ.  blk = 0: one segment a table (as before).
-    std::shared_ptr<Batch> start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err, int blk = 0);
+    std::shared_ptr<Batch> start(int64_t pos0, int n, std::vector<std::vector<float>> & out, std::string & err, int blk = 0,
+                                 const std::vector<int64_t> * at = nullptr);
+    /// (start's `at`, STRATA_READ_TOGETHER: the position of each of the n tokens, instead of pos0, pos0 + 1, ...)
     bool wait(const std::shared_ptr<Batch> & b, std::string & err);
     /// Wait for table `e`'s rows of the batch only (its slot of `out` is complete on return; the other tables may still
     /// be reading).  wait() is still due before the batch is dropped.
@@ -100,11 +114,13 @@ private:
     struct Table { int fd_w = -1, fd_s = -1; uint64_t off_w = 0, off_s = 0, wst = 0, sst = 0; int64_t rows = 0;
                    bool packed = false;   // FP8 rows with their scales inline (a GGUF); IQ4_NL tables: no scale span
                    std::shared_ptr<RawMap> rm_w, rm_s;
-                   int dfd_w = -1, dfd_s = -1; };   // STRATA_ENGRAM_DIRECT: unbuffered handles for the row reads
+                   int dfd_w = -1, dfd_s = -1;      // STRATA_ENGRAM_DIRECT: unbuffered handles for the row reads
+                   std::string path_w, path_s; };   // STRATA_ENGRAM_EARLY opens the buffered handles again by name
     bool open_gguf(const std::string & path, std::string & err);
     // Row format: wrow_ weight bytes + srow_ scale bytes.  qtype_ < 0: DeepSeek's FP8 - 256 + 8 (F8_E4M3 + F8_E8M0 per
     // 32).  qtype_ = 20 (IQ4_NL): 144 + 0 (8 blocks of fp16 d + 16 bytes of 4-bit indices); 43 (MXFP8): 264 + 0; 13 (Q5_K):
-    // 176 + 0 (one block: fp16 d, dmin, 12 scale bytes, 32 high-bit bytes, 128 nibble bytes).  The row cache keeps raw rows.
+    // 176 + 0 (one block: fp16 d, dmin, 12 scale bytes, 32 high-bit bytes, 128 nibble bytes); 14 (Q6_K): 210 + 0; 8 (Q8_0):
+    // 272 + 0 (8 blocks of fp16 d + 32 int8).  The row cache keeps raw rows.
     int qtype_ = -1;
     int64_t wrow_ = 0, srow_ = 0;
     void deq_row(const uint8_t * w, const uint8_t * s, float * out) const;   ///< one raw row -> dim_ floats
@@ -119,7 +135,20 @@ private:
     std::vector<uint8_t> cache_pool_;
     size_t cache_cap_ = 0, cache_used_ = 0;
     uint64_t cache_hits_ = 0, cache_miss_ = 0;
-    std::mutex cache_mu_;
+    std::shared_mutex cache_mu_;    // shared: lookups; unique: rows going in
+    bool early_ = false;            // STRATA_ENGRAM_EARLY
+    // The unbuffered reads' own check: a mapping of the file nobody knew of makes them ~10x slower than buffered ones.  1024
+    // reads in a row at under 20,000 a second (kDirectSlowUs times the readers each, on average) turn them off until the next
+    // prompt (direct_again).  A drive that is no faster than that reads as fast buffered (17,000 a second either way, measured).
+    // The buffered handles are open only while they are in use: an idle one keeps the pages Windows cached of the file while
+    // the drafter's start had it mapped, and those halve the unbuffered reads (9,000 against 17,000 a second).
+    static constexpr int64_t kDirectSlowUs = 50;
+    std::atomic<bool> direct_off_ { false };
+    std::atomic<int64_t> direct_us_ { 0 }, direct_n_ { 0 };
+    std::mutex direct_mu_;
+    void direct_took(int64_t us);
+    bool open_buffered();
+    void close_buffered();
     // Hot set: rows that many documents use (ranked offline over a corpus by tools/v41/engine/ds41_engram_hot.cpp),
     // pinned in RAM for the process lifetime.  hot_keys_ is sorted (slot << 32 | row) and immutable after open(), so the
     // lookup is lock-free; hot_pool_ holds the raw rows in key order.  See ds41_engram.cpp (load_hot) for the file format.

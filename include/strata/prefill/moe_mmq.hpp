@@ -108,6 +108,19 @@ void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stre
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
 /// swiglu with DeepSeek-V4's clamp (gate <= limit, |up| <= limit), as the native expert kernels apply it.
 void swiglu_clamp(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, float limit, void* stream);
+/// STRATA_MMQ_FUSE (exact fusions of the prompt expert path).  The q8_1 layout `quantize` writes for weights of
+/// `ggml_type` (0, 1 or 2), or -1 when they take no q8_1 activations (NVFP4 w4a4).  Two types with the same layout
+/// get the same bytes from `quantize`: its type argument only picks the layout.
+int q8_layout(int ggml_type);
+/// Rows of a buffer `src` that `quantize` wrote for `n_src` rows with ids == nullptr: row i of `xq` = row ids[i] of
+/// `src` (ids on the device).  Byte-identical to quantize(x, ids, xq, t, cols, ...) over the same x and layout: every
+/// q8_1 block holds one row's 128 values and their scales/sums, so quantizing once and copying blocks is the same.
+void gather_q8(const void* src, int64_t n_src, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream);
+/// swiglu_clamp (a finite `limit`) or swiglu (an infinite one) on split GU rows (gate k, up n_ff + k) followed by
+/// quantize(h, nullptr, xq, ggml_type, n_ff, n_ff, rows) - in ONE kernel, writing the same bytes (h stays in
+/// registers; the same __expf, division and rounding, compiled with the same flags as the two kernels it replaces).
+/// q8_layout(ggml_type) must be >= 0 and n_ff a multiple of 4.
+void swiglu_quantize(const float* gu, void* xq, int ggml_type, int64_t rows, int64_t n_ff, float limit, void* stream);
 /// swiglu of an NVFP4 group's gate/up rows (split halves) with scale_gu_rows' scales applied as they are read.
 void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
                    const float* tails, int64_t row0, void* stream);

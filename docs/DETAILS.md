@@ -471,7 +471,7 @@ app. It has three tabs:
   VRAM, temperature, power and PCIe traffic; CPU, RAM and disk; the context in use; the last requests.
 - **About:** the model and engine settings, and the addresses to connect other apps.
 
-`http://127.0.0.1:8080/?q=your question` opens it with a new chat already asking. The API is at
+`http://127.0.0.1:8080/?q=your question` opens it with a new chat and the question filled in. The API is at
 `http://127.0.0.1:8080/v1` for your apps.
 
 **Every time after that**, `START-HERE.bat` just starts the model (30-90 s to load 34-43 GB into RAM). Nothing is
@@ -693,8 +693,10 @@ The server listens on `http://127.0.0.1:8080` (change with `--port` in setup, or
 | API | Endpoint |
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
+| OpenAI text completion (the prompt as it is, no chat template, [below](#text-completions-v1completions)) | `POST /v1/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools, stored and background responses, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses`, `GET` / `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel` |
+| Ollama's API (chat, generate, model list, [below](#ollamas-api-apichat-apigenerate)) | `POST /api/chat`, `POST /api/generate`, `POST /api/show`, `GET /api/tags`, `GET /api/ps`, `GET /api/version` |
 | Embeddings and rerank with small models (off by default, [below](#embeddings-and-rerank-v1embeddings-v1rerank-off-by-default-094)) | `POST /v1/embeddings`, `POST /v1/rerank` |
 | Model list / health | `GET /v1/models`, `GET /models`, `GET /health` (`HEAD /api/hello` answers 200: Claude Code's warm-up probe) |
 | Count a request's prompt tokens (the model does not run) | `POST /v1/messages/count_tokens` (Anthropic), `POST /v1/responses/input_tokens` (OpenAI Responses) |
@@ -769,22 +771,32 @@ print(r.choices[0].message.content)
   | OpenAI | `"reasoning_effort": "none" \| "low" \| "medium" \| "high"` (also `"reasoning": {"effort": ...}`, or `"chat_template_kwargs": {"enable_thinking": false}`) |
   | Anthropic | `"output_config": {"effort": "low" \| "medium" \| "high"}`, `"thinking": {"type": "disabled"}`, or `"thinking": {"type": "enabled", "budget_tokens": N}` (under 2K = low, under 8K = medium, more = high) |
 
-  Without a setting the model uses its own default, **high**. `none` answers at once (fastest); `low` keeps the thinking
-  short. The levels are instructions the model was trained with, not a hard token limit: on easy questions all three
+  Without a setting the model uses its own default, **high**. `none` answers at once (fastest); `low` asks for the least
+  thinking. On DeepSeek V4.1 1214 the difference is small: in one test `medium` wrote 9.5% and `low` 11% fewer tokens than
+  `high`. There the level stands at the start of the prompt, so a request with another level reads its whole prompt again. The levels are instructions the model was trained with, not a hard token limit: on easy questions all three
   think briefly, on hard ones `high` thinks longest and is most accurate.
   To start with another level for every request that names none, put `"reasoning_effort": "low"` (or `none`, `medium`,
   `high`) in `strata-<model>.json`, outside `"args"` (#1641): the engine has no such option, and `--reasoning-effort` in
   `"args"` is moved to this key with a note at startup. The web app's shared Chat settings ("Use for other apps too") and a
   request's own level win over it.
-- **Keep Windows awake while it works (opt-in, #1727).** `"prevent_sleep": true` in `strata-<model>.json` keeps the PC
+- **Keep Windows awake while it works (on in Delta; opt-in for other models, #1727).** `"prevent_sleep": true` in `strata-<model>.json` keeps the PC
   from going to sleep while at least one request is running or waiting (Windows' `SetThreadExecutionState` with
   `ES_SYSTEM_REQUIRED`; the screen may still turn off), and gives the normal sleep rules back when the server is idle
-  and when it exits. Default off. On Linux and macOS it does nothing (one line at startup says so).
-- **A hard thinking budget (opt-in).** `"reasoning_budget_tokens": N` in a request (OpenAI or Anthropic) caps the
-  thinking at N tokens: when it gets there the server ends it with a short wrap-up line and `</think>`, and the model
-  answers from there (the engine continues from what it already holds, so nothing is read again). The wrap-up is
-  part of the thinking the client sees and counts as output tokens. `"reasoning_budget_tokens": N` in
-  `strata-<model>.json` sets it for every request; a request's own value wins, and `0` means no budget. Off by default;
+  and when it exits. Default off; on in Delta, where `"prevent_sleep": false` in `ds41-windows.json` turns it off. On Linux and macOS it does nothing (one line at startup says so).
+- **A hard thinking budget (32,768 tokens in Delta; opt-in for other models).** `"reasoning_budget_tokens": N` in a request (OpenAI or Anthropic) caps the
+  thinking at N tokens (at most 16 more, to end it where the next turn can reuse the cached tokens): when it gets
+  there the server ends it with a short wrap-up line and `</think>`, and the model
+  answers from there (the engine continues from what it already holds, so almost always nothing is read again; otherwise
+  it reads the thinking since the last prompt again, which `STRATA_SERVE_ROLLBACK_TAIL=1`, off and not measured yet, is
+  made to avoid). The wrap-up is
+  part of the thinking the client sees and counts as output tokens. **Leave room for the answer:** `max_tokens` covers the
+  thinking and the answer, and a quarter of it (512 tokens or more, at most half) is kept for the answer. A budget that does
+  not fit beside that is cut: 8,192 with `max_tokens` 8000 thinks for 6,000. So send a `max_tokens` of at least 4/3 of the
+  budget (below a budget of 1,536: the budget plus 512). Since 1.0 a request that named a budget itself is told when it got
+  less: `"strata_thinking_budget": {"asked": 8192, "applied": 6000, "reason": ...}` on the chat completion and its last stream
+  chunk, the Anthropic message and its `message_delta` event, and the Responses object. `"reasoning_budget_tokens": N` in
+  `strata-<model>.json` sets it for every request; a request's own value wins, and `0` means no budget. Off by
+  default in the engine; Delta's DeepSeek config (`tools/v41/serve/ds41-windows.json`) sets it to 32768;
   Anthropic's `"thinking": {"budget_tokens": N}` still only chooses the level, as above.
 - **A reply that ends inside its thinking (#1053, opt-in).** Some turns write a sentence of reasoning and then the
   end-of-turn token with no `</think>`: the content is empty and an agent stops. `"reasoning_close_retry": true` in
@@ -820,8 +832,31 @@ print(r.choices[0].message.content)
   fire. With `=1,60` on that 3080: a new chat's first window was flagged and the server sent the request again from
   token 0 (the client saw one normal answer); the 60th, mid-reply in the next turn, ended that reply as `"length"`
   after 58 tokens; the turn after it reused 0 cached tokens and answered normally.
+- **A loop in the thinking, then an answer (opt-in, 1.0).** `"reasoning_loop_recovery": "answer"` closes a looping thinking
+  the way the thinking budget does (the same wrap-up sentence and `</think>`), and the model answers from what it has.
+  Every 512 tokens it looks for one passage repeated word for word up to the last token: at least 4 copies in a row and 512
+  tokens, among the last 8,192. One token repeated 256 times (`repeat_stop_tokens`) and `loop_stop_repeats`, which end a
+  reply, close the thinking instead while the model still thinks. It happens once in a reply. Loops in the answer, replies
+  without thinking and requests with too little room left for an answer are as before; a request's own thinking budget still
+  applies, whichever comes first. `/metrics` counts it in `reasoning_recoveries`. Replayed on our saved benchmark replies
+  written on this engine (not run live yet): 1 of 1,176 for 1214, a wrong one that looped for another 25,600 tokens, and 29 of
+  1,866 for 1017. None of the 30 had left its loop by itself: all ran on to the 32,768-token budget, which closed them (6 of the
+  29 were then right). So on those it saves about 16,000 tokens a reply; whether the answers change is not measured. The
+  25% rule below would have fired on 27 of 1214's 671 right replies.
+- **A list in the answer that starts over (opt-in, 1.0; not tried live yet).** At temperature 0 a long list can turn into a
+  loop: the same entries again and again until `max_tokens`. `"answer_loop_stop": true` in a request (or in
+  `strata-<model>.json` for every request; a request's own value wins; Ollama's API: the config only) ends the reply when the same block of lines was
+  written 4 times in a row (1,500 characters or more in all). A number in front of the entries may go on counting. It also ends when one line comes 32 times in a row with nothing
+  but numbers changing, if they move in even steps and one of them is a line number in a file (`src/a.c:1500`, then 1499, 1498, ...; a loop seen
+  live). Other numbers that count (tests, addresses, years) and line numbers in uneven steps never end it. The reply ends with
+  `finish_reason` `"length"` and says `"strata_answer_loop": {"lines": 12, "copies": 4}`, in the places `strata_format` uses, so a program can
+  tell a loop from a list that needs more room; the copies stay in the text. Tables, code, JSON, CSV, short lines
+  (under 20 characters on average, such as verdicts) and numbered blocks of one or two entries never count, and neither does
+  text without line ends. The price: a wanted list of the same words for 32 lines of a file in a row is cut too. Replayed on 7,759 saved benchmark answers of many models: none was stopped. Without the
+  switch nothing looks at the answer except the one-token guard above. `"loop_stop_repeats": 8` (config, off) is the older check: a passage of 32
+  to 256 tokens 8 times, token for token, so it misses longer lists and those whose numbers go on, and it can end a table or data with equal rows.
 - **Repeated reasoning (opt-in, #728).** The single-token guard above does not see a model that repeats whole
-  passages. `"reasoning_loop_recovery"` in `strata-<model>.json` is `false` (the default), `"stop"` or `"recover"`
+  passages. `"reasoning_loop_recovery"` in `strata-<model>.json` is `false` (the default), `"answer"`, `"stop"` or `"recover"`
   (`true` means `"recover"`). Every 512 output tokens, at a complete character and parser boundary, the reasoning is
   measured over its last 2,000 words and punctuation marks (counting passages over the last 30,000 words), and its
   last 2,048 characters are checked for a period of at most 64 characters (#1753: a loop written as one long word,
@@ -836,7 +871,8 @@ print(r.choices[0].message.content)
   ids with the template's low-effort sentence in place of the xhigh one in the first system message (a splice of
   token ids: the rest of the prompt is not decoded or re-encoded). The task stays the same; no answer or `</think>`
   is inserted, and both passes share the original output limit. On recovery only, temperature is raised to at least
-  1.0 and presence penalty to at least 1.5; a client's top-p, top-k and seed are never changed. `/metrics` records
+  1.0 and presence penalty to at least 1.5; a client's top-p, top-k and seed are never changed. (DeepSeek-V4.1's
+  prompt has no such sentence: there `"recover"` stays off and the start says so; `"stop"` works.) `/metrics` records
   `reasoning_recoveries` and the coverage. This is a policy, not a numerical engine fix or a guarantee of an answer.
   `"recover"` needs the exact xhigh sentence in the first system message and skips requests with images; re-reading
   the changed prefix costs prompt time. Either mode can mistake repeated useful code or checks for a loop, so keep
@@ -884,6 +920,15 @@ print(r.choices[0].message.content)
 - **Loop guard (0.94, on by default).** When an agent makes the same tool call (same name and arguments) 4 times in a row, the server adds one short note before the model's next turn telling it to try something else or stop, and logs `loop guard: <tool> repeated N times`; Since 0.95 it also counts over a window: a call that the last 12 tool calls since the user's last message hold 3 times with the same arguments and the same result (so `read A, read B, read A, read B, read A` is caught too) gets a note, logged as `loop guard: <tool> made N times in the last 12 calls`; a user's bare "continue" or Claude Code's `<system-reminder>` text does not start the count over. `"loop_guard": {"repeats": N}`, `{"window": false}` (the window off) or `false` in `strata-<model>.json` (other requests are rendered exactly as before).
 - **Streamed tool calls in the strict shape (0.94).** On `/v1/chat/completions` a call's first delta carries its id, type and function name and the later ones only `arguments`; no field is ever `null` and no `tool_calls` array is empty (OpenCode reportedly fails on both).
 - **Effort changes are logged (0.94).** DeepSeek V4.1's template puts `Reasoning Effort: N` at the start of the prompt, so changing the effort, or turning thinking on or off, inside a conversation reads it all again; the server logs `effort changed (high -> max): the whole conversation is read again` when that happens (nothing else changes).
+- **`tool_choice: "none"` keeps the conversation cache (opt-in, 1.0).** By default a turn with `"none"` drops the
+  tools from the prompt. They stand at its start, so the whole conversation is read again. With
+  `"tool_choice_none": "keep"` in `strata-<model>.json` (or `STRATA_TOOL_CHOICE_NONE=keep`) the prompt lists the same
+  tools as on the turns before, one line after the history tells the model not to call one, and a call it writes
+  anyway goes back as text, never as `tool_calls`, on Chat Completions, Messages and Responses. The token counts
+  and `/apply-template` show the same prompt. A conversation whose first request already uses `"none"` reads a longer
+  prompt than by default.
+- **`n` and `logprobs` on Chat Completions (1.0).** `n` above 1 is a 400: this server writes one answer per request.
+  `logprobs` is not supported; the answer goes out without it and the log says so once.
 - **Timing lines (opt-in, 0.94).** `STRATA_TIMING=1` or `"timing": true` in `strata-<model>.json` logs one `timing` line per chat request with the ms between its server-side steps (received, parsed, converted, images, rendered, tokenized, prepared, turn, loaded, sent, first line, first token, first sent, done), to see where the time outside the engine's prompt timer goes; off by default.
 - **Streaming.** With `"stream": true` everything arrives as it is made: the thinking, the answer, and tool calls
   (the tool's name first, then its arguments piece by piece, like OpenAI and Anthropic do). While the model reads a
@@ -900,7 +945,8 @@ print(r.choices[0].message.content)
 - **One tool call per turn.** `"parallel_tool_calls": false` (chat completions, Responses) or Anthropic's
   `tool_choice.disable_parallel_tool_use: true` ends the answer at its first complete tool call.
 - **`strict` tools.** A tool marked `"strict": true` has its call's arguments checked against its schema (with the
-  `jsonschema` package installed, as for the [JSON response formats](#json-response-formats)). A call that does not
+  `jsonschema` package installed, as for the [JSON response formats](#json-response-formats)). From 1.0 the arguments are
+  also held to the schema while they are written (not measured yet; `STRATA_JSON_GRAMMAR=0` turns it off). A call that does not
   match ends the request with a 502 `structured_output_failed` error (an error event once a stream has started) instead
   of reaching the client as a good call. Without `strict`, or without the package, calls go out as before.
 - **Errors on `/v1/messages`** use Anthropic's form: `{"type": "error", "error": {"type": "invalid_request_error",
@@ -987,6 +1033,7 @@ print(r.choices[0].message.content)
   `max_tokens` would run past the context is refused too (400); agents that always ask for their full output cap
   can instead get it shortened to the room left: add `"fit_max_tokens": true` to `strata-<model>.json` (or pass
   `--fit-max-tokens` to `serve/server.py`). A prompt that leaves no room at all is still refused.
+  A request without `max_tokens` gets at most 61,440 tokens (`"default_max_tokens"` in the config; `0` = the rest of the context).
 - **Model aliases** (0.1.32). `"aliases": ["qwen", "local-model"]` in `strata-<model>.json` lists the model under
   those names too in `/v1/models` (each with its own `id`, and in the model's `aliases`), like llama-server's
   `--alias`; a request naming one is answered under that name. Any other name is still served, as before.
@@ -1011,6 +1058,11 @@ print(r.choices[0].message.content)
   clients then send it as their API key. Several keys (one per client, so one can be withdrawn alone): separate them
   with commas, `--api-key key1,key2` or `"api_key": "key1,key2"` as llama.cpp does, or give a list,
   `"api_key": ["key1", "key2"]` (the way to use a key that contains a comma); a request passes with any one of them.
+  Every key has full control of the server: whoever has one can also change the settings, choose the model, unload it
+  and restart it. For everyone else there is `"inference_key"` (1.0; or `STRATA_INFERENCE_KEY`; several keys in the same
+  forms), beside an `"api_key"`: it lists the models and sends requests on the chat, completion, message, response and Ollama
+  routes, token counts included, and gets a 403 for everything else: settings, setup, load and unload, the monitor and
+  status pages, saved conversations, documents, MCP tools, pictures by file path, image generation, embeddings and voice.
   Streamed answers carry `X-Accel-Buffering: no`, so nginx-style proxies pass
   each token on at once. The web app's settings and MCP tools only answer Strata's own page: when you open it through
   a proxy or tunnel whose address differs, add that address, e.g. `"trusted_origins": ["https://strata.example.com"]`.
@@ -1039,6 +1091,51 @@ print(r.choices[0].message.content)
   an API key, the key decides. `POST /unload` and `POST /load` take `Content-Type: application/json` from Strata's
   own page (or no `Origin`), like `/settings`. `POST /slots/0?action=save|restore` keeps the Host and API-key checks
   and also takes only JSON from no `Origin`, Strata's own page or a trusted origin - also when an API key is set.
+- **Several users, one server: what is separated.** Give each user a key of their own (above). Then, by key:
+  - *Separate:* stored Responses (`/v1/responses/<id>`, `previous_response_id`), and the text of an answer while it is
+    written: `/status`, `/slots?verbose=1` and `/metrics` show the answer's and the thinking's text and the tool it calls
+    only to the key that asked for it.
+  - *Shared:* the engine ([in turns](#several-users-at-once)), the settings, tools and MCP servers of the web app, and the
+    figures: every key sees that the server is busy, with how many tokens and at what speed, and the list of recent
+    requests with their sizes and times. The engine also reuses what it has read for any user: a prompt that begins
+    exactly like someone else's recent one starts sooner, which can tell a patient guesser that it was sent before.
+  - The request monitor (`"api_monitor": true`, off by default) shows a key the prompts and answers of its own requests; of
+    the others it sees only sizes and times. The PC's owner can always read the memory of the server. People who must
+    not know of each other need a server each.
+
+### Several users at once
+
+The engine writes one answer at a time. When another request waits and the running answer has had its turn, the server
+pauses it between two tokens, serves the others, and then goes on with it. Its app sees a pause with keep-alives.
+Requests that have no word yet go first, in the order they came; then the paused answers, one turn each. With one
+request at a time nothing changes.
+
+```json
+"turn_seconds": 2,
+"queue_limit": 0
+```
+
+- **`turn_seconds`** (in `tools/v41/serve/ds41-windows.json`; default 2): the shortest turn, in seconds of writing. `0`
+  turns it off: each answer is written to its end, in the order the requests came. The server measures what a pause
+  costs and makes the turns longer, up to 20 seconds, so that it costs about a tenth of a turn; an answer that costs more
+  than 6 seconds to go on with is not paused again. The server window has a line for each pause; `/metrics` counts them
+  (`totals.pauses`, `totals.pause_cost_s`, and `totals.pauses_held` for those the engine held).
+- **How an answer goes on** (not measured yet): the engine holds a paused answer's whole state in RAM and goes on exactly
+  where it was: nothing is read again, and the random draws continue. When it cannot (it was still reading the prompt,
+  there was no room, it was restarted, or an engine whose `INFO` line has no `hold=1`), it reads what is missing again.
+  Setting `STRATA_TURN_HOLD=0` before starting always reads again.
+- **`queue_limit`** (default 0, no limit): with this many requests waiting (paused ones count), a new one gets **429**
+  with `Retry-After: 10`.
+- **What stays the same:** the text already sent, tool calls, stop strings, `max_tokens`, the thinking budget and the token
+  counts, wherever the pause falls.
+- **What can differ:** the wording after a pause, even at temperature 0 or with a `seed`. The engine's fast expert choice
+  and its drafting adapt to everything it runs, other users' answers included. It is as good a text as without the pause,
+  but not always the same one. An answer that had to be read again also gets new random draws.
+- **Not paused:** a request with pictures, one with fewer than 64 tokens left, any more than 12 at once (the engine keeps 16
+  conversations), and, where the engine cannot hold answers, a request with its own `seed`. If a hold fails once, an answer
+  with a `seed` is not paused again. Without a hold, a prompt under 2,048 tokens is read again whole, so its turns are longer.
+- **A cost afterwards:** without a hold, in a chat without tools, the first message after an answer that was paused twice or
+  more can take longer to start, since the engine may have to read the conversation again.
 
 **Conversation cache.** A request that continues a chat reads only the part after what the engine already holds: the
 live session, or one of the checkpoints it keeps in RAM (up to 6, ~118 MB each, taken at the start of each new
@@ -1336,9 +1433,11 @@ more than 16 MiB apart. A symbolic link, a second hard link and a file with one 
 `--rope-freq-base` refused the file and then answered; a save with a RAM floor above the machine's RAM was refused as
 `memory` before any copy, the file it would have replaced untouched. The times are single runs.
 
-**Current limits (v1):** one request at a time unless `"parallel": N` is set (opt-in batch slots, up to N requests
-decoded together: [BATCHING.md](BATCHING.md)), and one conversation cached at a time (switching between two chats
-re-reads the other one unless the opt-in cache above is enabled, or each conversation keeps its own batch slot); images only when set up with them (below); no video. **Temperature / top_p / top_k / min_p /
+**Current limits (v1):** the engine writes one answer at a time; several requests take turns
+([above](#several-users-at-once)). Upstream's `"parallel": N` (batch
+slots, [BATCHING.md](BATCHING.md)) is not in Delta's DeepSeek engine: the setting is ignored, and the server window says
+so. Up to 16 conversations stay cached, so switching between chats does not read them again
+([the conversation cache](delta/APPS.md)); images only when set up with them (below); no video. **Temperature / top_p / top_k / min_p /
 seed** are honored per request (OpenAI and Anthropic fields; a sampled request without a seed, and none in the config's
 `sampling` block or the shared settings, gets a new random one when `STRATA_SERVE_SEED=1` is set before starting -
 printed in the server window so `"seed": N` repeats it; unset or 0, the default in `Start DeepSeek.bat` for now, sends
@@ -1348,13 +1447,37 @@ there (`finish_reason` "stop"; `stop_reason` "stop_sequence" with `stop_sequence
 is not reproducible run to run - for seed-reproducible output add `--adapt-every 100000` (static residency) to the
 engine arguments. The run config's optional `sampling` block sets the defaults for requests that leave the fields out
 (`"sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}`); a request's own fields always win, and with no
-block at all a request without sampling keys decodes greedy. The penalties (`presence_penalty`, `frequency_penalty`,
+block at all a request without sampling keys decodes greedy. The penalties of the DeepSeek-V4.1 engine
+are described below; the rest of this paragraph is about the other models. The penalties (`presence_penalty`, `frequency_penalty`,
 `repetition_penalty`, with `penalty_last_n` capping how many recent tokens they count over, default 64 when any
 penalty is set; llama.cpp's names `repeat_penalty` and `repeat_last_n` work too, in the config's `sampling` block and in a request, #1819) ride the same path; they count the tokens the request has consumed, so a repetition penalty
 suppresses what the model itself just said, not the prompt alone. Since engine 0.1.19 they apply to every token
 the speculative decoding checks at once, exactly as if it decoded one token at a time (before, only the first of
 each batch got them). That makes requests with penalties 1-11% slower than in 0.1.18: the draft layer guesses
 without penalties, so more of its guesses are now rejected. Requests without penalties are unchanged. `top_k` keeps at most 64 candidates: `0` ("off") or anything above 64 uses all 64.
+
+**Penalties with DeepSeek-V4.1 (1.0, off by default, not measured yet).** `"sampling_penalties": true` in
+`tools/v41/serve/ds41-windows.json`, or `STRATA_SAMPLING_PENALTIES=1` (`0`: off, whatever the config says), turns on
+`frequency_penalty` and `presence_penalty` (-2 to 2, 0 = off) and `repetition_penalty` or `repeat_penalty` (0.1 to 10, 1 = off)
+in every API and in the config's `sampling` block (there from 0). Values outside are brought to the nearest one inside; a
+repetition penalty of 0 is none. Off, they are accepted and do nothing, as in earlier versions; the server window says so once,
+and `/props` shows `sampling_penalties`. They are off because many apps send small values without being asked.
+- They count the last 64 tokens of the answer, never the prompt's and not the thinking's. OpenAI counts over the whole
+  reply; this model's replies can hold 30,000 tokens of thinking, and there a frequency penalty of 0.1 takes 30 off a comma seen
+  300 times, which spoils the text.
+- `penalty_last_n` / `repeat_last_n` (in the request, or `penalty_last_n` in the config) sets the window, and the thinking has
+  the penalties too, counted apart from the answer: at most 65,536 tokens, -1 = the whole part, 0 = no penalties.
+- The repetition penalty divides a positive logit and multiplies a negative one (once per token, as in llama.cpp); then
+  `logit - count * frequency - presence`.
+- They are left out inside tool calls (from the call's opening tag to the end of the reply) and in an answer that has to be
+  JSON (`response_format` and its like): brackets, quotes, tags and field names have to come again and again there.
+- In the answer of a request with tools, tokens that end in a line break or in `<` are not penalised, and values that would
+  make words likelier (negative ones, a repetition penalty below 1) do nothing: so the opening of a call never gets less likely.
+- With drafting the result is that of one token at a time with the same penalties, also for an answer that is paused for
+  other users. More drafts are rejected, so such replies are slower. A request without penalties is not touched.
+- `STRATA_DSPARK_PEN=1` (off by default, not measured yet) gives the drafter the same penalties before it guesses, so that
+  fewer drafts should be rejected. The replies' distribution stays the same.
+- `STRATA_PENALTIES=0` turns them off in every case.
 
 **Batch MTP on a layer split (`--batch-mtp`).** Our measurement on 2x R9700 with all experts in VRAM: 80.2 -> 62.7 tok/s (-21.9%, 0/5 pairs faster) against the pipelined default, so it pays only when the experts do not all fit in VRAM (docs/BATCHING.md).
 
@@ -1390,7 +1513,7 @@ store and the background jobs come from Project Maya (MIT).
 | `parallel_tool_calls` | `false`: the answer ends at its first complete call |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh` (and `max` where the model has it: DeepSeek V4.1); without it the config's `reasoning_effort` (0.1.44.1; 0.1.44 ignored it here), else the model's default (high) |
 | `max_output_tokens` | The output cap (thinking included). Running out ends the response `incomplete` (`max_output_tokens`) |
-| `text.format` | `json_schema` and `json_object` use the [JSON response formats](#json-response-formats) (checked, not constrained) |
+| `text.format` | `json_schema` and `json_object` use the [JSON response formats](#json-response-formats) (enforced while writing, then checked) |
 | `thread_source` `thread_title` in `client_metadata["x-codex-turn-metadata"]` | Codex's thread-title request (opt-in: `"codex_thread_titles": true` in `strata-<model>.json`, off by default), sent beside each user turn from another session with `tools: []`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}`, so the conversation keeps the prompt cache. The title is the user's line, not one the model wrote |
 | `temperature`, `top_p`, `reasoning_budget_tokens`, ... | As on the chat path |
 
@@ -1540,7 +1663,11 @@ unmeasured: all the runs above are text.
 ## Web search and web fetch (off by default, 0.94)
 
 Claude Code's WebSearch, Anthropic's `web_search_*` / `web_fetch_*` tools and Codex's `web_search` need the server to
-run the search. Strata does that once you name a search service in `strata-<model>.json`:
+run the search. On Windows the chat page's **Setup** tab has a **Web search** card: pick Off, Keenable (no key needed),
+Brave, Tavily or your own SearXNG, and Save restarts DeepSeek with it (saved in `delta-settings.json`, which an update
+keeps; the page never shows a saved key again). Otherwise, or to set more than that card does, name a search service
+in `strata-<model>.json` (the Windows launcher's `tools\v41\serve\ds41-windows.json`, whose own block then wins over
+the card):
 
 ```json
 "web_tools": {
@@ -1551,12 +1678,15 @@ run the search. Strata does that once you name a search service in `strata-<mode
 ```
 
 - `"search"`: `"searxng"` (your own [SearXNG](https://docs.searxng.org/) with JSON output on; no key, and the most
-  private), `"brave"` with `"brave_api_key"`, `"tavily"` with `"tavily_api_key"`, or `"mcp"` with `"mcp_tool"` (a
-  search tool of one of your MCP servers, `server__tool`).
+  private), `"brave"` with `"brave_api_key"`, `"tavily"` with `"tavily_api_key"`, `"keenable"` (no key needed: 1,000
+  searches an hour per IP address; an optional `"keenable_api_key"` lifts that), or `"mcp"` with `"mcp_tool"` (a
+  search tool of one of your MCP servers, `server__tool`).  Keenable logs every query, its results, your IP address
+  and user agent, with or without a key ([their policy](https://docs.keenable.ai/data-privacy)).
 - `"fetch": true` lets the model read a web page as text, but only a page whose address is already in the conversation
   (you wrote it, or a search found it), only on a public address (never this PC or your network, also after a
   redirect), at most `fetch_max_chars` (20,000) characters.
-- `max_uses` (5 per answer unless the request sets its own), `max_results` (5), `snippet_chars` (500), `timeout_s` (15).
+- `max_uses` (5 per answer unless the request sets its own), `max_results` (5), `snippet_chars` (500), `timeout_s` (15, each read),
+  `total_s` (45, the whole search or fetch).
 
 **Privacy.** A search sends the model's query - written from your conversation - to the service you chose, and a
 fetch downloads the page from its site. Nothing leaves the PC until you add this block. Page text can contain
@@ -1564,7 +1694,36 @@ instructions aimed at the model: treat answers built on web pages as you would t
 
 Each search adds its results to the prompt (about 1-3K tokens), which the model then reads before going on.
 
+**In the chat page (1.0).** Once a search service is set up, a globe appears beside the message box. It is off in
+every new chat and in a chat you open again; switched on, a line under the message names the service that receives the
+searches. The model decides when to search; each search is a block in the answer that opens to the query and the
+results. The page searches only (it does not fetch pages, whatever `"fetch"` says). A chat uses the web or MCP tools, not
+both: text from the web never reaches tools that run on your PC, and what those tools read never ends up in a search. The request field behind it
+(`"strata_web": true` on Chat Completions) is taken from this server's own page only: other web pages and API
+clients get a 403. Switching it in a long chat reads the chat again once, because the tools stand at the start of
+the prompt.
+
 ---
+
+## Text completions (`/v1/completions`)
+
+`POST /v1/completions` (new in 1.0, not tried with a real app yet) is OpenAI's older text API: the model continues your `prompt` as it is, with no chat template, no
+thinking and no tool calls. `prompt` is one string or one list of token ids; `stream`, `stop`, `max_tokens` (unset: the
+server's default, not OpenAI's 16), the sampling fields and `usage` work as in Chat Completions. With `suffix` the model
+writes the text between `prompt` and `suffix` (code completion in an editor), using DeepSeek's fill-in-the-middle
+tokens; a model whose tokenizer has none answers a 400. `echo`, `logprobs`, `n` and `best_of` above 1 and several
+prompts in one request are a 400 too.
+
+## Ollama's API (`/api/chat`, `/api/generate`)
+
+Made for apps that only know Ollama (new in 1.0, not tried with a real app yet): give them `http://127.0.0.1:8080` (no
+`/v1`) as the Ollama address.
+Streaming, tools, pictures, thinking (`think`: `false`, `true` or a level), `format` and the sampling `options`
+(`temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `num_predict`, the penalties) work as on Chat Completions, and
+the API key, the origin check and the one-request-at-a-time queue are the same. `/api/generate` with `raw` or `suffix`
+is a [text completion](#text-completions-v1completions). Loading options such as `num_ctx` are ignored (the context is
+the server's own), and so is `keep_alive`, except in a request without a prompt: there `0` unloads the model and
+anything else loads it. Pulling, creating and deleting models, and `/api/embed`, are not there.
 
 ## Embeddings and rerank (`/v1/embeddings`, `/v1/rerank`; off by default, 0.94)
 
@@ -1584,7 +1743,7 @@ Qwen3-Reranker-0.6B (Apache-2.0, ~640 MB each as Q8_0 GGUF):
 
 - Each starts with its first request and stops after `idle_s` (600 s) without one.
 - `"gpu"`: `"auto"` (default) uses a second NVIDIA card if the PC has one the main model does not use, else the CPU
-  at below-normal priority; a number picks a card; `"cpu"` forces the CPU. The main model's card is never used unless
+  at normal priority, below the engine's own; a number picks a card; `"cpu"` forces the CPU. The main model's card is never used unless
   you name it, and these requests do not wait in the chat queue.
 - `/v1/embeddings` takes OpenAI's body (`input` as a string, a list, or token ids; `dimensions` shortens a Qwen3
   vector and normalizes it again; `encoding_format: "base64"`). `/v1/rerank` (and `/rerank`) takes the Jina / Cohere
@@ -2084,24 +2243,268 @@ or the verify width, so the text a given seed writes can change; the 0.95 releas
 | Switch | Default | Where | What it does | Off |
 |---|---|---|---|---|
 | `STRATA_SINK_REJECT` | `85000` | all | Attention-sink rejection: a sampled token whose row turns into an attention sink (column 2455 of the residual over the threshold after the last layer, after which the model writes noise) is replaced by the next candidate of its draw; control tokens are never held, rejected or used as a replacement. It never fired in the 99-question bake-off (same score without it). `STRATA_SINK_TRACE=1` prints the values. | `STRATA_SINK_REJECT=0` |
+| `STRATA_SINK_GUARD` | `1` (1214), off (others) | 1214 only: every reply. 12-24, thinking off, 60 "hi": 31 broken without, 0 with it; counting in Chinese 0 of 20 right without, 20 of 20 with it. Writing speed the same (four cards in the order off, on, on, off: 40.96, 39.98, 40.11, 38.84 tok/s). No quality run yet | `=1`: the experts 1214 uses only for the beginning-of-text position (the list of `STRATA_SINK_REPAIR` below) are never picked for a token of a reply; the prompt routes as before, position 0 included. This also changes normal text: without the guard about 1 in 7 reply tokens at positions 128 to 237 used at least one of these experts (3 of 4 before position 64), most of them without harm. No extra pass. The guard other engines use (SGLang, oMLX, llama.cpp), here for the reply only (the prompt: the next line). Works without the drafter; replaces `STRATA_SINK_REPAIR` when both are set; not together with `STRATA_RB_MARGIN`, `STRATA_RB_SMART` / `_PROTECT` / `_POOL`. | `STRATA_SINK_GUARD=0` |
+| `STRATA_SINK_GUARD_THINK` | `1` | 1214 only, with `STRATA_SINK_GUARD=1`; not measured yet | `=0`: the guard waits for the answer. While a reply is still inside its thinking its tokens pick those experts as the model does; from `</think>` on they do not. A prompt without open thinking (thinking off, plain completion) is guarded from the first token, as before. When a draft ends the thinking, `</think>` is run once more under the guard: one extra pass per reply at most. With `STRATA_STATE_RING=0` (not what the launcher sets) the token before `</think>` can be run again under the guard too; the text does not change. In the thinking only `STRATA_SINK_REJECT` is left; `STRATA_SINK_REPAIR` stays off. No effect with `STRATA_SINK_GUARD_PROMPT=1`. One line per reply when the guard starts. `--score-cases` follows it with `STRATA_SCORE_LIKE_SERVE=1`. | - |
+| `STRATA_SINK_GUARD_PROMPT` | off | 1214 only: every prompt, and so the reply; not measured in the engine yet | `=1` with `STRATA_SINK_GUARD=1`: the prompt's tokens leave those experts out too, all but position 0, as llama.cpp and oMLX do (SGLang goes by the token: every beginning-of-text token keeps them, wherever it is). For a prompt that ends inside a sentence (text completion, a started assistant message, Ollama `raw`): the first word is drawn from the prompt's last row, which the reply's guard and the repair cannot reach. It also keeps earlier words of the conversation from being stored as a second beginning of text, and covers a one-token prompt. No extra pass: the one pass that holds position 0 routes that row apart, in the guarded layers. Images are covered; saved prompts (`STRATA_PROMPT_DISK`) are read again once, because the switch is part of their key. With `STRATA_SINK_TRACE=1` a line per request names the prompt tokens that used the experts. | - |
+| `STRATA_SINK_REPAIR` | off | 1214 only: changes a reply only where a lost row is repaired. Same test: 1 of 60 still broken (a lost row whose best next word had 0.56, so it did not count as flat), 77 rows run twice in 160 replies. Prefer the guard | `=8000`: 1214 has experts it uses only for the beginning-of-text position; sometimes its router picks them for a word inside a reply (" can" in "Hi! How can" with thinking off), and the row after that word is noise, so one junk word follows. When a written word's value (column 2455, as `STRATA_SINK_REJECT`) is over the limit and the best next word has less than `STRATA_SINK_REPAIR_FLAT` (0.25) of the probability, the word stays and its row is run once more without those 22 experts, at the cost of one extra pass at most. `STRATA_SINK_REJECT` then replaces a word only when its value is still over its own limit after the repair. The list is built in for a GGUF whose name says 1214; `STRATA_SINK_EXPERTS="15:355;29:18/243"` (layer:expert) sets another. Needs the drafter; not together with `STRATA_RB_MARGIN`, `STRATA_RB_SMART` / `_PROTECT` / `_POOL` or `bias_top`. One `sink: repair` and one `sink: repaired` line per event; `STRATA_SINK_TRACE=1` also prints each row's best next word, its probability and how many of the listed experts it used. | - |
 | `STRATA_DSPARK_EAGER` | `1` | all | The DSpark drafter loads at start, before the server reports ready, instead of inside the first request. | `STRATA_DSPARK_EAGER=0` |
 | `STRATA_D3_DMA_EARLY` | `1` | launcher | Decode: every expert-miss copy of a layer is issued at once, before the kernels that use the experts already on the GPU; each PCIe kernel waits for its own copies only. Same experts, slots and kernels (exact). Needs `STRATA_D3_DMA_STREAM=1` (the launcher sets it). | `STRATA_D3_DMA_EARLY=0` |
+| `STRATA_DSPARK_PEN` | off | exact in distribution; not measured yet | `1`: in a request with repetition, frequency or presence penalties the drafter's guesses are drawn with those penalties too, counting the tokens guessed earlier in the same draft; the check of each guess uses the probabilities it was drawn from. The text for a seed can change. Requests without penalties are untouched. About 1 MB of GPU memory. |
+| `STRATA_SPLIT_LIVE` | **on**, `1`: all PCs with one card (`STRATA_SPLIT_LIVE=0` turns it off) | the text can change, also between two runs with the same seed; +5.8% writing speed on an RTX 3090 with every expert in RAM (192 GB), quality not measured yet | `1`: while writing, each layer's missing experts are split between copies to the card and the processor so that both should finish together, from the bus and processor speeds measured while the engine runs, counting copies already under way. 25-75% are copied (with one to three missing, all or none may be). The bus is timed on the copies of guessed experts, so without those, and until enough is measured, it keeps the fixed share (`STRATA_TIER_BATCH_PCIE`). A `STRATA_TIER_BATCH_PCIE` of your own turns it off. The engine's log then has a `split:` line per answer with the speeds and the share of each layer; `2` also logs every choice. |
 | `STRATA_SNAP_TAIL` | `1024` | all | Each cached conversation also keeps its last 1024 sliding-window rows in RAM, so a request that shares a prefix ending up to that far before the snapshot (an edited last message, a new question about the same document) resumes there instead of re-reading the prompt. | `STRATA_SNAP_TAIL=0` |
+| `STRATA_SHARED_PREFIX` | `1` | launcher | On since 1.0. The first prompt with a given system prompt + tools saves a restore point near the end of that block, and a new session or a sub-agent that sends the same block starts there. The prefix cache alone does not cover this: it keeps each conversation's end, so a second conversation re-read the whole block. Measured with a 15K-token block: first token 14.3 s down to 3.8 s with 130 GiB of experts in RAM, 16-20 s down to 6-8 s with 90 GiB. Requests with pictures are read in full. The block must be the same from its first token to near its end (a date or folder that changes early in it means a full read) and at least 1024 tokens long (`STRATA_SHARED_PREFIX_MIN`); 4 blocks (`_SLOTS`) and 2 GiB of RAM (`_GIB`) at most, about 30 MB for a 15K block. A resumed prompt is read in other batch shapes than a full read, so the text a given seed writes can change, as with the prefix cache. When a saved block could not be used, the engine log says why (`shared prefix: ... not used`). | `STRATA_SHARED_PREFIX=0` |
+| `STRATA_COMMON_START` | **on**, `1`: 192 GB PCs with one card (`STRATA_COMMON_START=0` turns it off) | rounding only, as `STRATA_SHARED_PREFIX` | `=1`: the same kind of restore point for a long text in the user's message (a file, then other questions about it each time). The server remembers the token ids of the last 8 prompts; the second request that opens with the same 1,024 tokens or more and then differs gets the point at that place, and later ones start there (`=3`: saved during the third). Without it only the system prompt + tools have such a point, and a prompt whose end differs for more than about 512-1,024 tokens is read again in full. A conversation that goes on never gets one. The points share `STRATA_SHARED_PREFIX`'s 4 places and 2 GiB, and need it on. A program can also name the place itself, without this switch: `"strata_prefix"`: `{"messages": K}` (the first K messages), `{"message": I, "chars": N}` or `{"tokens": N}`. |
 | `STRATA_ZC_PRED` | `1` | launcher | Decode: the prefetch predictions come back as a kernel write into pinned host memory, not as a copy queued behind a prefetch DMA. Exact. Measured: +0.1-0.7%. | `STRATA_ZC_PRED=0` |
 | `STRATA_FUSE` | `1` | launcher | Decode: the router tail and the prefetch top-16 run as one kernel each, and the shared expert's clamped SwiGLU as one; each is bit-identical to the chain it replaces. It uses a few MiB less VRAM, which can move expert placement and so the text. Measured: +1.3-1.4% decode. | `STRATA_FUSE=0` |
 | `STRATA_X3` | `1` | launcher | Decode: each layer's last dense graph is launched together with the next layer's first (the same ops in the same order; exact with `STRATA_FUSE`). Measured: +0.2-1.3%. | `STRATA_X3=0` |
 | `STRATA_FOLDS` | `1` | launcher | Decode: the residual add folded into hc_post, and the drafter's clamped SwiGLU as one kernel. Exact. | `STRATA_FOLDS=0` |
-| `STRATA_DSPARK_GATE` | `1` | launcher | The drafts a pass verifies are chosen by expected tokens per ms, from the drafter's acceptance calibrated online; it replaces the `STRATA_DSPARK_CONF` / `STRATA_DSPARK_CUM` stop. The output distribution is exact; the text a given seed writes moves with the verify width. | `STRATA_DSPARK_GATE=0` |
+| `STRATA_DSPARK_GATE` | `1` | launcher | The drafts a pass verifies are chosen by expected tokens per ms, from the drafter's acceptance calibrated online; it replaces the `STRATA_DSPARK_CONF` / `STRATA_DSPARK_CUM` stop. The accept rule is exact; the text a given seed writes moves with the verify width. | `STRATA_DSPARK_GATE=0` |
 | `STRATA_DSPARK_LGATE` | **on** (launcher) | 0.95 default, sampled replies only (no effect at greedy): +2.0% chat, +2.3% agent turns; four bake-offs average 56 vs 58 without it (inside the noise) | On DSpark passes with sampled drafts (temperature above 0), the width comes from a learned acceptance predictor and acceptance coins drawn before the pass (coin-first); it replaces the gate there. Exact by construction (`test_ds41_lgate` checks it by simulation); same-seed texts move. `STRATA_DSPARK_LGATE_W=b,w0,...,w8` replaces the predictor's weights. | unset |
-| `STRATA_ENGRAM_READAHEAD` | **on** on the file-tier profile (64-128 GB) | exact | Engram rows read ahead in blocks, coalesced per table and block; a layer waits only for its own columns, and the next chunk is read behind the current one.  Prompts +1-2.5% at 96 / 128 GB.  `=N` (N >= 16) sets the block size; 0 = the old whole-chunk read. |
+| `STRATA_ENGRAM_READAHEAD` | **on** on the file-tier profile (64-128 GB) and: 192 GB PCs with one card | exact | Engram rows read ahead in blocks, coalesced per table and block; a layer waits only for its own columns, and the next chunk is read behind the current one.  Prompts +1-2.5% at 96 / 128 GB.  `=N` (N >= 16) sets the block size; 0 = the old whole-chunk read. |
+| `STRATA_ENGRAM_EARLY` | off | exact (the same rows); measured, stays off: on prompts of 10,000 to 20,000 unseen tokens the first word came 0.13 ± 0.13 s sooner than with `STRATA_ENGRAM_READAHEAD` alone | `1`: a prompt's Engram rows (about 27 small drive reads a token for text the server has not seen, 2.5 s at 16,000 tokens) start coming in before the card is made ready for the prompt, and are read past Windows' file cache, which allows more than twice as many small reads a second. Brings `STRATA_ENGRAM_READAHEAD=1` with it. Unbuffered only when the engine keeps no model file mapped (`STRATA_FILE_TIER_UNMAP=1`, the launcher's setting); back to buffered reads by itself until the next prompt, with a line in the log, when they turn out slow (under 20,000 a second). |
+| `STRATA_ENGRAM_Q6Q8` | off; on for 1214's UD-IQ3_XXS | exact (the file's own table values), run with 1214's UD-IQ3_XXS only | `1`: Engram tables stored as Q6_K or Q8_0 are read too. 1214's UD-IQ3_XXS (Q6_K) gets the switch from the launcher; `0` refuses the file again. For 1214 the others are Unsloth's UD-IQ3_S (Q6_K), UD-Q3_K_XL and UD-Q4_K_XL (Q8_0), which cannot start without it; Choose Model offers them when the switch is set in `ds41-paths.bat`. The rows equal ggml's own bit for bit (`test_ds41_engram_types`). 1017's UD-IQ3_XXS and UD-IQ3_S then use their own tables, not the ds4 Q2 GGUF's. The log line is `engram: 2 Q6_K tables from ...`. | unset |
+| `STRATA_DSPARK_RING` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | After a prompt of 4,096 tokens or more the drafter's weights go back to the GPU through a 64 MiB ring of pinned chunks, filled by `STRATA_DSPARK_RING_THREADS` threads (4), not straight from the mapped file. The ring is made when the server starts; the log says so if the memory did not come back pinned, and the drafter then loads as before. | `=0` |
+| `STRATA_SERVE_DSPARK_KEEP` | off | exact at `1`, speed not measured yet | The drafter stays on the GPU during a fresh prompt of 4,096 tokens or more (`STRATA_SERVE_DSPARK_EVICT`) when freeing it would not save a prompt batch, so it is not loaded again. `1`: only when the whole prompt fits one batch beside it (calculated, not measured: up to about 7,000 tokens on 24 GB with every expert in RAM). `2`: also when the number of batches is the same without it; the batches are then cut elsewhere, so the text can change a little. `STRATA_SERVE_DSPARK_KEEP_COLS` (1000) columns stay unused as a reserve. The log says `DSpark kept`. A read that is stopped halfway frees it. | unset |
+| `STRATA_STATE_RING` | `1` (Windows launcher) | same arithmetic; writing about 2% faster (two pairs of runs) | `=1`: the ratio-2 compressor keeps the state of the last 32 tokens instead of 2. Today, when a pass had rejected drafts and the next position is odd, the last accepted token is run through the model again (about 15-25% of the passes in ordinary writing) only because the rejected drafts overwrote its state; with the switch that extra row is gone. Pass widths change, so a given seed's text moves, as with any width change. Set (to 0 or 1), the log prints per request how many passes ran a token again. | unset |
 | `STRATA_LOOKUP_LONG` | off | exact (drafts only) | The lookup drafter also tries older 8-token matches when the newest 256 give no full-length copy.  Fires only on very repetitive context (logs, tables): -18% passes there, nothing on chat or code. |
+| `STRATA_ROUTE_PACK` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | Decode: after each layer's attention the routing (expert ids, weights) and the expert input come back to the CPU as one copy into pinned memory, for passes of up to 16 rows, instead of three to five copies into ordinary memory. The log says so at the first such pass, or why it stays off. | `=0` |
+| `STRATA_ROUTE_ZC` | `5` (Windows launcher) | exact, measured with the other six: writing +11% | `=N`: for passes of N to 16 rows the graph itself writes that block into the pinned memory, without a copy that can queue behind an expert upload (after `STRATA_RB_HOOK` in Keisawaakira/Xolotl). Works with or without `STRATA_ROUTE_PACK`; `5` leaves passes of 1-4 rows to it. | `=0` |
+| `STRATA_LIVE_KNOBS` | off | depends on the setting | `1` (or `"live_engine_knobs": true` in the config): a request's `strata_tune` may set `d3_spec`, `d3_spec_ahead`, `d3_pf`, `pf_p`, `bias_refresh` and `bias_top`. The engine keeps them for every later request, whoever sends it, until one changes them again: for A/B tests on a server of your own. Off, they are left out with one line in the window |
+| `STRATA_PRESTAGE_NEXT` | off | exact; stays off: prompts of 567 tokens 4-5% and of 2,000 tokens 2-6% slower, no steady gain above | Prompts: while the GPU runs one layer's attention, the next layer's experts are already copied to it, as far as they lie in pinned RAM. Read only for prompt pieces of `STRATA_PRESTAGE_NEXT_MIN` tokens or more (256) and layers with at most `STRATA_PRESTAGE_NEXT_FILE` experts on the drive (96). `STRATA_PRESTAGE_NEXT_MIB` limits the copies per layer (0 = by prompt size: 256, 512 or 1024 MiB); where the next layer runs fewer tokens, the limit follows those. Needs `STRATA_PRESTAGE_GIB=0` (the launcher's setting). One log line per prompt counts what was copied, used and wasted; `0 layers staged` means it did nothing. | unset |
+| `STRATA_STAGE_AHEAD` | **on**, `1`: 192 GB PCs with one card of 20 GB or more (`STRATA_STAGE_AHEAD=0` turns it off) | exact | `1`: while the GPU runs a layer's attention, part of the next layer's experts is copied to it, a few after each step, so that the small copies of the attention do not wait. For prompt batches of `STRATA_STAGE_AHEAD_MIN` tokens (4096) or more, layers with every expert in RAM, and only experts in pinned RAM. It uses the two copy buffers and up to `STRATA_STAGE_AHEAD_MIB` (1536) of free VRAM, leaves at least `STRATA_STAGE_AHEAD_KEEP_MIB` (1536) free, and gives the memory back when anything else needs it. One log line a prompt: `STRATA_STAGE_AHEAD: .. copied ahead, .. used`. |
+| `STRATA_PREFILL_READAHEAD_NARROW` | **on** with 64 and 96 GB of RAM (24 GB card, 1214's UD-IQ2_XXS or UD-IQ1_M), else off | exact; with the two sizes below, first word with 2-bit after 4,000 / 8,000 tokens: 64 GB 15.8 -> 14.4 / 17.5 -> 15.3 s, 96 GB 11.6 -> 10.4 / 12.5 -> 10.9 s | PCs with experts on the drive (64-128 GB), with `STRATA_BM_PREFILL_READAHEAD` on: the prompt read-ahead starts at 1,024 tokens a layer. `1` = also from 128 tokens (`=N`: from N), which covers short turns and the second half of the layers in every prompt (they run only its last 128 tokens or a few more). There only experts that at least `STRATA_PREFILL_READAHEAD_NARROW_PICKS` tokens (2) are expected to use are read early. One log line per prompt counts the hits, misses and reads for nothing. | unset |
+| `STRATA_D3_SPEC_LEARN` | off | exact in what is computed; written text can change with where experts lie, as with every cache change; not measured yet | PCs with experts on the drive (64-128 GB), while writing: which guessed experts are read from the drive two layers early. Off, the drive experts among the first `STRATA_D3_SPEC` guesses. A number (`0.25`) = every guess whose chance is at least that, corrected by how often guesses of that expert came true so far, at most `STRATA_D3_SPEC` a layer. On recorded routes the same number of reads hit about twice as often. Needs `STRATA_D3_PF_NOISYOR=1` (the launcher's setting). One log line per answer counts the reads, the guesses (a guess can be served by an earlier one's read) and the share of them used. | unset |
+| `STRATA_SECOND_DRIVE` | off | exact; measured with 64 GB: first word 19-25% sooner, no gain in writing shown | PCs with experts on the drive (64-128 GB): a folder on another fast drive with plain copies of the model's `.gguf` files (the same names; only the files that hold experts matter, and some of them are enough). Experts are then read from both drives at once, while writing and in prompts. A copy whose size or a sample of its contents differs is not used, and a failed read falls back to the first drive; the log says which copies are used. `STRATA_SECOND_DRIVE_SHARE` = the part read from the copies, 0 to 1 (0.5, for two drives of about the same speed). A USB drive is too slow. | unset |
+| `STRATA_FG_PART_DMA` | **on**, `1`: 64, 96 and 128 GB PCs with one card (`STRATA_FG_PART_DMA=0` turns it off) | exact | PCs with experts on the drive (64-128 GB), while writing: `1` = the finished parts of an expert are copied to the GPU while the rest is still being read from the drive; off, each copy starts after the layer's last read. Same bytes, slots and kernels. Expected gain: 1.7 ms a pass at most. Works with and without `STRATA_D3_DMA_EARLY`. | unset |
+| `STRATA_D3_SPEC_YIELD` | **on**, `1`: 64, 96 and 128 GB PCs with one card (`STRATA_D3_SPEC_YIELD=0` turns it off) | exact in what is computed; written text can change with where experts lie, as with every cache change | PCs with experts on the drive (64-128 GB), while writing: most experts read ahead are not needed. Off, those reads share the drive with the needed ones, and a layer that waits for an expert read ahead waits for everything queued before it. `1` = that expert goes first (or, if its read has not begun, the layer reads it itself with its other ones), no read ahead starts while needed experts are being read, and queued reads for a layer that has run are dropped. Works with and without `STRATA_D3_SPEC_LEARN`. | unset |
+| `STRATA_ARENA_EXCLUSIVE` | off | same weights and prompt results; written text can change with where experts lie, as with every cache change; not measured yet | PCs with experts on the drive (64-128 GB): an expert on the GPU gives its RAM copy to one just read from the drive, and is copied back to RAM before a prompt needs its place on the GPU. `1` = on; does nothing when every expert is in RAM. One log line per prompt that takes GPU memory. | unset |
+| `STRATA_BM_PREFILL_READAHEAD_MIB` | 768; **1536** where the line above is on | exact | The size of that read-ahead's two pinned pieces in MiB: how much of the next layer is read early. A layer of a long prompt needs about 1.9 GiB from the drive on a 64 GB PC (UD-IQ1_M). `1536` with `MIMO_CHUNK_STAGE_MIB=256` pins as much RAM as `768` with 1024. | unset |
+| `STRATA_PREFILL_READAHEAD_FIT` | **on** with 64 GB of RAM (24 GB card, 1214's UD-IQ2_XXS or UD-IQ1_M), else off | exact | `1`: when Windows refuses the pinned memory for that read-ahead (two pieces of 768 or 1536 MiB), it asks for half as much, down to 8 experts, and does not turn the read-ahead off until the next start. It leaves at least 256 MiB of the pinned memory free for the reads that refill the expert cache, and starts one layer later in the first prompt. | unset |
+| `STRATA_IQ_DOWN_MT` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | CPU experts: from two tokens on, the down rows of IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ1_S and the gate / up rows of IQ1_S unpack each weight block once for the whole group instead of once per token (one core, random weights: 1.4-2.0 times as fast at 2 tokens, 1.9-2.6 at 3). The same bits as before (`iq_avx2_parity`). Needs a CPU with AVX2; not used on AVX-512 CPUs or in the older-CPU builds. | `=0` |
+| `STRATA_POOL_DEP` | **on**, `1`: all PCs with one card (`STRATA_POOL_DEP=0` turns it off) | exact | CPU experts: a layer's experts run as one batch in which each expert's down rows wait only for its own gate / up rows, instead of all experts waiting for each other in between (after Strata). The pool alone: 2-4% less time from two experts a call on, nothing with one. In the engine it is measured together with `STRATA_CPU_SHARE_FIRST`. The same bits (`test_ds41_pooldep`). | unset |
+| `STRATA_IQ_FAST` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | CPU experts in IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ1_S: rows for a single token, which most CPU experts of a writing pass are, run on the engine's own AVX2 kernels instead of ggml's where those are faster (per core: on performance cores all five, on efficiency cores IQ2_S), and performance cores read the codebooks with gather instructions, also for groups of tokens. The CPU pool alone, i5-13600K with an engine running beside it, random weights: 7-16% less time with one token an expert. From two tokens on only the gate / up rows gain by themselves (about 5% in IQ2_S, nothing in IQ1_S with IQ2_XXS down rows); with `STRATA_IQ_DOWN_MT=1` as well, IQ1_S / IQ2_XXS at two tokens took 12% less than with that switch alone. The same bits (`iq_avx2_parity`). Needs a CPU with AVX2; not used on AVX-512 CPUs or in the older-CPU builds. AMD and older Intel CPUs take only the IQ2_S part (not measured there). | `=0` |
+| `STRATA_DOWN72` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | GPU experts with 2304 hidden values (V4.1): the down rows of Q2_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S and IQ2_S run four to a warp instead of one (after Basalt, MIT). `native_expert_bench --bytes` compares every output byte with the usual kernel. | `=0` |
+| `STRATA_GU2` | **on**, `2`: all PCs with one card (`STRATA_GU2=0` turns it off) | meant to be exact | `1`: GPU experts with 5120 model values (V4.1): the gate / up rows of IQ1_S, IQ2_XXS and IQ2_S run two to a warp instead of one, so one read of the activations serves both rows and the codebook sits in the GPU's shared memory once per 16 rows (after Basalt, MIT; IQ2_S is ours). `2`: the same with fewer steps for the signs of IQ2_XXS. `native_expert_bench --bytes` compares every output byte with the usual kernel. The gate / up kernel alone, `1` on an RTX 3090 with random weights, three experts of one token: IQ2_XXS 22% less time, IQ1_S 38% | unset |
+| `STRATA_LOOKUP_GLOBAL` | off | exact (drafts only), speed not measured yet | The lookup drafter (`STRATA_SERVE_LOOKUP`) also searches the tokens of earlier requests, prompts and replies, not only this conversation: a regenerated answer, a file another chat saw, an earlier tool result. `STRATA_LOOKUP_GLOBAL_MIB` (256; 1 to 16384) caps the RAM it takes, the oldest requests are dropped first; the engine writes none of it to a file and it is gone when the engine stops. Every copied token is verified, so the sampling stays exact; the text a given seed writes can move with the verify width. One pool for everybody the server serves: nobody sees another user's text, but a reply that repeats it comes out faster, so leave it off where even that must not show. The log line is `lookup global:` (counts only). | unset |
+| `STRATA_THINK_FIRST` | off | changes the text; not measured in the engine yet | `=N`: the first N thinking tokens of a reply are written with a gentler route bias, `STRATA_THINK_FIRST_BIAS` (default 0.10; never more than the bias the request would get anyway), then the normal one takes over. `STRATA_THINK_FIRST_BIAS_FILE` sets the penalty on experts that sit on the drive for the same tokens (unset: unchanged). With both at 0 those tokens route exactly, and the light-expert skip rests too. A reply without thinking, and a request with its own route bias, are not touched. The log says when it starts and ends (`STRATA_THINK_FIRST`). Test: `test_ds41_think_phase`. | unset |
+| `STRATA_FOCUS` | off | changes the answers; at strength 0.3, 76 of 80 test questions right instead of 79, 8% fewer tokens | `=<file>` (in `ds41-paths.bat`): a steering file that shortens the thinking. For some layers it holds a vector that is added to the attention output of every token, in prompts and in writing: the model's mean state shortly before it stops thinking, minus its mean state in the rest of the thinking (Concept Country's method). The file format is that of Xolotl's Focus; no file comes with this engine. `STRATA_FOCUS_STRENGTH` (0 to 2, default 1) scales it, and `"strata_tune": {"focus": 0.5}` does so for one request (0 = without it). Prompts read at another strength are not reused, so such a request reads its prompt again; a saved prompt on the drive (`STRATA_PROMPT_DISK`) belongs to the start's strength. A file whose size, layers or checkpoint (`1214` or `1017` in its name) does not fit is refused, the log says why, and the model runs without it. The file does not say which quant it was made with. The log line is `focus: on: ...`. To make one of your own, `ds41_generate --focus-capture <cases> --focus-out <file>` reads finished answers and writes the mean states of token ranges (the formats are in `ds41_focus_capture.hpp`; not run on the card yet). Test: `test_ds41_focus`. | unset |
+| `STRATA_FOCUS2` | off | changes the answers; both files at 0.3: 40 of 40 test questions right, 9% fewer tokens, about what `reasoning_effort` medium saves without it. Xolotl's users found everyday writing with such steering worse more often than better (12 tasks, 24 comparisons: 15 worse, 5 better, 4 the same) | `=<file>`: a second steering file in the same format, whose vectors are subtracted: the state of checking again after the answer is known. It works alone or beside `STRATA_FOCUS`; `STRATA_FOCUS2_STRENGTH` (0 to 2, default 1) scales it, and `"strata_tune": {"focus": 0.3, "focus2": 0.3}` sets both for one request. State computed at other strengths is not reused. No file comes with this engine | unset |
+| `STRATA_HOST_SIMD` | `1` (Windows launcher) | exact, measured with the other six: writing +11% | The decode loop's scans over a whole vocabulary row run with AVX2 instead of one entry at a time: the draft gate's features (`STRATA_DSPARK_LGATE`; 0.5-0.7 ms to 0.1-0.3 ms a pass in the microbenchmark) and the sampler's top-256 search (0.17 to 0.03-0.06 ms a verified row), and at temperature 0 the row's largest entry (0.26 to 0.01-0.04 ms a row). The mean of the residual streams the drafter reads uses it too (0.11 to 0.01-0.04 ms at 3 rows), and the per-pass route bias (`STRATA_BIAS_REFRESH`) reads each layer's residency tables directly (0.10-0.17 to 0.02-0.04 ms). The same bits as the plain loops (`test_ds41_hostscan`), so the same text. A CPU without AVX2 keeps the plain loops. The log line is `host scans:`. | `=0` |
 | `STRATA_VRAM_RECORD` / `STRATA_VRAM_REPLAY` / `STRATA_VRAM_TRACE` | off | measurement only | Record the VRAM budget readings of one run and replay them in another, so expert placement (and so the text) is pinned for an exactness A/B. |
+| `MIMO_CHUNK_PROF` | off | measurement only | `=1`: after each prompt, where its expert time went, and (`refill prof:`) the time between its last batch and the reply: the cache's VRAM, the experts' copies, the drafter's reload |
 | `STRATA_DSPARK_TRACE_X` | off | data collection | With `STRATA_DSPARK_TRACE`: extra trace fields for refitting the learned gate (pass ms and rows, think flag, the previous row's target entropy, the gate's width, per-draft top-4 mass, tv = sum min(p, q), p of the drafter's top choice). No output change. | unset |
+| `STRATA_DSPARK_TAP` | off | data collection | A file that gets every drafter call (the model's states it was given, positions, random numbers, drafts, confidences) and, for every pass, the 64 likeliest words of the model and of the drafter at each draft; about 0.2 MB a pass. `test_ds41_dspark --tap` makes the drafts again from it with a fresh window. Not a speed setting: it slows the run |
+| `STRATA_DSPARK_TAP_MIB` | 4096 | data collection | Where `STRATA_DSPARK_TAP` stops writing |
 | `STRATA_LOOKUP_YIELD` | `1` | all | A lookup copy (`STRATA_SERVE_LOOKUP`) is taken only when its offer times the request's copy hit rate beats the drafter's expected accepted drafts; the offer starts at 8 tokens and doubles to 16 after a fully accepted copy. Measured with the gate: agent turns decode +24% (+20% alone), writing +0.6%. | `STRATA_LOOKUP_YIELD=0` |
 | `STRATA_KEEP_FIX_GIB` | `2.8` | launcher | A follow-up read as one batch of up to 512 new tokens frees this much of the GPU's expert cache for its batch (was 4.3 GiB, calibrated on long batches), so more hot experts stay on the card. Placement changes, so the text can. Measured: agent short turns decode +6.4%, writing +0.6%; safe down to 2.3 GiB. | `STRATA_KEEP_FIX_GIB=4.3` |
+| `DS41_REPEAT_TEXT` | `auto` | launcher | The setting **Many questions about the same text** of the chat page's Setup tab, for `ds41-paths.bat`; it wins over the page. `on`: `STRATA_SHARED_PREFIX_FINE=1` and `STRATA_SHARED_PREFIX_TOP=1`, and with 60 to under 80 GiB of RAM room for what they keep: 2 GiB less of experts in RAM, `STRATA_SERVE_CACHE_GIB=1` and `STRATA_SHARED_PREFIX_GIB=0.5`; writing is up to about 3% slower there (measured: the same average speed over the runs, -3.4% +-5.5 per job). `off`: none of this. `auto` (the default): on with 96, 128 and 192 GB of RAM with one card, else off. With less than 60 GiB or a second card that holds experts, `auto` is off: not measured there. A `STRATA_` value, `DS41_ARENA_GIB` or `DS41_RAM_RESERVE_GIB` of your own wins. For programs that ask many separate questions about one text; the next message of a chat does not come faster. Measured with a text of about 9,000 tokens in the system message, UD-IQ2_XXS, RTX 3090, the limits of a 64 GB PC: first word of a very short question 7.98 -> 3.93 s, with one note to check 8.65 -> 4.88 s, with ten notes 8.23 -> 6.85 s; of a 96 GB PC: 5.10 -> 2.42, 5.32 -> 3.22 and 5.38 -> 4.45 s. | `DS41_REPEAT_TEXT=off` |
+| `STRATA_SHARED_PREFIX_FINE` | **on**, `1`: 96, 128 and 192 GB PCs with one card (the Setup page or `DS41_REPEAT_TEXT=off` turns it off) | launcher | Set by `DS41_REPEAT_TEXT`. `1`: a system + tools block gets its restore points on multiples of 64 tokens (`STRATA_ENC_CUT_STEP`) instead of 512, and two of them: at its end, and 128 tokens earlier for a prompt that goes on for fewer than 128 tokens. A prompt with a known block then reads 0-63 of the block's tokens again (128-191 for a very short question) instead of 128-639. The last 128 tokens of every prompt still run all layers, as in a full read; a resumed prompt is read in other batch shapes, so the text can change by rounding, as with `STRATA_SHARED_PREFIX`. Takes twice the RAM of one point (about 60 MB for a 15K block). Works with `STRATA_ATTN_HEADS` (before 12-27 it was silently off beside the launcher's 32): the point at the block's end is then saved by the first prompt that goes on for 128 tokens or more. The engine log says `shared prefix fine: on` (or `OFF:` and the reason), and `shared prefix: resumed at N` with N a multiple of 64. | unset |
+| `STRATA_SHARED_PREFIX_TOP` | **on**, `1`: 96, 128 and 192 GB PCs with one card (the Setup page or `DS41_REPEAT_TEXT=off` turns it off) | launcher | Set by `DS41_REPEAT_TEXT`; needs `STRATA_SHARED_PREFIX_FINE=1`. `1`: a short question (up to 127 tokens, at some block lengths up to 190) after a known system + tools block goes on at the block's very end, and nothing of the block is read again. The first such question saves the point; there are two or three kinds, by where the last 128 tokens of the prompt start (a multiple of 64), and each needs its own. Below 64 new tokens the question then runs as a chat's next turn does, but with the model's own choice of experts, as in a full read: only rounding differs. Up to five points a block (about 30 MB each for 15K tokens) within `STRATA_SHARED_PREFIX_GIB`. The engine log says `shared prefix: resumed at N of M (... top point)`. | unset |
+| `STRATA_DSPARK_KEEP_WINDOW` | off | launcher | Not measured yet. `1`: the drafter's window (the states of the last 128 tokens) is kept with each prompt's snapshot and with a block's top point (`STRATA_SHARED_PREFIX_TOP`). A prompt that goes on from there with fewer than 128 new tokens gets the states before them back; without it the drafter starts with the new tokens' states alone. Chats that simply go on keep their window either way. 0.75 MiB of RAM for each snapshot, shared with the point of the same prompt. Drafts are checked by the model, so only speed changes, and with sampling the exact words. The engine log says `serve: drafter window: N of 128 states at the start of the reply (M put back, from the snapshot)`. | unset |
+| `STRATA_LOG_FIRST` | off | test aid | `1`: the engine log shows the 20 highest logits after every prompt (token id and value), to compare two ways of reading one prompt. | unset |
+| `STRATA_CACHE_PARK` | off | launcher | Not measured yet. `1`: a prompt above `STRATA_SERVE_KEEP_MAX` (it takes the whole expert cache off the card) leaves the part of the cache's memory it does not need where it is, still filled, and gives only the rest back to Windows. Before the first word that part needs no new memory and no copy. The prompt itself is read as before, and the same experts end up on the card. `2`: the same, and every expert that was not copied again is compared with its source, byte for byte (slow, a test). `STRATA_CACHE_PARK_MORE_GIB=x` keeps x GiB more than the prompt's memory rule allows; if a buffer then does not fit, all of it is given back. | `STRATA_CACHE_PARK=0` |
+| `STRATA_ARENA_PROMPT_FIRST` | off | launcher | Not measured yet. `21`: with every expert in RAM, the experts of layers 0-20 come first in the engine's memory. Windows lets the graphics card read only about half of the RAM directly, and a long prompt needs nearly every expert of these layers, so it no longer waits for the slow copies. While writing, experts of the later layers come from the slow part more often, and the text can change. | `STRATA_ARENA_PROMPT_FIRST=0` |
+| `STRATA_KEEP_COUNT` | **on**, `1`: 128 and 192 GB PCs with one card of 20 GB or more (`STRATA_KEEP_COUNT=0` turns it off) | launcher | `1`: a prompt short enough to be read beside the kept expert cache takes the card memory its buffers really need instead of a fixed 4.3 GiB (2.8 up to 512 tokens), so fewer experts leave the card and have to come back before the first word. The need is counted from the buffers and at least 1 GiB stays free beside them; it never takes more than the fixed rule. With all experts in RAM and 256 MiB copy pieces: about 230 more stay at 1,000 tokens. Placement changes, so the text can. | `STRATA_KEEP_COUNT=0` |
+| `STRATA_CHUNK_CPU_SHARE` | **on**, `1`: 128 and 192 GB PCs with one card of 20 GB or more (`STRATA_CHUNK_CPU_SHARE=0` turns it off) | engine | Needs `STRATA_CHUNK_CPU`, which the Windows launcher sets for PCs with 110 GB of RAM or more. `1`: how many of a prompt layer's experts the processor computes. Without it these are the ones that at most 3 of the layer's tokens need (6 in prompts over 1,024 tokens); with it, as many as make the processor and the copies to the card end together, first the ones whose copy is slow because Windows could not pin their RAM. The speeds are measured while prompts are read. Estimated from recorded expert choices: first word 7-12% sooner at 1,000 to 7,500 tokens. The split follows the measured speeds, so the same prompt can round differently from one run to the next; `2` keeps the starting speeds and treats all RAM as pinned, so the split depends only on the prompt and on which experts the card already holds. | `STRATA_CHUNK_CPU_SHARE=0` |
 
-`STRATA_CPU_SHARE_FIRST` was on in a release candidate and is off again: with expert placement pinned it still
-changes the text, and its gain was measured on another build.
+**3-bit files (Windows launcher).** On by default for 1214's UD-IQ3_XXS only:
+
+| RAM | Settings | Measured (general / code + maths) |
+|---|---|---|
+| 192 GB | route bias 0.15, experts on the drive avoided in answers too, skip 0.1, prompt batch 16384, `STRATA_PIN_LIVE=4`, `STRATA_D3_SPEC_YIELD=1`, `STRATA_FG_PART_DMA=1` | 35.6 tok/s, 94.8 / 96.7% agreement, 8,000-token prompt: first word after 11.7 s |
+| 128 GB | route bias 0.2, experts on the drive avoided in answers too, skip 0.1, prompt batch 16384 | 27.3 tok/s, 94.3 / 96.8% agreement, 8,000-token prompt: first word after 18.3 s |
+| 96 GB | route bias 0.2, experts on the drive avoided in answers too, nothing skipped, prompt batch 16384, `STRATA_PIN_LIVE=4` | 23.7 tok/s, 94.4 / 96.5% agreement, 8,000-token prompt: first word after 21.2 s |
+| 64 GB | route bias 0.15, experts on the drive avoided in answers too, nothing skipped, prompt batch 16384, `STRATA_PIN_LIVE=4` | 17.6 tok/s, 8,000-token prompt: first word after 26 s, agreement not measured at 0.15: 94.3 / 97.1% at 0.10 and 94.2 / 96.4% at 0.20 |
+
+Other files and RAM sizes keep the usual settings; the wide batch needs a card of 24 GB.
+Their experts are about 1.4 times as large as UD-IQ2_XXS's,
+so fewer lie on the card and in RAM and each missing one takes longer to fetch.
+`DS41_BIG_PROMPT_BATCH=1`: files with bigger experts (UD-IQ3_XXS; UD-Q2_K_XL and up have not been tried this way) read prompts in batches as wide as other
+files do, not at most 2,048 tokens (UD-IQ3_XXS) or 4,096. A long prompt then passes over the experts fewer times. A number
+above 1 is the widest batch; the engine still takes only what fits the free VRAM, and `DS41_PROMPT_BATCH` wins. If a long prompt
+ends with an out-of-memory message, take it out again.
+`DS41_BIAS_3BIT=0.20` (up to 0.3): 1214's UD-IQ3 files get this route bias in place of 0.10, while thinking and in the answer, and
+experts on the drive are avoided in answers too. `DS41_SKIP_3BIT=0.20` (up to 0.3): light experts that are not on the card are
+left out below this share of a token's weight instead of 0.1; `none` leaves nothing out. Both change answers. `0` in any of the
+three is 1214's usual setting. A route bias of your own (`DS41_ROUTE_BIAS`),
+Most exact and a saved Quality win over them.
+On a 192 GB PC 1214's UD-IQ3_XXS keeps 147 GiB of experts in RAM (other files with bigger experts: 158), as measured, so that more
+RAM stays free; `DS41_ARENA_GIB` changes it.
+
+`DS41_SMALL_CARD_PROMPTS` (Windows launcher, on for cards of 10 to under 20 GB, `0` turns it off; measured on an RTX 3060 with a 128 GB PC's settings: 8,000 tokens in 33 s instead of 97 s): without it a 12 GB card
+reads a prompt 512 tokens at a time, and every such piece copies nearly all experts to the card. The switch frees room for wider ones:
+copy pieces of 256 MiB, the wide layout from 513 tokens with its memory counted, the context's memory for 131,072 tokens at first, and
+the processor's share only for batches of up to 1,024 tokens. On that RTX 3060 4,228 tokens fitted at once with the drafter set up, 4,937 without. Not with files whose
+experts are bigger than UD-IQ2_XXS's. A variable of your own wins.
+
+`STRATA_PIN_LIVE` (`4` on PCs with 60 to under 200 GiB of RAM; off everywhere else): Windows lets a program pin only
+about half of the RAM for the GPU, and an expert in the other part always runs on the CPU. With this switch the experts
+a conversation keeps using move into the pinned part while it writes, and unused ones move out. The launcher sets it
+only for UD-IQ2_XXS (and 1214's UD-IQ3_XXS where the table above says so) on one card, with the drafter and without `DS41_LOW_RAM`: below 170 GiB for 1017 and 1214 on 20 GB
+or more, from 170 GiB for 1214 on a card of 24 GB or more; and for 1214's UD-IQ2_XXS and UD-IQ1_M with 60 to under 110 GiB on such a card. The
+weights are the same, but the text a seed writes can change from run to run. `set STRATA_PIN_LIVE=0` turns it off; it
+does nothing together with `STRATA_IDLE_PREFETCH`.
+
+`STRATA_SUM_ONE=1` (on by default: all PCs with one card; `STRATA_SUM_ONE=0` turns it off; NVIDIA): after each layer the card adds up the experts of all the pass's tokens in
+one step and reads the processor's results straight from pinned RAM. The bytes are the same.
+
+`STRATA_SHEXP_EARLY=1` (on by default: all PCs with one card; `STRATA_SHEXP_EARLY=0` turns it off; NVIDIA): while writing with drafts, each layer's shared expert is
+started while the PC still waits for the layer's routing, not after it. The same work in the same order on the card (exact);
+expected: 0.5-0.9 ms less per pass of about 57 ms.
+
+`STRATA_READ_TOGETHER=2` to `4` (off, a prototype, not measured yet; one card, needs `STRATA_SHARED_PREFIX_FINE=1`): requests
+that wait at the same time and whose start is already kept (the same rules and file, for example) have their new tokens read
+in one batch, so that each layer copies the experts they share once. The answers are still written one after the other.
+A prompt that needs more card memory for the conversation than there is (`STRATA_KV_START`) is read in its own turn.
+Text only, without a JSON schema, and only requests with the same API key. The others may add 2,048 new tokens or four times
+the first one's. Nobody waits for a request that is not there yet (`STRATA_READ_TOGETHER_MS=60` would, for 60 ms).
+`"strata_tune": {"read_together": false}` keeps a request out. The log says `read together: ...` whenever it acts.
+
+`STRATA_XQ_EARLY=1` (off, not compiled or measured yet; NVIDIA, needs `STRATA_SHEXP_EARLY=1`): the card prepares the input
+of a layer's experts from its own copy while the PC still waits for the layer's routing. Without it the PC sends that input
+back to the card after the routing. The bytes are the same.
+
+`STRATA_CPU_SHARE_MID=1` (off, not compiled or measured yet; NVIDIA, needs `STRATA_D3_DMA_EARLY`): while writing, the processor
+starts on its experts as soon as a layer's copies are sent, before the card's steps that wait for those copies. The same
+arithmetic on the same input. `STRATA_CPU_SHARE_FIRST` starts it even before the copies.
+
+`STRATA_TAP_ASYNC=1` (on by default: all PCs with one card; `STRATA_TAP_ASYNC=0` turns it off): the three states the drafter reads near the end of a pass come to the host
+without stopping the card. The bytes are the same.
+
+`STRATA_JOIN_COPIES=1` (off, not measured yet): between two passes the engine tells the card which experts it holds, layer by
+layer, and reads back a few single numbers. With this switch each group is one copy instead of 20 to 40. The values are the same.
+
+`STRATA_INDEXER_CAND=1` (off, not measured yet; NVIDIA, 4-bit index keys): DeepSeek's layers after the 20th choose the past
+positions they attend to from 2,048 blocks of 8 that layer 20 picked. With this switch they score only those blocks instead of
+every position. It saves work above 16,384 tokens of context and chooses the same positions, so the results are the same. It
+takes 4 bytes of the card for each token of the context size.
+
+`STRATA_PF_AHEAD=0.8` (off, not measured yet; NVIDIA): while a layer's experts run, the card predicts which experts the next
+layer needs. Those it is at least that sure of (0 to 1) and does not hold are copied behind the current layer's own copies,
+at most `STRATA_PF_AHEAD_N` of them (1). They replace guesses the next layer would have made, so there is hardly more
+traffic. It takes about 60 MB more of the card. The weights are the same, but the text can change, because other experts stay
+on the card. The idea is from Xolotl-Ada (MIT).
+
+`STRATA_EXPERTS_SKIP_DRIVE=0.13` (off, not measured yet; changes answers): for PCs whose RAM does not hold all experts. An expert
+that is neither on the card nor in RAM has to be read from the drive, which takes several times as long as one from RAM. With this
+switch a word goes without it when its share of the word's routing weight is below this number (0 to 1). Experts in RAM keep
+`STRATA_EXPERTS_SKIP_W`'s rule, which also goes on for the drive's, so a number at or below that one does nothing. A word always
+keeps its heaviest expert, and this rule stops where half of its weight would be gone; what is left is not scaled up. An expert
+that an earlier word of the same pass reads anyway stays. One that is only being read ahead counts as on the drive: the
+guesses depend on later drafted words and on the drive's timing, and neither may change a word's experts. Only while writing; off
+in requests with exact routing. Per request: `"strata_tune": {"experts_skip_drive": 0.13}` (0 = off); that needs
+this switch or `STRATA_EXPERTS_SKIP_W` in the start's settings, which 1214 has except with UD-IQ2_XXS or a 1-bit file under 110 GB of RAM. The log line `skip_drive (rq N)` gives the reads saved and the weight left out.
+
+`STRATA_EXPERTS_SKIP_ROWS=0.08` (off, not measured yet; changes answers slightly): a pass checks the next word and a few
+drafted ones, and drafted words are often thrown away. A drafted word then goes without an expert the card does not hold when
+the expert's share of the word's routing weight times the word's chance to be kept is below this number (0 to 1). The next
+word itself keeps `STRATA_EXPERTS_SKIP_W`'s rule. All the skips together (`_SKIP_W`, `_SKIP_TOPP`, `_SKIP_ROWS`, `_SKIP_DRIVE`)
+never take more than half of a word's weight; at `STRATA_EXPERTS_SKIP_W=0.10` alone that limit is never reached. The
+chance is learned from the drafter's confidence while writing. Off in requests with exact routing. With
+`STRATA_ROUTE_TRACE_W=1`, `STRATA_ROUTE_TRACE` also records each word's routing weights and its chance.
+
+`STRATA_HC_ONE=1` (on by default: all PCs with one card; `STRATA_HC_ONE=0` turns it off; the same sums in another order, so an answer can change in rare close calls): each layer
+mixes its four streams twice, with a norm over 20,480 values, a product with 24 rows and two small steps, five programs on the
+card each time. With this switch two programs do all of it for the next word and its drafts. Prompts keep the separate steps.
+`test_ds41_hcmix --cuda --one` checks both ways against exact numbers and prints their times.
+
+`STRATA_KV_START=131072` (off, not measured yet; same answers up to which experts are on the card): the memory of the conversation
+(the compressed KV and the search keys) takes graphics memory for that many tokens at first, not for the whole `--ctx`. With a
+context of 1M tokens and `--kv-fp4` that leaves about 0.8 GB more for experts. When a request may run past it (prompt + the most
+tokens its answer may have), the expert cache closes, the memory grows to the next power of two and the cache opens again,
+smaller. That happens before anything of the request is read, never during an answer; it copies nothing, takes about as long as
+the cache needs to open after a long prompt, and happens at most a few times in the life of the engine: it does not shrink
+again. If the card has no room, because another program took it, that request is refused with a message; the conversation stays, and
+shorter requests go on. Needs one card, the prompt batch and no `--slots`. For tests only: `STRATA_KV_NO_ROOM=65536` makes every
+growth past that many tokens fail half-way, as on a full card.
+
+`STRATA_LATE=0.15` (off, not measured yet; changes answers slightly; NVIDIA, one card): an expert the card does not hold makes
+its layer wait. With this switch the light ones no longer do: the processor works them out while the card already runs the next
+layer's attention, and their result is added to that layer with the weights of the layer it belongs to. What that one layer does
+in the meantime does not see it: its attention, the keys and values it stores for later words, the choice of its experts and the
+input they get. All layers after it do. An expert is late when its share of the word's routing weight times the word's
+chance to be kept is below this number (0 to 1). `STRATA_LATE=0.15/0.08/2` also sets the limit for words sure to be kept (the
+next word; without it half of the first number) and the most late experts a layer (1 to 8; 2). What `STRATA_EXPERTS_SKIP_W` or
+`STRATA_EXPERTS_SKIP_ROWS` leaves out stays out: below their limit an expert is skipped, between the two it is late (so a limit
+at or below theirs does nothing). Never in
+the last four layers (nothing would add them, or the drafter reads their state), nor in requests with exact routing. Each request
+logs how many were late, how long their work ran beside the attention, and how long the next layer still waited. It does not work
+with `STRATA_X3B`, `STRATA_DEFER` or `STRATA_TIER_BATCH=0`, and works best with `STRATA_SPLIT_LIVE=1`. `STRATA_LATE_DROP=1` picks
+the same experts but never computes them, for comparison.
+
+`STRATA_SCORE_ARMS=today,late:late=0.2/0.13/2,mix:rows=0.08+late=0.2` (off; for `--score-cases` only): compares settings in one start.
+Each text is read once with the start's settings to fill the card's expert cache, then once by each named setting while that
+cache and the experts in RAM stay as they are, in changing order. So the settings are compared on the same experts, which two starts never have. The keys
+are `w` (`STRATA_EXPERTS_SKIP_W`), `rows` (`STRATA_EXPERTS_SKIP_ROWS`), `drive` (`STRATA_EXPERTS_SKIP_DRIVE`), `file`
+(`--route-bias-file`, for thinking and answer; needs `STRATA_SCORE_LIKE_SERVE=1`), `late` (`STRATA_LATE`) and `drop` (`STRATA_LATE` with
+`STRATA_LATE_DROP=1`); the first column of the output is the setting's number times 1000 plus the text's number.
+
+`STRATA_ROUTE_BIAS_ROWS=0.05/0.25` (off, not measured yet; changes answers slightly): while writing, experts on the card get a
+small bonus when the model picks its experts (`--route-bias`, 0.10), the same for every word of a pass. With this switch the
+next word has its own bonus (the first number, from 0), and a drafted word gets more of the second number the less likely it is
+to be kept. Copies are then saved where a wrong pick is most likely thrown away. A word copied from the text (`STRATA_SERVE_LOOKUP`)
+has no known chance: it gets the first number, but at least the usual bonus. Off in requests with exact routing; a request
+with its own `route_bias` scales both numbers. `0/0` means no bias at all (a copied word gets none either): only the skips above save
+copies, and they stay on although nothing is favored, which `--route-bias 0` would not do (that is exact routing). `--route-bias`
+must stay above 0. A request's `route_bias` then says how much may be given up: the start's value is the start's settings, a lower
+one lowers the limits of `STRATA_EXPERTS_SKIP_W`, `_SKIP_ROWS` and `_SKIP_TOPP` step by step to half, a higher one adds the
+difference as a bias, and 0 skips nothing. The switch does not work together with `STRATA_RB_MARGIN`, `STRATA_RB_SMART` or
+`STRATA_BIAS_TOP`. Prompts, with or without pictures, never use it. `STRATA_ROUTE_TRACE_W=2` also records the best experts'
+scores of each word.
+
+`STRATA_SKIP_SOUND=1` or `2` (off, not measured yet; changes answers slightly): what the skips above count as missing. Without
+it, an expert that is just being copied as a guess counts as held. The guesses are made from all the words of a pass, drafted
+ones included, so whether a word goes without an expert can depend on the draft it is about to check. With `1` only an expert
+with a place on the card counts as held. With `2` a word also keeps the experts that would have been guessed from the words up
+to it alone, copied or not (needs `STRATA_D3_PF_NOISYOR=1` and `STRATA_D3_PF` above 0; passes of more than 8 words behave as
+with `1`). Copies sent early by `STRATA_PF_AHEAD` or `STRATA_PF_EARLY` do not count as held in either mode.
+`STRATA_EXPERTS_SKIP_ALLROWS`, `STRATA_EXPERTS_DROP_MISS` and `STRATA_BIAS_TOP` still look at all words of a pass, so with one
+of them on, a word's experts can depend on later drafts whatever this setting is.
+`STRATA_SKIP_SOUND_STATS=1` counts how often the rules differ, also with the setting off.
+
+`STRATA_ACCEPT_LENIENT=0.5` (off, not measured yet; changes answers): a drafted word that the exact test refuses is kept anyway
+when the model gives it at least this many times the chance of its most likely word (0 to 1; lower keeps more). More words come
+out of a pass, and the text leans a little towards the drafter's choices. `STRATA_ACCEPT_LENIENT_ANSWER` sets another value for
+the answer; without it the first one holds for the thinking and the answer. Per request: `"strata_tune": {"accept_lenient": 0.5,
+"accept_lenient_answer": 0.3}`, where 0 is off and `accept_lenient` alone sets both. Always exact: temperature 0, exact routing,
+text copied from the context, and how often a control token comes (the end of the thinking or of the reply, a tool marker). What `top_p`, a schema or a
+penalty rules out is never kept. The chances are those after the temperature. The log says `serve: lenient: ...` after each
+reply: how many words were kept only by this rule, and their mean chance. Expected from recorded passes: 6% more words a pass at
+0.5, 7% at 0.3.
+
+`STRATA_LAYER_SCAN=none,e,a12,e3+a5` (a measurement, off; only with `--score-cases`): the scorer reads all its texts once for
+each entry, with layers going without their routed experts (`e`), their attention (`a`) or both (`b`): a letter alone tries every
+layer in turn, a letter with a number that layer, `+` takes several out at once, `none` is the whole model. Prompts are always
+read by the whole model. Nothing gets faster by it: the engine still computes everything and leaves the result out. The first
+column of the scores is 1000 x the entry's number + the text's. `STRATA_LAYER_SCAN_MINUTES=48` begins no entry that would end
+later, but keeps time for a `none` at the end. Needs `STRATA_X3=0` and no `STRATA_X3B` or `STRATA_DEFER`.
+
+`STRATA_LRU_FREQ=0.9` (on by default: all PCs with one card of 20 GB or more; `STRATA_LRU_FREQ=0` turns it off; NVIDIA): the expert that gives up its place on the card is the one used least in
+the last passes, not the one whose last use is oldest, and a new expert takes the place only when it was used at least as much.
+The number (0.5 to below 1) is how much a use still counts one pass later. The experts used most lately are copied first. The
+weights are the same, but the text can change, because other experts stay on the card. Replayed on recorded passes: 5% fewer
+missing experts.
+
+`STRATA_PF_EARLY=1` (off, not measured yet; NVIDIA): while a layer waits for experts the card does not hold, the next layer's
+likeliest expert is copied once that layer's own copies are done; the next layer still makes a guess of its own. The
+prediction runs after all of the layer's work is sent, only in layers that wait, and is dropped when the layer is ready
+first. When fewer than half of these copies are used it holds most of them back until they pay again (`early:` line in the
+engine's log). In replays of recorded passes it saves about 1.5 ms of a 46 ms pass. It needs the launcher's
+`STRATA_D3_PF_NOISYOR`, `STRATA_D3_PF_ASYNC` and `STRATA_D3_DMA_STREAM`, works best with `STRATA_CPU_SHARE_FIRST` and
+`STRATA_POOL_DEP`, takes about 60 MB of the card and replaces `STRATA_PF_AHEAD`. The weights are the same, but the text can change, because other experts stay on the card.
+
+`STRATA_FEWROW_IL=1` (off, not measured yet; NVIDIA): a pass over 2 to 4 tokens (writing with 1 to 3 drafts, and a prompt's
+last piece when it is that short) reads DeepSeek's dense matrices with
+a kernel that takes 2 to 4 tokens at once. The sums are added in another order, so results can differ in the last bits.
+`STRATA_MMVQ_IL_ROWS` chooses where it is used.
+
+`STRATA_CPU_SHARE_FIRST=1` (on by default, with `STRATA_POOL_DEP=1`: all PCs with one card; `STRATA_CPU_SHARE_FIRST=0` turns it off): the processor starts on its part of a layer's missing
+experts before the copies and card launches of that layer are sent, instead of after them. It was on in a release
+candidate and went off because it changed the text. The cause was a mistake: together with `STRATA_D3_DMA_EARLY` the
+processor worked on the previous layer's input. That is fixed in 1.0; the arithmetic is now the same as with it off.
+`STRATA_SPLIT_CLOCK=1` (off, not measured yet; needs `STRATA_CPU_SHARE_FIRST`, `STRATA_SPLIT_LIVE` and `STRATA_POOL_DEP`): the
+processor notes when it is done, so that the time the PC needs to start the card's work is not counted as the processor's when
+the split is chosen. Placement changes, so the text can.
 
 Opt-in (off unless you set them; `set NAME=...` before starting):
 - `STRATA_EXPERTS_DROP_MISS=5`: **experimental fast mode.** A routed expert of rank 5 or 6 is skipped when it is not
@@ -2110,6 +2513,21 @@ Opt-in (off unless you set them; `set NAME=...` before starting):
   (inside one run's noise, but lower), so it is not a default.
 - `STRATA_EXPERTS_USED_DECODE=5` / `4`: decode with 5 or 4 of the 6 routed experts per token (+1.9% / +9.4% at 192 GB,
   +7.3% / +10% at 64 GB). A quality trade: one 99-question bake-off each scored 54 and 53 against 56.
+- `STRATA_PROMPT_DISK=<folder>` (a full path, e.g. `D:\strata-prompts`): the restore points of `STRATA_SHARED_PREFIX` (a
+  coding agent's system prompt and tools) are also kept as files, so after a restart the first request with the same block
+  loads it instead of reading it again. Not measured yet.
+  - **Private data:** each file holds the text of that block (as token ids) and the model's state for it, unencrypted.
+    That state can include a small leftover of the chat processed before it (window rows of the later layers, about the last
+    hundred tokens; not its text).  Choose a folder that only you can read and that is not synced or shared. Nothing is written unless you set this.
+  - **To remove it:** delete the `*.spd` files in that folder (at any time; and any `*.part`, a write that was cut off), or start once with
+    `STRATA_PROMPT_DISK_GIB=0`, which deletes them and writes none. Unsetting `STRATA_PROMPT_DISK` stops using the
+    files but does not delete them.
+  - `STRATA_PROMPT_DISK_GIB` (default 8) limits the folder's size, least recently used files out first; at least 1 GiB of
+    the disk is always left free. `STRATA_PROMPT_DISK_MIN` (default 1024): shorter blocks are not written.
+  - A file is only used by the same engine build, model files, settings, context and prompt batch, and only when every
+    token is the same; anything else, and any damaged file, means the prompt is read as usual. The engine's log says
+    `prompt disk: ...` for each file written, loaded or refused, and at start one hash per part of the setup, so two
+    logs show what changed. It stays off with `STRATA_SHARED_PREFIX=0` and with `--bias-prompt`.
 - `STRATA_IDLE_PREFETCH=1`: prefetch copies in chunks only while no demand copy waits (measured: the GPU stalled
   12.6 ms a pass on prefetch copies at 192 GB), drained at the `--arena-adapt` sync points. Not recommended:
   6-13% slower (it copies ~480 MB a pass, of which 42% is used).
@@ -2118,9 +2536,57 @@ Opt-in (off unless you set them; `set NAME=...` before starting):
   inside an armed gate. `STRATA_X3B_SKIP_ENGRAM=1` keeps the Engram layers on the normal path. Not recommended:
   in our last test a gate still timed out mid-run (the watchdog opened it) and it was not faster.
 - `STRATA_GATEUP_FUSE=1`, `STRATA_QFUSE=1` (exact with placement pinned, no measurable gain), `STRATA_PROMPT_FUSED=1` (fused
-  prompt-expert kernels: no gain on a 3090, rounding differs), `STRATA_SHARED_PREFIX=1` (redundant with the ordinary
-  prefix cache), `STRATA_CPU_Q8_1=1` (the CPU pool rounds activations as the card does), `STRATA_GPU_TIER_STATS=1`
-  (measurement).
+  prompt-expert kernels: no gain on a 3090, rounding differs), `STRATA_CPU_Q8_1=1` (the CPU pool
+  rounds activations as the card does), `STRATA_GPU_TIER_STATS=1` (measurement).
+
+Off, not measured yet: `hold=<id>`, a key of the engine's `GEN` line (the server sends it, there is nothing to set; without it nothing
+changes). `STOP hold` instead of `STOP` then pauses the answer: the engine keeps its whole state in RAM (about 2 KB a token plus
+some tens of MiB), and a later request with the same id and the same tokens goes on from there without reading anything again and
+with the same random draws. Tokens that were written but not read by the server are sent again. Held answers count in
+`STRATA_SERVE_CACHE_SLOTS` / `STRATA_SERVE_CACHE_GIB`; one that was dropped is read again as a normal request. Not for requests with pictures.
+**With the Windows launcher's settings the text after a pause is not word for word what it would have been without one.** It is still
+a valid answer of the same model and sampling settings. Two causes: `STRATA_DSPARK_GATE`, `STRATA_DSPARK_LGATE` and
+`STRATA_LOOKUP_YIELD` (all on in the launcher) choose the number of drafts from measured times and from a calibration that all
+requests share, and the other requests move experts between VRAM and RAM, which the route bias and the rounding follow.
+To compare word for word, start with `STRATA_DSPARK_GATE=0`, `STRATA_DSPARK_LGATE=0`, `STRATA_LOOKUP_YIELD=0`, without
+`STRATA_DSPARK_CALIB` and `STRATA_LOOKUP_GLOBAL` (off unless you set them; the second shares tokens between requests), send
+`route_bias=0 route_bias_file=0`, and resume with no request in between. Even then the engine may move experts, so a
+difference by rounding is possible.
+
+Off, not measured yet: `STRATA_SERVE_ROLLBACK_TAIL=1` (needs `STRATA_SNAP_TAIL`). A request that leaves the last answer further
+back than `STRATA_SERVE_ROLLBACK` allows (the answer after a cut-off thinking) resumes at that point from the live
+window tail, up to about 1,000 tokens back, instead of re-reading everything since the last prompt.
+`STRATA_ATTN_HEADS=32` (Windows launcher; `16` works too, `8` = off): the attention kernel takes 16 or 32 heads per block when it reads a long
+prompt, so it reads the keys fewer times. Only prompt pieces of 64 tokens or more, never the last 128 tokens of a prompt, and
+never while writing. The sums run in another order, so answers can differ by rounding. 12-24, RTX 3090, 1214: prompts of 8,000 to 47,000 tokens 4-12%
+faster (two pairs of runs); loss on one text of 16,384 tokens 1.3877 against 1.3916 with 8 heads.
+
+<a id="opt-in-cold-prompts"></a>For the wait after a new message of about 130 to 2,500 tokens and the first words after it:
+
+- `STRATA_LAST_LAYER_SKIP=1` (default 0; not measured yet): a prompt read in batches runs the last layer's experts for the prompt's last
+  token only. The output of that layer is read for this one token; the other rows' experts were copied and computed for nothing.
+  Its attention still runs for every row, and every row still counts in the expert use statistics, so the VRAM cache and the
+  arena choose the same experts as before. The first word's probabilities can differ by rounding, because that token's experts
+  now run in a call of their own (with `STRATA_CHUNK_CPU` on the processor); what the reply reads afterwards is unchanged.
+  Off by itself where every row is needed: `--ppl`, `--dump-logits`, `STRATA_SERVE_DUMP_TAIL`, `STRATA_LAYER_DUMP`,
+  `STRATA_ROUTE_LOG`. The engine logs one line at start.
+- `STRATA_ENC_CUT_STEP=64` (the Windows launcher sets it; 0 = off; 12-25, 1214: prompts of 200 to 2,500 tokens 8-21% faster, loss after 56 real questions not higher): layers 21-39 only need a prompt's last 128 tokens (`STRATA_ENC_BOUND`), but the read cuts there
+  on a multiple of 512, so a message of 129 to 639 tokens runs all of its tokens through every layer. With this switch the cut lands on
+  a multiple of 64 and those layers run the last 128 to 191 tokens. The engine logs one line at start. Changes output: these
+  layers see fewer of the prompt's tokens, never fewer than the 128 they get today at other lengths. In a follow-up message of 192 to
+  639 tokens they also stop looking back into the earlier conversation, as they do today from 640 tokens on.
+- `STRATA_CHUNK_XROWS=1` (default 0; not measured yet): while a prompt is read, the expert inputs are no longer copied to RAM after
+  every 512 tokens. Only the CPU pool reads that copy, and it needs few of the rows, so its thread now copies just those from
+  the card. Same numbers either way. Acts on layers that read 4,096 tokens or more in one batch; the engine logs `fn-rows:` for each
+  batch where it did. Includes what `STRATA_FN_HOST_LAYER` saves on those layers.
+- `STRATA_FN_HOST_LAYER=1` (default 0; not measured yet): in a wide prompt batch the copy of the expert inputs to RAM, which only the CPU
+  pool reads, is decided for each layer's own columns instead of once for the batch. Same numbers either way; only prompts whose
+  last batch is cut (over 16,384 tokens on a 24 GB card with all experts in RAM) can gain.
+- `STRATA_PROMPT_SEED_VRAM=2` (off; no change in reading time measured): a prompt read as one batch leaves the GPU's expert cache as the last answer left it. This replays the
+  prompt's last 128 tokens through the cache's own rules (no copies), and the slots the prompt borrowed, which are refilled
+  anyway, take the experts it would then hold. Each layer keeps its number of slots and nothing extra is read from the drive. Placement
+  only, but the route bias prefers experts on the card, so the text can change. Follow-ups and prompts of up to
+  `STRATA_SERVE_KEEP_MAX` tokens; longer ones reload the whole cache as before.
 
 Still off (measurement and debugging): `STRATA_DMA_TRACE=1` (a `dma:` line every 32 verify passes),
 `STRATA_SNAP_TAIL_VERIFY=1` (checks each snapshot tail against the live window), `STRATA_DSPARK_HEAD_ROWS=1` (a decode
@@ -2148,15 +2614,28 @@ the new name wins.
 | `STRATA_PROMPT_SWEEP_SLACK_GIB` | `STRATA_P3_SWEEP_SLACK_GIB` | VRAM (GiB, default 1.0) that budget leaves for the CUDA pool |
 | `STRATA_PROMPT_SWEEP_PROBE` | `STRATA_P3_SWEEP_PROBE` | 0: no test allocation of that budget |
 | `STRATA_PROMPT_SWEEP_PRESTAGE` | `STRATA_P3_SWEEP_PRESTAGE` | 0: that budget does not keep room for the layer prestage |
+| `STRATA_PROMPT_SWEEP_POOL` | - | 1: that budget also with `STRATA_CHUNK_CPU` on, and the launcher asks for 30208 tokens a batch instead of 25344 on 192 GB PCs with a 24 GB card (off by default, not measured yet; only prompts of about 25-30K and 49-60K tokens take a batch less) |
+| `STRATA_TEST_TIER_OOM` | - | For testing only. `skip,count`: lets the first `skip` card allocations of the prompts' expert buffers through and fails the next `count`, as a full card would. A third number, `skip,count,ram`, fails the first `ram` tries for the RAM buffer the drive's experts are read into |
+| `STRATA_PROMPT_VRAM_SETTLE` | - | 1: before a prompt batch, take the free card memory in the batch's blocks and give it back; the width and the output stay the same (off by default, not measured yet) |
+| `STRATA_PROMPT_STATE_CHECK` | - | 1: time the clearing of a prompt batch's state columns and print how much of it is slow; 2: also allocate slow columns once more and keep the better block; the output stays the same (off by default, not measured yet) |
 | `STRATA_WIDE_PROMPT` | `STRATA_D11_WIDE_PROMPT` | 1: wide prompt batches (the launcher picks it) |
-| `STRATA_WIDE_PROMPT_MIN` | `STRATA_D11_WIDE_MIN` | the fewest new tokens a prompt needs for a wide batch |
-| `STRATA_PROMPT_SEED_VRAM` | `STRATA_D11_PROMPT_SEED_VRAM` | 1: refill the freed VRAM after a prompt with that prompt's experts (off by default) |
+| `STRATA_WIDE_PROMPT_MIN` | `STRATA_D11_WIDE_MIN` | the fewest new tokens a prompt needs for a wide batch (the launcher: 6144 with experts on the drive, 16384 with all in RAM, 11008 there on a 24 GB card) |
+| `STRATA_PROMPT_SEED_VRAM` | `STRATA_D11_PROMPT_SEED_VRAM` | 1: refill the freed VRAM after a prompt with that prompt's experts (off by default); 2: see [below](#opt-in-cold-prompts) |
 | `STRATA_PROMPT_SEED_VRAM_MIN` | `STRATA_D11_PROMPT_SEED_VRAM_MIN` | the fewest routed tokens that make an expert a candidate for that |
 | `STRATA_RING_FIX` | `STRATA_D11_RINGFIX` | 0: turn off the state-ring fixes for live resumes (on by default) |
 | `STRATA_SERVE_SEED` | `STRATA_P3_SERVER_SEED` | 1: a sampled request without a seed gets a new random one (off by default) |
 | `STRATA_SERVE_LOOP_SHAPE` | `STRATA_P3_SERVER_LOOP_SHAPE` | 1: the loop check also counts sentences that differ only in numbers (off by default) |
 | `STRATA_SERVE_MODELS_KEY` | `STRATA_P3_SERVER_MODELS_KEY` | 1: `/v1/models` also carries Codex's `"models"` list (off by default) |
 | `DS41_CACHE_SLOTS` | `STRATA_P3_SERVER_CACHE_SLOTS` | `Start DeepSeek.bat`: how many whole conversations to keep in RAM (default 16) |
+
+RAM switches of the DeepSeek V4.1 engine. The launcher sets the first two to `1` and `1024` (`=0` turns one off; `DS41_RAM_LEAN=1`: `1` and `256`); the others are off by default (docs/delta/SETUP.md):
+
+| Switch | What it does |
+|---|---|
+| `STRATA_DSPARK_TRIM` | 1: once the drafter's weights are on the card, its file's pages leave the engine's working set (about 2.7 GiB; they stay cached while RAM is free) |
+| `STRATA_CHUNK_BOUNCE_MIB` | N: the two pinned buffers for experts read from the drive in prompts take at most N MiB each (default 1024), and one expert each when no expert is on the drive (saves 2 GiB). 1024 = only the second part |
+| `STRATA_RAM_LEDGER` | 1: one log line at the start and after each request, a stopped one too: free RAM, the engine's, and its known parts |
+| `STRATA_RAM_WARN_GIB` | N: a log line when a request ends with less than N GiB of RAM free |
 
 ---
 
@@ -2171,7 +2650,7 @@ the new name wins.
 | `ExpertCache: cudaMalloc(...) failed: out of memory` although VRAM is free | Windows' page file is off or tiny: every allocation on the graphics card is also charged to Windows' commit (RAM + page file). Set a fixed page file size, the same initial and maximum size (e.g. 65536 MB: System > About > Advanced system settings > Performance > Advanced > Virtual memory > Custom size), and restart: a page file Windows grows on demand ("System managed", or an initial size below the maximum) may not grow in time while the card's memory is charged (#60: "System managed" and 4096-32768 MB still failed, a fixed 64 GB worked). Since 0.1.19 the engine retries with a smaller cache instead of stopping, and setup warns about a page file under 4 GB (issue #60). |
 | The first start takes minutes | It is reading 34-55 GB into RAM; the second start is faster while the files are in the OS cache. |
 | The PC freezes for a few minutes at the start | Normal, most of all the first time (the server window says when it happens): the engine loads the experts into RAM, pins part of it for the GPU and sizes the expert cache. Wait; don't close the window. Still frozen after 10 minutes: restart the PC, close other programs, try again, or pick a smaller size. |
-| `the engine stopped unexpectedly (exit code ...)` | The engine process ended mid-answer - usually out of RAM (Linux ends the biggest program: `sudo dmesg \| grep -i -E 'killed process\|out of memory'`). The next request starts it again by itself. If it repeats: close other programs or pick a smaller size. The server also warns at start when the model's experts leave less than ~6 GB of RAM for everything else. |
+| `the engine stopped unexpectedly (exit code ...)` | The engine process ended mid-answer - usually out of RAM (Linux ends the biggest program: `sudo dmesg \| grep -i -E 'killed process\|out of memory'`). The next request starts it again by itself. After three stops in a row without a finished request it is not started again (1.0): the error says why, and "Try again" on the chat page (or `POST /load`) starts it. If it repeats: close other programs or pick a smaller size. If it says "out of memory" while ComfyUI or another program that uses a graphics card is running, close that program first. The server also warns at start when the model's experts leave less than ~6 GB of RAM for everything else. |
 | Slow output, disk light busy | Not enough free RAM: close other programs, or choose Q2_0 / IQ2_XS. |
 | `prompt ... exceeds the context` | The request is longer than the context you chose: run setup again with a bigger `--context`. |
 | `the setup refuses --rope-scaling none for a past-trained context` | A context past the trained 262,144 needs the rotary angles rescaled (experimental rope scaling), and the setup will not configure one with the stock angles there. Let it pick (`START-HERE.bat --setup --context 393216` adds yarn and a covering factor), or pass `--rope-scaling linear` or `yarn` yourself. |
@@ -2245,6 +2724,12 @@ Strata itself: [MIT](../LICENSE). The model files are not part of it; their lice
   dequantizers transcribed in `src/kernels/cuda/iq_kernels.cu`, the CPU backend linked for the i-quant experts, the
   `mtmd` library behind the image encoder (`tools/vision/`), and `gguf-py` used by the tools. See
   `third_party/ggml/LICENSE`.
+- The guard against broken short replies of DeepSeek V4.1 Flash 1214 (`STRATA_SINK_GUARD`): the cause and the list of 22
+  experts come from yudian0504's [SGLang PR #58929](https://github.com/sgl-project/sglang/pull/58929); the bias form follows
+  Unsloth's [llama.cpp PR #782](https://github.com/unslothai/llama.cpp/pull/782) (danielhanchen) and
+  [oMLX a95da1d](https://github.com/jundot/omlx/commit/a95da1d) (jundot). First analyses: feiyue297 and pedh, discussions
+  [26](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/discussions/26) and
+  [27](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/discussions/27) of the model.
 - Ideas from [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and
   [HyperQwen](https://github.com/syv-ai/HyperQwen); references in the paper.
 - The web app's font: [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1, see
@@ -2284,8 +2769,32 @@ llama.cpp's `json_schema` send. A root that also allows an array, string, number
 "jsonschema>=4.23,<5"`; setup does not add it); without it the answer is only checked to be one JSON object, and the
 server says so once.
 
-This is **schema prompting followed by server validation**, not grammar-constrained decoding. One generation
-is made per request, with no hidden retry. Successful responses contain a validated JSON object. Malformed JSON,
+**The format is enforced while the reply is written** (1.0, Windows engine; not measured yet on the real model). The
+schema goes into the prompt as before, and the engine also gets it as a grammar: at every position the tokens that would
+break the JSON or the schema are taken out before one is drawn, and drafts that break it are dropped before they are
+checked. Thinking is free; the grammar starts after it. Enforced: `type` (also a list, so nullable), `properties`,
+`required`, `additionalProperties`, `enum`, `const`, `items`, `prefixItems`, `minItems` / `maxItems`, `minLength` /
+`maxLength`, the four number limits, `anyOf`, `oneOf`, `allOf`, `$ref` / `$defs` (also recursive). Left to the check of the
+finished reply, with one log line that names them: `pattern`, `multipleOf`, `uniqueItems`, `not`, `if`, `patternProperties`,
+`minProperties` / `maxProperties` and the like, and "exactly one" of a `oneOf`. A schema over a limit (4,096 parts, 128
+properties in one object, 4,096 enum values, 64 branches, 512 KiB compiled, half a second to compile) is only checked at the end, also with
+a log line; a schema that no document can match is a **400**. The grammar is a little narrower than JSON: no more than one
+space or two line ends with an indent between parts, whole numbers without `.0`, 64 levels. With tools in the same request
+a reply that starts with `{` is held to the schema; any other start is text, so that the model can write a few words before
+a tool call, and the check at the end decides. The work per reply is bounded: a schema whose alternatives multiply (more
+than 64 open at once, or too much computing for one token or one reply) is dropped for the rest of that reply, which the
+`serve: grammar:` log line says, and the check at the end decides.
+`/v1/status.structured_output.constrained_decoding` says whether the running engine does this; the engine's log has one
+`serve: grammar:` line per request. When a schema is not enforced to the reply's end (over a limit, or too much work), the
+reply says so: `"strata_format": {"enforced": false, "reason": ...}` on the chat completion and its last stream chunk, the
+Anthropic message and its `message_delta` event, the Responses object and Ollama's last line. `STRATA_JSON_GRAMMAR=0` (environment of the server) turns it off: prompt and check only,
+as through 0.95.
+
+The finished reply is still checked, and a reply that `max_tokens` cuts off is refused as incomplete. One generation
+is made per request, with no hidden retry (`"structured_output_retry": true` in the config, off by default, allows one
+more: an answer that was finished but fails the check goes back to the model with the error, `max_tokens` covers both
+attempts and the token counts include both; not with web search or other server tools). A reply that is held to a schema is
+never paused for another user. Successful responses contain a validated JSON object. Malformed JSON,
 duplicate keys, non-finite numbers, schema violations and incomplete generations return **502** with
 `error.code: structured_output_failed`; invalid request schemas return **400**. With tools the format is for the
 final answer: a turn that calls a tool comes back as a tool call, unchecked, and the JSON is what the model writes once
@@ -2311,7 +2820,8 @@ non-stream response bodies. Total wall-clock includes FIFO waits and automatic l
 first-token, prompt/output tokens and engine decode timing are shown separately.
 
 `GET /api/requests` returns compact summaries; `GET /api/requests?id=<id>` returns one retained request.
-Both use the existing API-key check. The monitor retains the newest **100 requests in memory** until restart,
+Both use the existing API-key check. With several API keys each key sees the text (request, answer, thinking, error) of
+its own requests only; of the others it sees the sizes and times (`"other_key": true`). The monitor retains the newest **100 requests in memory** until restart,
 with **262,144 characters per input/output/reasoning/response field** and visible truncation flags. The actual API
 responses are unaffected. Headers are not recorded, and the monitor key is kept in this tab's session storage.
 Treat request history as sensitive input/output when exposing Strata on a network: set an API key as above.

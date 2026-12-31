@@ -1,19 +1,25 @@
-// test_ds41_dense <file.gguf> --tokens 1,2,3 --out DIR [--engram DIR1:DIR2:...] [--mode decode|prefill|both]
-//                 [--threads N] [--chunk N]
+// test_ds41_dense <file.gguf> --tokens 1,2,3 --out DIR [--engram DIR1:DIR2:... (Windows: DIR1;DIR2)] [--mode decode|prefill|both]
+//                 [--threads N] [--chunk N] [--cuda]
 // Runs the V4.1 dense half on the CPU over the tokens (decode: one token per pass; prefill: chunks of --chunk),
 // with the routed experts computed by a plain reference (rows dequantized, F32 matvec) and writes per-layer block
 // outputs, router ids / weights and the logits as raw files for compare_ds41.py (vs ds41_golden.py's golden.npz):
+// --cuda: the dense half on the first card.  With --zero-experts nothing else computes, so two runs must write the same files.
 //   DIR/<mode>/x<L>.f32 [S, HC, D], pre<L>.f32 [S, HC], ids<L>.i32 [S, 6], wts<L>.f32 [S, 6], logits.f32 [S, V]
 #include "ds41_dense.hpp"
 
 #include "strata/kernels/cpu/ptq1_0.hpp"
 
 #include "ggml-cpu.h"
+#if defined(GGML_USE_CUDA)
+#include "ggml-cuda.h"
+#endif
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -104,6 +110,7 @@ int main(int argc, char ** argv) {
     std::vector<std::string> edirs;
     int threads = 8, chunk = 0;
     bool zero_experts = false, act_quant = true, kv_f32 = false;
+    ggml_backend_t card = nullptr;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
@@ -115,10 +122,21 @@ int main(int argc, char ** argv) {
         else if (a == "--zero-experts") zero_experts = true;
         else if (a == "--no-actquant") act_quant = false;
         else if (a == "--kv-f32") kv_f32 = true;
+        else if (a == "--cuda") {
+#if defined(GGML_USE_CUDA)
+            card = ggml_backend_cuda_init(0);
+#endif
+            if (!card) { std::fprintf(stderr, "--cuda: no card\n"); return 2; }
+        }
         else if (a == "--engram") {
             std::stringstream ss(next());
             std::string d;
-            while (std::getline(ss, d, ':')) edirs.push_back(d);
+#if defined(_WIN32)
+            const char sep = ';';   // (a drive letter has a colon)
+#else
+            const char sep = ':';
+#endif
+            while (std::getline(ss, d, sep)) edirs.push_back(d);
         }
     }
     const int S = (int) toks.size();
@@ -132,6 +150,7 @@ int main(int argc, char ** argv) {
         cfg.max_pass = m == "decode" ? 1 : chunk;
         cfg.engram_dirs = edirs;
         cfg.act_quant = act_quant;
+        if (card) cfg.backend = card;
         if (kv_f32) cfg.kv_type = GGML_TYPE_F32;
         Ds41Dense dn;
         std::string err;
@@ -143,7 +162,7 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<float>> X((size_t) nl), P((size_t) nl), WT((size_t) nl);
         std::vector<std::vector<int>> ID((size_t) nl);
         std::vector<float> logits((size_t) S * (size_t) V);
-        ::mkdir(out.c_str(), 0755);
+        std::filesystem::create_directories(out + "/" + m);
         const auto t0 = std::chrono::steady_clock::now();
         const int step = m == "decode" ? 1 : chunk;
         for (int p0 = 0; p0 < S; p0 += step) {
@@ -186,8 +205,6 @@ int main(int argc, char ** argv) {
         }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const std::string dir = out + "/" + m;
-        ::mkdir(out.c_str(), 0755);
-        ::mkdir(dir.c_str(), 0755);
         for (int64_t l = 0; l < nl; ++l) {
             save(dir + "/x" + std::to_string(l) + ".f32", X[(size_t) l].data(), X[(size_t) l].size() * 4);
             save(dir + "/pre" + std::to_string(l) + ".f32", P[(size_t) l].data(), P[(size_t) l].size() * 4);

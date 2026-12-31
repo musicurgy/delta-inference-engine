@@ -15,6 +15,9 @@ rem   (the CPU level it needs); the launcher picks a build this CPU can run (too
 rem Needs: Visual Studio 2019 or 2022 with "Desktop development with C++", the CUDA Toolkit (13.0 tested; it sets
 rem CUDA_PATH), Git, and .venv (README.md, step 2: it brings cmake and ninja).  Re-run to rebuild only what changed.
 setlocal
+rem MSVC (cl) builds this: CMake would take a CC / CXX left in the environment as the compiler
+set "CC="
+set "CXX="
 set "ROOT=%~dp0"
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto novs
@@ -31,6 +34,15 @@ if not exist "%ROOT%.venv\Scripts\cmake.exe" (
   exit /b 1
 )
 set "PATH=%ROOT%.venv\Scripts;%CUDA_PATH%\bin;%PATH%"
+rem CUDA 13.2's nvcc drops the 0xFF mask on byte reads through a uint8_t pointer cast (ik_llama.cpp #3155, 2026-12-13): the
+rem IQ1_S / IQ2_S / IQ3_S kernels then read past their tables and UD-IQ1_M / UD-IQ2_XXS write garbage.  Refuse it until
+rem the kernels are ported; the releases are built with CUDA 13.0.  DS41_ALLOW_NVCC_132=1 builds anyway (for testing).
+"%CUDA_PATH%\bin\nvcc.exe" --version 2>nul | findstr /r /c:"release 13\.2," >nul
+if not errorlevel 1 if not "%DS41_ALLOW_NVCC_132%"=="1" (
+  echo CUDA 13.2 is not supported yet: its compiler breaks the IQ1_S / IQ2_S kernels ^(garbage answers^).
+  echo Install CUDA 13.0 or 12.x and point CUDA_PATH at it, then run this again.
+  exit /b 1
+)
 set "LLAMA=%ROOT%third_party\llama.cpp"
 rem llama.cpp at Xolotl's pinned commit + tools\xolotl\ggml\xolotl-ggml.patch (as tools/xolotl/fetch-llama.sh does)
 set "PIN=3cf03257f219afbe7334045ff7c6a06ac68c627d"
@@ -54,7 +66,9 @@ if not "%STAMP%"=="%PIN% %PHASH%" (
 )
 rem the GPU's architecture from nvidia-smi (8.6 -> 86).  RTX 50 = 120a, not 120: ggml's MXFP4 kernels use Blackwell's
 rem block-scaled MMA, which exists only on the "a" target (ggml switches its own targets; Strata's copy of them does not)
-call "%ROOT%ds41-paths.bat"
+cd /d "%~dp0"
+rem (called by its place from here, not by its full path: "call" reads a line twice, and a % or ^ in the folder's name is lost)
+call .\ds41-paths.bat
 set "ARCH=native"
 rem GPU_CC, never CC: CMake reads %CC% as the C compiler ("Could not find the compiler specified in ... CC: 8.6")
 for /f "tokens=1" %%c in ('nvidia-smi --query-gpu^=compute_cap --format^=csv^,noheader -i %DS41_GPU% 2^>nul') do set "GPU_CC=%%c"
@@ -65,7 +79,7 @@ set "PORTABLE=OFF"
 set "OUT=build-ds41"
 rem this CPU's level (avx512 / avx2 / avx / sse); without AVX2 this PC's own build is an older-CPU build (STRATA_ISA_FLOOR)
 set "LEVEL="
-for /f "usebackq tokens=*" %%l in (`""%ROOT%.venv\Scripts\python.exe" "%ROOT%tools\v41\serve\cpu_level.py""`) do set "LEVEL=%%l"
+for /f "usebackq tokens=*" %%l in (`""%%ROOT%%.venv\Scripts\python.exe" "%%ROOT%%tools\v41\serve\cpu_level.py""`) do set "LEVEL=%%l"
 if not defined LEVEL set "LEVEL=avx2"
 set "FLOOR="
 if "%LEVEL%"=="avx" set "FLOOR=avx"

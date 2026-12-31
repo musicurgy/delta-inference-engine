@@ -188,9 +188,15 @@ def apply(kind: str | None, req: dict, kwargs: dict) -> tuple[dict, dict]:
     return req, kwargs
 
 
+AWAY_S = 1.0        # a waiter that is sending its keep-alive keeps the free turn waiting for it this long at the most
+OVERTAKEN = 4       # a paused answer lets this many requests that have no word yet go before it, then keeps its place
+
+
 class MainFirst:
     """The order between main requests and pre-emptible ones (prompt suggestions) on the single engine turn.
 
+    - Main requests take it in the order they came (`line`), across their keep-alive beats; one that is cancelled gives
+      its place up.  A paused answer (turn-taking) waits behind those that have no word yet, at most OVERTAKEN of them.
     - A pre-emptible request does not take the turn while a main request waits for it.
     - A main request that arrives stops every pre-emptible one: a queued one gives its place up at once, a decoding
       one is cancelled, and one still reading its prompt is cancelled at its first token.  A suggestion reads only the
@@ -203,22 +209,58 @@ class MainFirst:
     def __init__(self):
         self.lock = threading.Condition()
         self.main_waiting = 0
+        self.line: list[dict] = []               # the main requests that wait, the next one first
         self.entries: dict[int, dict] = {}       # id -> {"cancel", "state": queued|reading|decoding, "stop"}
         self.preempted = 0                       # how many were stopped (GET /metrics could show it)
 
-    def enter(self, cancel: threading.Event, preemptible: bool, stoppable: bool = True) -> dict:
+    def enter(self, cancel: threading.Event, preemptible: bool, stoppable: bool = True, resume: bool = False,
+              read=None) -> dict:
         """`preemptible`: the request waits while a main request waits; `stoppable` (a prompt suggestion): a main
-        request also stops it.  A background response is preemptible but not stoppable."""
-        e = {"cancel": cancel, "state": "queued", "stop": False, "pre": preemptible, "stoppable": stoppable}
+        request also stops it.  A background response is preemptible but not stoppable.  `resume`: a paused answer
+        that waits to go on.  `read`: (prompt ids, key) of a request whose prompt another one's read may take along
+        (read_with)."""
+        e = {"cancel": cancel, "state": "queued", "stop": False, "pre": preemptible, "stoppable": stoppable,
+             "read": read, "taken": False, "resume": resume, "overtaken": 0,
+             "away": time.monotonic()}           # since when it is not inside acquire() (None: it is)
         with self.lock:
             if preemptible:
                 self.entries[id(e)] = e
             else:
                 self.main_waiting += 1
+                line = list(self.line)
+                at = len(line)
+                while not resume and at and line[at - 1]["resume"] and line[at - 1]["overtaken"] < OVERTAKEN:
+                    at -= 1
+                    line[at]["overtaken"] += 1
+                line.insert(at, e)
+                self.line = line                 # (a new list each time: waits() reads it without the lock)
                 for other in self.entries.values():
                     self._stop(other)
             self.lock.notify_all()
         return e
+
+    def read_with(self, e: dict, most: int, wait_s: float) -> list:
+        """STRATA_READ_TOGETHER: the prompts of up to `most` waiting requests that the read of `e`, which has the turn,
+        may take along: those with the same key, in line order, each once.  With none there it waits up to `wait_s` for
+        one (0: not at all)."""
+        if e["read"] is None or e["taken"] or most < 1:
+            return []                            # (taken: its own prompt has been read already)
+        deadline = time.monotonic() + wait_s
+        with self.lock:
+            while True:
+                found = [x for x in self.line if x is not e and x["read"] is not None and not x["taken"]
+                         and x["read"][1] == e["read"][1] and not x["cancel"].is_set()][:most]
+                left = deadline - time.monotonic()
+                if found or left <= 0 or e["cancel"].is_set():
+                    break
+                self.lock.wait(left)
+            for x in found:
+                x["taken"] = True
+        return [x["read"][0] for x in found]
+
+    def waits(self) -> bool:
+        """Does a main request stand ready to take the turn now?"""
+        return any(e["away"] is None and not e["cancel"].is_set() for e in self.line)
 
     def _stop(self, e: dict) -> None:
         if e["stop"] or not e["stoppable"]:
@@ -231,11 +273,12 @@ class MainFirst:
               f"{'stops at its first token' if e['state'] == 'reading' else 'is cancelled'}", flush=True)
 
     def acquire(self, e: dict, fifo, timeout: float) -> bool:
-        """Take the engine's turn (`fifo`) within `timeout` seconds: True when taken.  A main request simply waits
-        for it; a pre-emptible one never takes it while a main request waits, nor once it was told to stop."""
-        if not e["pre"]:
-            return fifo.acquire(timeout=timeout)
+        """Take the engine's turn (`fifo`) within `timeout` seconds: True when taken.  A main request waits until the
+        ones before it are served; a pre-emptible one never takes it while a main request waits, nor once it was told
+        to stop."""
         deadline = time.monotonic() + timeout
+        if not e["pre"]:
+            return self._acquire_main(e, fifo, deadline)
         while time.monotonic() < deadline:
             if e["cancel"].is_set():
                 return False
@@ -251,11 +294,49 @@ class MainFirst:
                 fifo.release()                   # a main request came while this one took the turn: its turn
         return False
 
+    def _is_next(self, e: dict) -> bool:
+        """No main request before `e` can take the turn (one that was cancelled, or that has been stuck sending its
+        keep-alive for AWAY_S, is passed over; the second keeps its place).  The caller holds the lock."""
+        now = time.monotonic()
+        for other in self.line:
+            if other is e:
+                return True
+            if not other["cancel"].is_set() and (other["away"] is None or now - other["away"] < AWAY_S):
+                return False
+        return True
+
+    def _acquire_main(self, e: dict, fifo, deadline: float) -> bool:
+        with self.lock:
+            e["away"] = None
+        try:
+            while not e["cancel"].is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                with self.lock:
+                    if not self._is_next(e):
+                        self.lock.wait(min(0.25, left))      # (a cancel does not notify)
+                        continue
+                if fifo.acquire(timeout=min(0.25, left)):
+                    with self.lock:
+                        if self._is_next(e) and not e["cancel"].is_set():
+                            return True
+                    fifo.release()                   # no longer the next one, or cancelled as it took the turn
+            return False
+        finally:
+            with self.lock:
+                e["away"] = time.monotonic()
+                self.lock.notify_all()
+
+    def _leave_line(self, e: dict) -> None:
+        self.main_waiting -= 1
+        self.line = [x for x in self.line if x is not e]
+
     def took(self, e: dict) -> None:
         with self.lock:
             e["state"] = "reading"
             if not e["pre"]:
-                self.main_waiting -= 1
+                self._leave_line(e)
                 self.lock.notify_all()
 
     def first_token(self, e: dict) -> None:
@@ -270,6 +351,6 @@ class MainFirst:
             if e["pre"]:
                 self.entries.pop(id(e), None)
             elif e["state"] == "queued":         # gave up while queued
-                self.main_waiting -= 1
+                self._leave_line(e)
             e["state"] = "done"
             self.lock.notify_all()

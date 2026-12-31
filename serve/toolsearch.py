@@ -96,7 +96,7 @@ def regex_search(pattern: str, tools: list[dict], limit: int = MAX_RESULTS) -> l
             elif found(tool_text(t)):
                 other.append(t["name"])
     except TimeoutError:
-        print(f"[strata] tool search: the pattern {pattern[:80]!r} took over {SEARCH_S} s; refused", flush=True)
+        print(f"[strata] tool search: a pattern of {len(pattern)} characters took over {SEARCH_S} s; refused", flush=True)
         raise ValueError("invalid_pattern") from None
     return (named + other)[:limit]
 
@@ -161,7 +161,7 @@ def _run(kind: str):
             code = str(e)
             return (f"error: {code.replace('_', ' ')}",
                     {"type": "tool_search_tool_result_error", "error_code": code})
-        print(f"[strata] tool search ({kind}) {str(query)[:80]!r}: {', '.join(names) or 'nothing found'}", flush=True)
+        print(f"[strata] tool search ({kind}, {len(str(query))} characters): {len(names)} tool(s) found", flush=True)
         return (ST.tool_definition_text(names, ctx),
                 {"type": "tool_search_tool_search_result",
                  "tool_references": [{"type": "tool_reference", "tool_name": n} for n in names]})

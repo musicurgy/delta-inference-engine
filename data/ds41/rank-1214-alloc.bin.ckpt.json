@@ -1,0 +1,8 @@
+{
+ "checkpoint": "1214",
+ "fingerprint": "01d826e0c876224a",
+ "role": "rank",
+ "file": "rank-1214-alloc.bin",
+ "stamped": "2026-12-18T13:50:49Z",
+ "from": "in git: the 1214 model's expert ranking (rank-1214-share order; per-layer VRAM slot counts fitted on 1214's LRU reuse in a 16K-token decode corpus, 12-18)"
+}

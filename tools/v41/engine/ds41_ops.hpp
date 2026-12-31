@@ -21,6 +21,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::v41 {
 
@@ -92,6 +93,40 @@ inline ggml_tensor * ds41_hc_post_add(ggml_context * c, ggml_tensor * a, ggml_te
     ggml_tensor * t = ggml_dsv4_hc_post(c, a, residual, post, comb);
     GGML_ASSERT(t->src[4] == nullptr);
     t->src[4] = b;
+    return t;
+}
+
+/// STRATA_HC_ONE=1 (default off): the hyper-connection mix of a writing pass (up to 16 rows) as one op.
+inline bool ds41_hc_one_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("STRATA_HC_ONE");
+        return e && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+/// x [hc * D, nt], fn [hc * D, 24]: the op takes it (its kernel: CUDA only, the callers check the backend).
+inline bool ds41_hc_one_fits(const ggml_tensor * x, const ggml_tensor * fn, int64_t hc) {
+    return hc == 4 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] % 256 == 0 && x->ne[1] <= 16 && x->ne[2] == 1 &&
+           fn->type == GGML_TYPE_F32 && ggml_is_contiguous(fn) && fn->ne[0] == x->ne[0] && fn->ne[1] == (2 + hc) * hc;
+}
+
+/// The norm of x, fn * x, the two mixes and the comb as ONE op: GGML_OP_DSV41_HC_MIXES with the matrix in src[3]
+/// (xolotl-ggml.patch's kernel then reads src[0] as x).  Result [hc, 2 nt + hc nt + the kernel's partial sums]: pre | post |
+/// comb, the first two as ggml_dsv41_hc_mixes.  Equal to the separate ops up to the order of the sums.  No ggml API change: a
+/// ggml tree without the patch stops at an assert.
+inline ggml_tensor * ds41_hc_one(ggml_context * c, ggml_tensor * x, ggml_tensor * fn, ggml_tensor * scale, ggml_tensor * base,
+                                 float eps, int32_t iters, float rms_eps) {
+    const int64_t hc = 4, nt = x->ne[1], part = nt * (x->ne[0] / 256) * ((2 + hc) * hc + 1);
+    ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, hc, (2 + hc) * nt + (part + hc - 1) / hc);
+    std::memcpy(&t->op_params[0], &eps, 4);
+    std::memcpy(&t->op_params[1], &iters, 4);
+    std::memcpy(&t->op_params[2], &rms_eps, 4);
+    t->op = GGML_OP_DSV41_HC_MIXES;
+    t->src[0] = x;
+    t->src[1] = scale;
+    t->src[2] = base;
+    t->src[3] = fn;
     return t;
 }
 

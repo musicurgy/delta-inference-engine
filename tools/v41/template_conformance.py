@@ -37,9 +37,18 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent                     # tools/v41
-REFERENCE = HERE / "reference" / "dsv41-flash-1017"
+REFERENCE = HERE / "reference" / "dsv41-flash-1214"   # 1214 (2026-12-14); 1017's folder stays for a rollback
 CASES_FILE = HERE / "reference" / "conformance_cases.json"
 OUR_ENCODING = HERE / "dsv41_encoding.py"
+# dsv41_encoding.py's deliberate edits (ours, upstream's): not a change in a new checkpoint's encoding.py
+OUR_ENCODING_EDITS = [('raise ValueError(f"Unknown role: {role}")   # 0.95: a 400, as vLLM #66848 - not a dropped connection',
+                       'raise NotImplementedError(f"Unknown role: {role}")'),
+                      # 1.0: _encode_messages_text joins the messages once (upstream's prompt += is quadratic)
+                      ('parts = [_special(bos_token if add_default_bos_token and len(context) == 0 else "")]   # 1.0: joined once below',
+                       'prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else "")'),
+                      ('parts.append(render_message(', 'prompt += render_message('),
+                      ('))   # 1.0: was prompt += (re-copied text + spans per message: quadratic)', ')'),
+                      ('return _join_prompts(parts)   # 1.0: the one join', 'return prompt')]
 # 1017's tokenizer.json (sha256 c90dfa01...) for the token comparison: --tokenizer, else DS41_TOKENIZER_JSON, else the
 # first one found of the copies setup-ds41-models.bat downloads into DS41_MODELS (ds41-paths.bat; default ./models)
 TOKENIZER_SHA_1017 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
@@ -388,6 +397,9 @@ def day0(folder: Path, tokens_path=None, log=print) -> int:
             verdict.append(f"{name} missing")
             continue
         old = read(ref)
+        if name == "encoding/encoding.py" and old:   # our deliberate edits, spelled back as upstream has them
+            for ours, theirs in OUR_ENCODING_EDITS:
+                old = old.replace(ours, theirs)
         if lf(new) == lf(old):
             log(f"  {name:<24} same as 1017")
             continue

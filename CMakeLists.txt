@@ -409,6 +409,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/native_gu2.cu)   # Delta: STRATA_GU2 (after Basalt, MIT)
+  endif()
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)
@@ -1360,6 +1363,11 @@ if(STRATA_NATIVE_EXPERTS)
     execute_process(COMMAND git apply --reverse --check ${_xolotl_ggml_patch} WORKING_DIRECTORY ${strata_llamacpp_SOURCE_DIR}
                     RESULT_VARIABLE _xolotl_patched OUTPUT_QUIET ERROR_QUIET)
     if(NOT _xolotl_patched EQUAL 0)
+      # an update over an older build folder: the older release's patch is still in the fetched tree - set it aside first
+      # (git stash, so nothing is lost); a clean tree has nothing to stash
+      execute_process(COMMAND git -c user.name=cmake -c user.email=cmake@localhost stash push -q --include-untracked
+                              -m "before xolotl-ggml.patch"
+                      WORKING_DIRECTORY ${strata_llamacpp_SOURCE_DIR} OUTPUT_QUIET ERROR_QUIET)
       execute_process(COMMAND git apply ${_xolotl_ggml_patch} WORKING_DIRECTORY ${strata_llamacpp_SOURCE_DIR}
                       RESULT_VARIABLE _xolotl_apply)
       if(NOT _xolotl_apply EQUAL 0)
@@ -1444,6 +1452,9 @@ if(STRATA_NATIVE_EXPERTS)
   # against ggml-cpu's dot, on random blocks; --bench: ms per expert on one thread, the weights streamed from DRAM
   add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
   target_link_libraries(iq_avx2_parity PRIVATE strata_kernels_cpu)
+  if(STRATA_ISA_FLOOR)   # that build's ggml-cpu runs other dot routines: STRATA_IQ_DOWN_MT stays off there, no bit check
+    target_compile_definitions(iq_avx2_parity PRIVATE STRATA_IQ_PARITY_OLD_CPU=1)
+  endif()
   # MODEL-UPDATE: the pool's expert rows per format on T threads against the RAM bandwidth (a benchmark, no test)
   add_executable(kq_cpu_bench src/kernels/cpu/kq_cpu_bench.cpp)
   target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
@@ -1732,6 +1743,9 @@ if(STRATA_NATIVE_EXPERTS)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)
+    if(STRATA_ENABLE_CUDA)   # STRATA_GU2's kernel is CUDA only
+      target_compile_definitions(native_expert_bench PRIVATE STRATA_GU2_BENCH=1)
+    endif()
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
     if(NOT STRATA_HIP_GFX906)

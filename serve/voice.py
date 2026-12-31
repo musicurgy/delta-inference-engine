@@ -19,14 +19,16 @@ imports it, not the other way round.
 """
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import secrets
 import subprocess
 import threading
 import time
-import urllib.error
 import urllib.request
 
+from serve import netguard
 from serve.winjob import start_contained   # (no serve.server import: winjob imports nothing of the server's)
 
 # A short probe: a healthy local audio server answers /health at once; if it does not, it is not up yet.
@@ -141,16 +143,19 @@ class VoiceServer:
 
     def forward(self, path: str, body: bytes, content_type: str, timeout: float = FORWARD_TIMEOUT_S):
         """POST `body` to the child at `path`; return (status, bytes, content_type).  Never raises on an
-        HTTP error status - the child's own error body is passed back to the caller."""
+        HTTP error status - the child's own error body is passed back to the caller; no whole answer in `timeout` s in
+        all is a 504."""
         req = urllib.request.Request(self.base_url + path, data=body, method="POST")  # noqa: S310
         req.add_header(TOKEN_HEADER, self.token)
         if content_type:
             req.add_header("Content-Type", content_type)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
-                return r.status, r.read(), r.headers.get("Content-Type", "application/json")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read(), e.headers.get("Content-Type", "application/json")
+            status, data, headers = netguard.whole_answer(req, timeout)
+            return status, data, headers.get("Content-Type", "application/json")
+        except (OSError, http.client.HTTPException) as e:
+            late = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+            error = {"type": "server_error", "message": f"the {self.kind} server gave no whole answer: {e}"}
+            return 504 if late else 502, json.dumps({"error": error}).encode(), "application/json"
 
     def _say(self, message: str) -> None:
         print(f"[strata] {message}", flush=True)

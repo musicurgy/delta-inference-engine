@@ -1,0 +1,8 @@
+{
+ "checkpoint": "1214",
+ "fingerprint": "01d826e0c876224a",
+ "role": "rank",
+ "file": "rank-1214-share.bin",
+ "stamped": "2026-12-15T09:24:22Z",
+ "from": "in git: the 1214 model's expert ranking (per-layer share over the decode corpus, 12-15)"
+}

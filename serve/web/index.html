@@ -67,6 +67,7 @@
       <form class="st-composer" id="composer">
         <div class="attachments" id="attachments" hidden></div>
         <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message"></textarea>
+        <p class="muted small web-note" id="web-note" role="status" hidden></p>
         <div class="st-composer__bar">
           <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file">
             <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
@@ -75,6 +76,7 @@
             <svg class="st-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 6C3 4.9 3.9 4 5 4H19C20.1 4 21 4.9 21 6V15C21 16.1 20.1 17 19 17H5C3.9 17 3 16.1 3 15V6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 21H16M12 17V21" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M7 10V8H9M17 10V8H15M7 11.5V13H9M17 11.5V13H15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <button type="button" class="st-btn st-btn--icon" id="camera-btn" title="Attach a photo from the camera" aria-label="Attach a camera photo" hidden>
             <svg class="st-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 8.5C3 7.4 3.9 6.5 5 6.5H7.5L9 4.5H15L16.5 6.5H19C20.1 6.5 21 7.4 21 8.5V17.5C21 18.6 20.1 19.5 19 19.5H5C3.9 19.5 3 18.6 3 17.5V8.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M15.5 12.5C15.5 14.433 13.933 16 12 16C10.067 16 8.5 14.433 8.5 12.5C8.5 10.567 10.067 9 12 9C13.933 9 15.5 10.567 15.5 12.5Z" stroke="currentColor" stroke-width="1.5"/></svg></button>
+          <button type="button" class="st-btn st-btn--icon" id="web-btn" aria-pressed="false" aria-label="Web search" hidden></button>
           <button type="button" class="st-btn st-btn--icon" id="history-btn" title="Chats" aria-label="Chats"></button>
           <button type="button" class="st-btn st-btn--icon" id="new-btn" title="New chat" aria-label="New chat">
             <svg class="st-icon"><use href="web/sprite.svg#i-new-chat"/></svg></button>
@@ -204,15 +206,22 @@
         <div class="st-field">
           <span class="st-label">Speed or quality</span>
           <div class="seg" id="setup-mode" role="radiogroup" aria-label="Speed or quality">
-            <button type="button" role="radio" data-v="fast">Fast</button><button type="button" role="radio" data-v="balanced">Quality</button><button type="button" role="radio" data-v="exact">Most exact</button>
+            <button type="button" role="radio" data-v="auto" hidden>Standard</button><button type="button" role="radio" data-v="fast">Fast</button><button type="button" role="radio" data-v="balanced">Quality</button><button type="button" role="radio" data-v="exact">Most exact</button>
           </div>
           <span class="muted small" id="setup-mode-note"></span>
         </div>
         <div class="toggle-row" id="setup-gpu-row" hidden><span>Use the second graphics card<br><span class="muted small"
           id="setup-gpu-note"></span></span>
           <button class="st-toggle" id="setup-gpu" role="switch" aria-checked="false" aria-label="Use the second graphics card"></button></div>
+        <div class="st-field">
+          <span class="st-label">Many questions about the same text</span>
+          <div class="seg" id="setup-repeat" role="radiogroup" aria-label="Many questions about the same text">
+            <button type="button" role="radio" data-v="auto">Automatic</button><button type="button" role="radio" data-v="on">On</button><button type="button" role="radio" data-v="off">Off</button>
+          </div>
+          <span class="muted small" id="setup-repeat-note"></span>
+        </div>
         <details class="muted small"><summary>Use your own model</summary>
-          <p>Copy a GGUF of DeepSeek-V4.1-Flash-1017 (all 384 experts), or a folder of EXL3 experts, into
+          <p>Copy a GGUF of DeepSeek-V4.1-Flash-1214 or 1017 (all 384 experts), or a folder of EXL3 experts, into
             <code id="setup-folder"></code>, then press Refresh.  It appears in the list above.</p>
           <ul id="setup-refused"></ul>
         </details>
@@ -247,6 +256,12 @@
           <button class="st-toggle" id="notify-toggle" role="switch" aria-checked="false" aria-label="Tell me when an answer is ready"></button></div>
         <p class="muted small">Chats (only if you turn on "Save chats"), settings and the key are kept in this browser only.
           <a href="https://github.com/musicurgy/delta-inference-engine" target="_blank" rel="noopener noreferrer">Delta Inference Engine on GitHub</a></p>
+        <div class="version-row" id="version-row" hidden>
+          <div class="toggle-row"><span><span id="version-text"></span><br><span class="muted small">Checking asks GitHub once,
+            when you press the button; GitHub sees your internet address. Nothing is checked by itself.</span></span>
+            <button class="st-btn st-btn--secondary" id="update-btn" type="button">Check for updates</button></div>
+          <p class="small" id="update-msg" role="status"></p>
+        </div>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>

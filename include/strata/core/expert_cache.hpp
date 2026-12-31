@@ -96,6 +96,19 @@ public:
     /// Byte offset of each slot in the arena (null for uniform slots).
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
+    /// STRATA_CACHE_PARK: close(), but a segmented cache's VRAM stays with this process: its physical segments are unmapped
+    /// and kept, with what each slot held, for the next `open` of the same device and segment size.  A driver that has
+    /// to hand 13 GiB out again takes about half a second under Windows, and the slots' bytes are then still there.
+    /// close() when the cache is not segmented.
+    void close_parked();
+    /// The VRAM kept that way (0: none).  It counts as used in every free-VRAM reading.
+    static int64_t parked_bytes();
+    /// Gives parked segments back to the driver, the last ones first, until at least `bytes` went (or none is left).
+    /// Returns the bytes given back.
+    static int64_t trim_parked(int64_t bytes);
+    /// After an `open` that took parked segments: `slot` still holds `(layer, expert)`'s bytes, at the same place, so it
+    /// needs no copy.  Only before the slot is written.
+    bool slot_kept(int32_t slot, int64_t layer, int64_t expert, int64_t bytes) const;
 
     bool valid() const { return base_ != nullptr; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back (#533) - then the ones wholly
@@ -143,6 +156,10 @@ public:
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
+    /// `slot_of` for every expert of `layer` at once: `n_expert` entries, a resident one >= 0.  Null for a bad layer.
+    const int32_t* slots_row(int64_t layer) const {
+        return layer < 0 || layer >= n_layers_ ? nullptr : residency_.data() + (size_t) (layer * n_expert_);
+    }
     /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
@@ -235,6 +252,9 @@ private:
     std::vector<unsigned long long> segs_;   ///< #533: each segment's physical handle (0: unmapped)
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
+    bool parking_ = false;              ///< close_parked: release_segmented keeps the physical segments
+    int64_t kept_bytes_ = 0;            ///< the leading bytes that came from parked segments (0: none)
+    std::vector<int64_t> kept_off_;     ///< [n_layers * n_expert] -> the offset an expert had in them (-1: none)
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;

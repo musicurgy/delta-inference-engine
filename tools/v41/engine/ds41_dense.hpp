@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+namespace ds41pd { struct RowView; struct Row; }   // ds41_prompt_disk.hpp
+
 struct Ds41DenseConfig {
     ggml_backend_t backend = nullptr;   ///< NULL = create and own a CPU backend
     int     n_threads = 8;
@@ -62,6 +64,20 @@ struct Ds41DenseConfig {
     /// STRATA_SNAP_TAIL (serve; 0 = off): window rows kept per snapshot past the ring's spare 16, so a request that
     /// shares a prefix ending up to this far before a snapshot resumes there (snap_tail_resume) instead of re-reading.
     int     snap_tail = 0;
+    /// STRATA_KV_START (ds41_kvgrow.hpp): > 0 = the compressed KV and the indexer keys are backed for this many positions at
+    /// first; kv_grow backs more.  0 = all of ctx_max from the start.
+    int64_t kv_start = 0;
+    /// STRATA_FOCUS (ds41_focus.hpp): per layer the vector added to its attention output; empty (the default) = nothing is
+    /// allocated and every graph is built as without it.  Starts at strength 0: set_focus().
+    std::vector<std::vector<float>> focus;
+    /// STRATA_FOCUS2: the vector subtracted there (its own strength); empty (the default) = none.
+    std::vector<std::vector<float>> focus2;
+    /// --focus-capture (ds41_focus_capture.hpp): the layers whose attention output a batch hands to set_capture's function;
+    /// empty (the default) = nothing is allocated and every graph is built as without it.
+    std::vector<int> capture;
+    /// STRATA_LAYER_SCAN (ds41_layerscan.hpp; the scorer only): each layer's attention output and routed-expert sum get a factor,
+    /// set_layer_gate.  False (the default) = nothing is allocated and every graph is built as without it.
+    bool    layer_gate = false;
 };
 
 class Ds41Dense {
@@ -77,6 +93,9 @@ public:
     /// The window ring's spare slots (RAW - SWA = 16): a live rewind to rs is exact only if rs >= (highest position
     /// written into the live rings) - ring_spare() (D11 ring fix B, AUDITS_AND_PORTS.md "Audit ring-tags").
     int64_t ring_spare() const;
+    /// Rows of the ratio-2 compressor's state ring (ds41_state_ring.hpp): 2, or 32 with STRATA_STATE_RING=1 - a verify
+    /// pass after rejected drafts then never needs the last accepted token run again.
+    int64_t state_rows() const;
     /// Vision was enabled at init and the model carries the per-layer VL routing biases.
     bool vision() const;
     /// This request's image span rows: `rows` is n_rows * n_embd floats, `pos` the n_rows absolute prompt positions
@@ -152,16 +171,56 @@ public:
     /// Called when a graph's buffer cannot be allocated; return true if it freed device memory (the allocation is
     /// then retried once).  E.g. the expert tier's prestage region.
     void set_oom_hook(std::function<bool()> hook);
+    /// Called right after each graph is launched, before the host waits for it (STRATA_STAGE_AHEAD); empty = off.
+    void set_launch_hook(std::function<void()> hook);
     /// The pass-graph buffer (bytes) the widest span graph of a layer-major batch needs when its sub-batch of n columns
     /// ends at position pos_end: every layer kind's attention graph planned by a throwaway allocator (nothing is
     /// allocated), memoized on the visible compressed rows.  It grows with the context (the indexer's rows x queries).
     size_t span_graph_bytes(int pos_end, int n);
+    /// The positions the KV is backed for (ctx_max unless Ds41DenseConfig::kv_start).
+    int64_t kv_positions() const;
+    /// Card bytes that kv_grow(positions) takes; 0: they fit already.
+    size_t kv_missing(int64_t positions) const;
+    /// Backs the KV for at least `positions`.  Between passes; what it holds stays, nothing moves.  False (last_error): the
+    /// card has no room, and everything is as it was.
+    bool kv_grow(int64_t positions);
     /// Forget a narrowed span width: after a sub-batch's graph did not fit, attn_router_span keeps running narrower
     /// spans for the rest of the prompt; release_pass() or this resets it (the serve loop calls it per prompt).
     void reset_span_width();
+    /// STRATA_ATTN_HEADS (ds41_attn_heads.hpp): the prompt whose batches follow ends before position `pos`; its last tokens keep the
+    /// 8-head attention kernel.  Never told (-1): every span keeps it.
+    void set_prompt_end(int64_t pos);
     /// Selection-only routing bias for layer il (n_expert floats): added to the top-k score, not to the mixing weights.
     /// Soft pruning (-penalty on cold experts) / cache-aware routing (+bonus on VRAM-resident ones).  Default 0.
-    void set_route_bias(int il, const float * bias);
+    /// first (STRATA_SINK_GUARD_PROMPT; null = none): the bias of the row at position 0, in a pass that has one.
+    void set_route_bias(int il, const float * bias, const float * first = nullptr);
+    /// STRATA_ROUTE_BIAS_ROWS: the NEXT begin() of n (<= 16) rows gives the experts on the card (those set_route_bias gave more
+    /// than 0) b[row] instead of that; the penalties stay.  Any other pass, one with a picture position and one at position 0
+    /// route with set_route_bias' vector, through graphs that do not read these.  False: not used.
+    bool set_route_rows(const float * b, int n);
+    /// STRATA_LATE: whether small passes keep what late_state gives.  late_state, after a layer's routing was collected and before
+    /// its finish: the state the tier adds the layer before's late experts to (hap [rows][HC][n_embd], on the card) and the two
+    /// mixes that carry them there; returns the event (a cudaEvent_t) behind which all three are written, null = last_error().
+    bool late_on() const;
+    void * late_state(const float *& post, const float *& comb, float *& hap);
+    int route_rows() const;   ///< rows of the current pass that route with their own bias (0: none)
+    /// STRATA_ROUTE_TRACE_W=2: the small pass's router scores + the model's own bias, [n][n_expert], after a layer's routing was
+    /// collected and before the next layer's is launched.  False: not recorded.
+    bool route_scores(std::vector<float> & v);
+    const float * route_model_bias(int il, std::vector<float> & v) const;
+    /// STRATA_JOIN_COPIES=1: the set_route_bias calls between these two reach the card as one copy, at the end.  No graph may be
+    /// launched between them.  Without the switch both do nothing.
+    void route_bias_begin();
+    void route_bias_end();
+    /// STRATA_FOCUS (added), STRATA_FOCUS2 (subtracted): the strengths of the loaded vectors from the next pass on (0 = none; without vectors: nothing happens).
+    /// The rows already in the state keep the strength they were computed with: the caller keeps such states apart.
+    void set_focus(float strength, float strength2 = 0.0f);
+    /// Ds41DenseConfig::layer_gate: from the next pass on layer il counts with its attention / its routed experts, or without
+    /// (all start with).  Its keys and values are written, and its shared expert added, either way.  False: not built in.
+    bool set_layer_gate(int il, bool attention, bool experts);
+    /// --focus-capture: called per span of a layer-major batch, for the layers of Ds41DenseConfig::capture, with the rows'
+    /// attention output (before a steering vector): layer, position of the first row, rows, [rows][n_embd] (valid in the call).
+    void set_capture(std::function<void(int, int64_t, int, const float *)> fn);
     /// Smart router ranks (built when STRATA_RB_SMART=1 or STRATA_RB_PROTECT / STRATA_RB_POOL is set): the exact
     /// top-`protect` experts are always kept, and the bias only moves selections inside the exact top-`pool` (colibri's
     /// CACHE_ROUTE window).  0 = off; both 0 = the flat bias.  False when this engine has no smart router.
@@ -181,6 +240,10 @@ public:
     /// STRATA_ENGRAM_AHEAD: the next prompt chunk (tokens tids[0..n) at pos0), given right after this chunk's begin_batch(): its Engram
     /// reads start once this chunk's rows are on the card and become that chunk's batch if it is exactly (pos0, n), else they are drained.
     void engram_next(const int * tids, int n, int pos0);
+    /// STRATA_ENGRAM_EARLY=1: the first batch's reads start here, before the caller makes room on the card for it.  tids[0, n) from
+    /// pos0 are the prompt's next tokens, at least as many as that batch takes; it uses the rows if it starts with them, else
+    /// they are dropped.  History below pos0 must be set.  Nothing without the switch, or for a request with pictures.
+    void engram_early(const int * tids, int n, int pos0);
     /// Prefetch hint for layer il of a one-token pass (call before attn_router(il)): the layer's router applied to
     /// rms_norm(hc_pre(state, pre)) * ffn_norm.weight, + the selection bias, ranked; top_ids gets n_top (<= 16).
     /// A hint only: the result does not depend on it.
@@ -219,6 +282,7 @@ public:
     /// the tier's routed sum for il has landed.  The same graphs in the same stream order; only the host launches move.
     bool x3b_on() const;
     bool attn_router_collect_issue(int il);
+    void * routing_event() const;   ///< after attn_router_collect_issue: its event (a cudaEvent_t; behind the routing, ahead of the shared expert)
     bool attn_router_collect_wait(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev = nullptr);
     /// 1: gated and launched (the caller then skips finish(il) and layer il + 1's two launches, and opens the gate with
     /// x3b_release); 0: declined, nothing queued (a graph not warm yet, an Engram layer next, ...); -1: error (last_error).
@@ -227,6 +291,11 @@ public:
     /// with x3b_spec_wait instead of calling predict_multi(spec_il))
     int x3b_prelaunch(int il, int spec_il = -1);
     bool x3b_spec_wait(int * top_ids);   ///< the pre-launched spec prediction's rows (waits for its readback only)
+    /// STRATA_PF_AHEAD: layer il's routing (16 a row) predicted while layer il - 1's experts still run, from the state that
+    /// layer leaves without them.  After its attn_router_collect, before finish.  No host wait: ahead_event() is done when
+    /// the ids are home, x3b_spec_wait takes them.  Not together with STRATA_X3B (the same buffer).
+    bool ahead_launch(int il);
+    void * ahead_event();                ///< the pending one's cudaEvent_t (null: none)
     /// open layer il's gate behind the tier's sum event (null: the tier already synced its sum on the host); false if il
     /// is not the armed layer (the invariant: one arm, one release, same layer)
     bool x3b_release(void * sum_event, int il);
@@ -272,7 +341,15 @@ public:
     /// ring, so a snapshot is those rings (~11 MB) + its position; restore() rewinds to it (decoding continues at
     /// snapshot_pos()).  Positions past a rewind point are overwritten when decoded again (rows past a query's
     /// visible count are never attended).
-    bool snapshot(int pos);
+    struct SavedConv;
+    /// ring_top: the highest position written into the live window ring when that lies past pos - 1 (rejected drafts, the
+    /// rows of a longer history rewound since), else -1.  Kept with the snapshot like the floor: the copy lacks the rows
+    /// such writes evicted, so a resume at rs < pos from it needs rs >= snap_top() - ring_spare() (ds41_ring.hpp).
+    bool snapshot(int pos, int64_t ring_top = -1);
+    /// The highest position the snapshot's / the parked / a saved window ring holds (its position - 1 or more; -1 = none).
+    int64_t snap_top() const;
+    int64_t parked_top() const;
+    int64_t saved_top(const SavedConv & s) const;
     /// VRAM held by this half, by owner (weights on the device, KV state, columns, inputs, both graph allocators):
     /// one line for STRATA_VRAM_TRACE.
     std::string vram_ledger() const;
@@ -291,12 +368,44 @@ public:
     /// position-indexed caches - in host memory (save_conv), written back by load_conv (which re-arms the snapshot at
     /// the saved position, so restore() resumes it).  Unlike park() (ONE conversation, only the rows the next request
     /// would overwrite) any number can be held, each independent of what runs in between.  ~16 KB per position.
-    /// positions 0 = the snapshot rings alone (~11 MB): an earlier snapshot of the SAME conversation, whose position rows
+    /// positions 0 = the snapshot rings alone (+ its window tail with STRATA_SNAP_TAIL, the larger part): an earlier snapshot of the SAME conversation, whose position rows
     /// are still in place (STRATA_SERVE_SNAP_STACK).
-    struct SavedConv;
     std::shared_ptr<SavedConv> save_conv(int64_t positions);
     bool load_conv(const SavedConv & s);
+    /// The LIVE state after `pos` fed tokens (an answer in the middle of its decode; between passes), as a SavedConv:
+    /// load_conv() + restore() bring exactly these bytes back.  The snapshot, its position and its tail stay as they are.
+    /// ring_top as snapshot().
+    std::shared_ptr<SavedConv> save_state(int pos, int64_t ring_top = -1);
+    /// STRATA_READ_TOGETHER (ds41_together.hpp): the new tokens of 2 to 4 prompts as one layer-major batch, in place of
+    /// begin_batch / attn_router_span.  Every prompt resumes at its own kept start (`base`, a SavedConv at position `from`); the
+    /// first one's is the live state (load_conv + restore).  ids: the whole prompt.  cut: how many of its new tokens stop after the
+    /// last kv source; floor: its window floor; kernel_end: as set_prompt_end.  Text only.
+    /// together_begin: the columns and their inputs.  False: nothing has run and the live state is untouched.
+    struct TogetherPrompt { const std::vector<int> * ids; int64_t from; int cut; int64_t floor, kernel_end; std::shared_ptr<SavedConv> base; };
+    bool together_begin(const std::vector<TogetherPrompt> & ps);
+    /// Layer il's attention + router for all its columns, one prompt after the other, each on its own rings and rows.
+    bool together_layer(int il);
+    /// After the last layer: out[i] = prompt i's state at its end (i >= 1; out[0] is null), and the first one's is the live state.
+    bool together_finish(std::vector<std::shared_ptr<SavedConv>> & out);
+    /// Leaves the mode (also after a read that stopped: the live state is then no prompt's).  A no-op outside it.
+    void together_drop();
     static size_t saved_bytes(const SavedConv & s);
+    /// Two states of ONE conversation (a save_state() and an earlier snapshot's save_conv(0)) as the earlier one, whole:
+    /// `rows` with the rings, position, floor and tail of `rings`.  Rows past that position stay in it; none is read.
+    static std::shared_ptr<SavedConv> with_rings(std::shared_ptr<SavedConv> rows, const SavedConv & rings);
+    /// The window tail a state shares with others taken from the same snapshot (null: none) and its bytes, which
+    /// saved_bytes() counts for each of them.
+    static const void * saved_tail(const SavedConv & s, size_t & bytes);
+    /// STRATA_PROMPT_DISK (serve, opt-in): a SavedConv as rows named by (layer, role) instead of tensor pointers, for a
+    /// file, and back.  saved_rows: views into `s` (keep it alive); false for a state with a snapshot tail, which the
+    /// shared-prefix pool's states never have.  saved_tensor_bytes: the size of a role's tensor (0 = no such tensor) -
+    /// every row given to saved_from_rows must lie inside it (checked again there: null).  Host memory only: load_conv()
+    /// writes the result to the card.  layout_digest(): a hash of those tensors' types and shapes.
+    bool saved_rows(const SavedConv & s, std::vector<ds41pd::RowView> & out) const;
+    uint64_t saved_tensor_bytes(uint32_t layer, uint32_t role) const;
+    std::shared_ptr<SavedConv> saved_from_rows(int pos, int64_t floor, std::vector<ds41pd::Row> && rows) const;
+    static int64_t saved_floor(const SavedConv & s);
+    uint64_t layout_digest() const;
     /// STRATA_SNAP_TAIL (Ds41DenseConfig::snap_tail > 0): every snapshot also keeps, in host memory, the window rows of
     /// up to RAW + snap_tail positions below it (a tail ring written beside the window ring), shared by its park /
     /// SavedConv.  A resume at an EVEN position rs below the snapshot is then exact when those rows cover
@@ -312,6 +421,10 @@ public:
     /// The layers past the last kv source hold exact rows only where a read ran them (enc-skip): the caller resumes
     /// at a point that re-runs what a full read would (ds41_generate.cpp tail_point).
     bool snap_tail_resume(int64_t rs);
+    /// STRATA_SERVE_ROLLBACK_TAIL: the same from the LIVE tail ring, for a rewind inside the answer decoded since the last
+    /// snapshot, further back than the window ring's spare rows.  False (and nothing written) unless rs is even and the
+    /// tail ring's tags say it holds every row of [rs - SWA + 1, rs).
+    bool live_tail_resume(int64_t rs);
     /// STRATA_SHARED_PREFIX (serve): a restore point at the end of a prompt's leading system + tools block that
     /// other conversations starting with the same tokens resume from.  arm_prefix_capture(pos) (pos > 0; -1 disarms and
     /// drops the capture) makes the read copy every layer's rings to host memory at the end of the layer-major span that
@@ -320,13 +433,24 @@ public:
     /// load_conv() + restore().  null (and disarmed either way) when pos is odd or a needed layer was not captured (no span
     /// ended at pos): every layer up to the last kv source, and with need_all (no enc-skip) every layer.  The state has
     /// no window floor and no tail: the resuming request sets the floor a full read of ITS prompt uses (tail_point).
-    void arm_prefix_capture(int64_t pos);
-    std::shared_ptr<SavedConv> take_prefix_capture(int64_t pos, bool need_all);
+    /// STRATA_SHARED_PREFIX_FINE: pos2 > 0 = a second position in the same read; both may lie inside a sub-batch (the
+    /// layers up to the last kv source then run it as two spans), and each is taken by its own take_prefix_capture().
+    /// STRATA_SHARED_PREFIX_TOP: top > 0 = a third one, where the layers past the last kv source end a span too: a point with
+    /// every layer's rows, taken by take_top_capture() (which may be at the same position as one of the others).
+    void arm_prefix_capture(int64_t pos, int64_t pos2 = -1, int64_t top = -1);
+    /// The point armed as `top`, or null: a layer's rows are missing, or the read's window floor was not `floor` (disarmed either way).
+    std::shared_ptr<SavedConv> take_top_capture(int64_t pos, int64_t floor, int64_t ring_top = -1);
+    /// ring_top as snapshot().
+    std::shared_ptr<SavedConv> take_prefix_capture(int64_t pos, bool need_all, int64_t ring_top = -1);
     /// Engram's token history for positions pos0..pos0+n-1: a restored conversation's n-grams look back over positions
     /// that another conversation may have written since (begin() only records the tokens a pass feeds).
     void set_history(const int * ids, int64_t n, int64_t pos0 = 0);
     /// Debug / gate taps: the hc state after the last finish (n * hc * n_embd floats, token-major) and the pre mix.
     bool read_state(std::vector<float> & x, std::vector<float> & pre);
+    /// STRATA_TAP_ASYNC=1 (off by default): queue the same state's copy into pinned slot 0..2 without waiting for it, so
+    /// the pass goes on.  Null = off, or not possible for this pass (use read_state).  Valid after tap_wait().
+    const float * read_state_async(int slot);
+    void tap_wait();
     /// The hc state of state columns [c0, c0 + n) (token-major, n * hc * n_embd floats) - a layer-major batch's columns
     /// after finish_span (the serve DSpark seed reads its main_hidden there instead of re-running the tail as passes).
     bool read_state_cols(int c0, int n, std::vector<float> & x);

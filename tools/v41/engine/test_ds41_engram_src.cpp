@@ -132,7 +132,7 @@ int main(int argc, char ** argv) {
     int fails = 0;
 
     // 1. raw rows
-    const int64_t rsz = A.row_dim() + A.row_dim() / 32;
+    const int64_t rsz = std::max(A.raw_row_bytes(), B.raw_row_bytes());
     std::vector<uint8_t> ra((size_t) rsz), rb((size_t) rsz);
     std::mt19937_64 rng(1234);
     int64_t raw_checked = 0;

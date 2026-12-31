@@ -215,6 +215,40 @@ static bool run_case(const test_case & tc, int reps, std::mt19937_64 & rng, doub
     CK(cudaMemcpy(ho.data(), d_old, n_dst * sizeof(float), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hn.data(), d_new, n_dst * sizeof(float), cudaMemcpyDeviceToHost));
     bool same = std::memcmp(ho.data(), hn.data(), n_dst * sizeof(float)) == 0;
+    // STRATA_INDEXER_CAND: half of the 8-key blocks, per query - each column must hold the full run's score of its key
+    // (not the stress keys: an infinite score in a hidden row reads as -inf or NaN depending on its neighbours)
+    if (cap % 8 == 0 && cap >= 16 && ns == 1 && !tc.stress) {
+        const int64_t nb_all = cap / 8, nb = nb_all / 2, nc = nb * 8;
+        std::vector<int32_t> hb((size_t) (nb * nq));
+        std::vector<int32_t> all((size_t) nb_all);
+        for (int t = 0; t < nq; ++t) {
+            for (int64_t i = 0; i < nb_all; ++i) all[(size_t) i] = (int32_t) i;
+            std::shuffle(all.begin(), all.end(), rng);
+            std::sort(all.begin(), all.begin() + nb);
+            std::copy(all.begin(), all.begin() + nb, hb.begin() + t * nb);
+        }
+        int32_t * db; float * d_few;
+        CK(cudaMalloc(&db, hb.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&d_few, (size_t) (nc * nq) * sizeof(float)));
+        CK(cudaMemcpy(db, hb.data(), hb.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_few, 0x33, (size_t) (nc * nq) * sizeof(float)));
+        const size_t fb1 = (size_t) nc * sizeof(float);
+        if (H == 64)
+            lightning_indexer_launch_v2<64, GGML_TYPE_MXFP4>(dq, dk, dw, dm, d_few, n_stream, n_batch, nc, fb1, fb1 * nq, fb1 * nq,
+                nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, skip, 0, db, (size_t) nb * 4, 8);
+        else
+            lightning_indexer_launch_v2<32, GGML_TYPE_MXFP4>(dq, dk, dw, dm, d_few, n_stream, n_batch, nc, fb1, fb1 * nq, fb1 * nq,
+                nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, skip, 0, db, (size_t) nb * 4, 8);
+        CK(cudaGetLastError());
+        std::vector<uint32_t> hf((size_t) (nc * nq));
+        CK(cudaMemcpy(hf.data(), d_few, hf.size() * 4, cudaMemcpyDeviceToHost));
+        size_t few_bad = 0;
+        for (int t = 0; t < nq; ++t)
+            for (int64_t i = 0; i < nc; ++i)
+                few_bad += hf[(size_t) (t * nc + i)] != ho[(size_t) (t * cap + (int64_t) hb[(size_t) (t * nb + i / 8)] * 8 + i % 8)];
+        if (few_bad) { printf("    listed blocks: %zu of %zu columns differ\n", few_bad, hf.size()); same = false; }
+        CK(cudaFree(db)); CK(cudaFree(d_few));
+    }
     size_t n_bad = 0, first = 0, n_finite = 0, n_nan = 0;
     for (size_t i = 0; i < n_dst; ++i) {
         float f; std::memcpy(&f, &ho[i], 4);

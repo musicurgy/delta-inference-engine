@@ -2,6 +2,8 @@
 // (DSparkBlock / DSparkAttention / forward_embed / forward_head ~1021-1160, Block ~907-995, MoE / Gate ~792-905).
 #include "ds41_embd.hpp"
 #include "ds41_dspark.hpp"
+#include "ds41_dspark_tap.hpp"
+#include "ds41_draft_pen.hpp"
 
 #include "ds41_geometry.hpp"
 #include "ds41_ops.hpp"
@@ -9,6 +11,9 @@
 #include "ds41_fatal.hpp"
 #include "ds41_sys.hpp"
 #include "ds41_unmap.hpp"
+#include "ds41_ram.hpp"
+#include "ds41_dspark_keep.hpp"
+#include "ds41_upload_ring.hpp"
 
 #include "ggml-alloc.h"
 
@@ -31,10 +36,52 @@ constexpr int64_t WIN = 128;           // config window_size (DSpark attention r
 constexpr int64_t MP = 256;            // keys per query after padding (ggml-cuda flash-attn d 512 wants % 256)
 }
 
+struct Ds41UploadRing::Impl {
+    static constexpr size_t kChunk = (size_t) 8 << 20;
+    static constexpr int kSlots = 8;
+    ggml_backend_t be = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    uint8_t * base = nullptr;
+    int workers = 0;
+    ggml_backend_event_t ev[kSlots] = {};   // null: the backend has no events, a wait drains its whole stream
+    ~Impl() {
+        for (auto e : ev) if (e) ggml_backend_event_free(e);
+        if (buf) ggml_backend_buffer_free(buf);
+    }
+    ds41_upload_ring::Stats upload(const std::vector<ds41_upload_ring::Seg> & segs, const std::vector<ggml_tensor *> & target) {
+        return ds41_upload_ring::run(segs, base, kChunk, kSlots, workers,
+            [&](int t, size_t off, const uint8_t * p, size_t n) { ggml_backend_tensor_set_async(be, target[(size_t) t], p, off, n); },
+            [&](int s) { if (ev[s]) ggml_backend_event_record(ev[s], be); },
+            [&](int s) { if (ev[s]) ggml_backend_event_synchronize(ev[s]); else ggml_backend_synchronize(be); });
+    }
+};
+
+Ds41UploadRing::Ds41UploadRing() : p_(new Impl) {}
+Ds41UploadRing::~Ds41UploadRing() = default;
+size_t Ds41UploadRing::bytes() const { return Impl::kChunk * (size_t) Impl::kSlots; }
+
+std::shared_ptr<Ds41UploadRing> Ds41UploadRing::create(ggml_backend_t be, int workers, std::string & why) {
+    ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : nullptr;
+    ggml_backend_buffer_type_t hbt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    if (!hbt) { why = "no pinned host buffer type on this backend"; return nullptr; }
+    std::shared_ptr<Ds41UploadRing> r(new Ds41UploadRing());
+    Impl & im = *r->p_;
+    im.be = be;
+    im.workers = workers;
+    im.buf = ggml_backend_buft_alloc_buffer(hbt, r->bytes());
+    if (!im.buf) { why = "the buffer could not be allocated"; return nullptr; }
+    if (ggml_backend_buffer_get_type(im.buf) != hbt) { why = "the memory is not pinned (the pinned budget is full)"; return nullptr; }
+    im.base = (uint8_t *) ggml_backend_buffer_get_base(im.buf);
+    for (auto & e : im.ev) e = ggml_backend_event_new(dev);
+    return r;
+}
+
 struct Ds41DSpark::Impl {
     Ds41DSparkConfig cfg;
     std::string err;
     std::unique_ptr<GgufModel> side, main;
+    std::string side_path;             ///< STRATA_DSPARK_BG: the sidecar preload() opened ("" = none)
+    std::string prof;                  ///< init_profile()
     Ds41Geometry g;
     ggml_backend_t be = nullptr;
     int64_t D = 0, HC = 0, DH = 0, NH = 0, OG = 0, OL = 0, OGD = 0, NE = 0, NU = 0, NFF = 0, V = 0, BS = 0, KM = 0;
@@ -53,6 +100,10 @@ struct Ds41DSpark::Impl {
     ggml_tensor * i_main = nullptr, * i_mpos = nullptr, * i_mslot = nullptr, * i_emb = nullptr, * i_bpos = nullptr;
     ggml_tensor * i_mask = nullptr, * i_bonus = nullptr, * i_pre = nullptr;
     ggml_tensor * i_u = nullptr, * i_invt = nullptr;   // step_sampled: per-slot uniforms, 1 / temperature
+    // STRATA_DSPARK_PEN=1 (off by default): the request's penalties on the drafted rows (ds41_draft_pen.hpp); null = off
+    ds41_draft_pen::Inputs i_pen;
+    unsigned pen_add_id = 0;           // the DraftPlan::add that i_pen.add holds, 0 = none
+    size_t o_pcnt = 0, o_padd = 0, o_plv = 0, o_plvs = 0, o_prt = 0;
     std::vector<int> filled;           // ring slot -> position held (-1 empty)
     // the step's host staging (Basalt 530f82793 / 6e08df3ae / 00d047e6c, the "cheap half"): every input of a step is
     // written into ONE pinned host buffer and queued with ggml_backend_tensor_set_async on the backend's stream, the
@@ -71,7 +122,7 @@ struct Ds41DSpark::Impl {
     // stay valid until the next sampled step.  Same bytes: drafts, q and the output are unchanged.
     size_t o_cdf = 0;
     bool cdf_staged = false;
-    // graphs (one per (k, mode) shape: mode 0 = append only, 1 = draft by argmax, 2 = sampled draft), one allocator
+    // graphs (one per (k, mode) shape: mode 0 = append only, 1 = draft by argmax, 2 = sampled draft, 3 / 4 = 1 / 2 with penalties), one allocator
     ggml_gallocr_t ga = nullptr;
     struct G { ggml_context * c = nullptr; ggml_cgraph * gf = nullptr; std::vector<ggml_tensor *> ids, conf, rids, cdf; };
     // STRATA_DSPARK_COUNT=<file>: every block's routed-expert picks are counted (draft AND feed graphs) and written at
@@ -120,13 +171,15 @@ struct Ds41DSpark::Impl {
     bool load(std::string & e);
     G & graph(int k, int mode);
     void set_identity_pre();
-    bool run(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf, const float * u, float inv_temp, float * cdf);
+    bool run(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf, const float * u, float inv_temp, float * cdf,
+             const ds41_penalty::DraftPlan * pen);
 };
 
 Ds41DSpark::Ds41DSpark() : p_(new Impl) {}
 Ds41DSpark::~Ds41DSpark() = default;
 int64_t Ds41DSpark::main_dim() const { return 3 * p_->D; }
 double Ds41DSpark::last_ms() const { return p_->ms; }
+const std::string & Ds41DSpark::init_profile() const { return p_->prof; }
 size_t Ds41DSpark::weight_bytes() const { return p_->wbytes; }
 const std::string & Ds41DSpark::last_error() const { return p_->err; }
 
@@ -158,40 +211,9 @@ bool Ds41DSpark::Impl::load(std::string & e) {
     }
     auto is_exp = [](const std::string & n) { return n.find(".ffn.experts.") != std::string::npos; };
     // keep: per block, the K most-used experts (ascending index order)
-    auto blk_of = [](const std::string & n) { return n.rfind("mtp.", 0) == 0 ? std::atoi(n.c_str() + 4) : -1; };
-    auto sliced = [&](const std::string & n) -> int {   // 0 = no, 1 = experts (ne[2]), 2 = gate weight (ne[1]), 3 = gate bias (ne[0])
-        if (keep.empty() || blk_of(n) < 0) return 0;
-        if (is_exp(n)) return 1;
-        auto ends = [&](const char * x) { const size_t l = std::strlen(x); return n.size() > l && n.compare(n.size() - l, l, x) == 0; };
-        if (ends(".ffn.gate.weight")) return 2;
-        if (ends(".ffn.gate.bias")) return 3;
-        return 0;
-    };
-    if (const char * kp = std::getenv("STRATA_DSPARK_KEEP")) {
-        std::string a(kp);
-        const size_t c = a.rfind(':');
-        if (c == std::string::npos) { e = "STRATA_DSPARK_KEEP=<counts file>:<K>"; return false; }
-        std::vector<int> Ks;   // one K for every block, or a comma list per block (block 0's picks spread more widely)
-        for (const char * q = a.c_str() + c + 1; *q;) { Ks.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
-        FILE * f = std::fopen(a.substr(0, c).c_str(), "r");
-        if (!f) { e = "STRATA_DSPARK_KEEP: cannot open " + a.substr(0, c); return false; }
-        char line[65536];
-        while (std::fgets(line, sizeof line, f)) {
-            std::vector<std::pair<long long, int32_t>> v;
-            char * q = line;
-            for (int32_t i = 0;; ++i) { char * end; const long long x = std::strtoll(q, &end, 10); if (end == q) break; v.push_back({ x, i }); q = end; }
-            if (v.empty()) continue;
-            const int K = Ks.empty() ? 0 : Ks[std::min(keep.size(), Ks.size() - 1)];
-            if (K < (int) cfg.n_used || K > (int) v.size()) { std::fclose(f); e = "STRATA_DSPARK_KEEP: K out of range"; return false; }
-            std::stable_sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.first > y.first; });
-            std::vector<int32_t> k;
-            for (int i = 0; i < K; ++i) k.push_back(v[(size_t) i].second);
-            std::sort(k.begin(), k.end());
-            keep.push_back(k);
-        }
-        std::fclose(f);
-        if (keep.size() != 3) { e = "STRATA_DSPARK_KEEP: expected 3 lines of counts"; return false; }
-    }
+    auto blk_of = [](const std::string & n) { return ds41_dspark_keep::block_of(n); };
+    auto sliced = [&](const std::string & n) -> int { return keep.empty() ? 0 : ds41_dspark_keep::part_of(n); };   // 0 = no, 1..3 = its dimension
+    if (!ds41_dspark_keep::read(std::getenv("STRATA_DSPARK_KEEP"), (int) cfg.n_used, keep, e)) return false;
     ggml_init_params ip = { (src.size() + 8) * ggml_tensor_overhead(), nullptr, true };
     wctx = ggml_init(ip);
     for (auto & s : src) {
@@ -206,6 +228,10 @@ bool Ds41DSpark::Impl::load(std::string & e) {
     }
     wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_get_default_buffer_type(be));
     if (!wbuf) { e = "cannot allocate the DSpark weights on the backend"; return false; }
+    // STRATA_DSPARK_RING: the tensors that go up as they are in the file, collected here and uploaded after the loop; a
+    // sliced tensor's kept experts are copied from the file straight into the pinned chunks
+    std::vector<ds41_upload_ring::Seg> rsegs;
+    std::vector<ggml_tensor *> rtens;
     for (auto & s : src) {
         const GgufModel & m = *s.first;
         size_t sh = 0;
@@ -221,11 +247,22 @@ bool Ds41DSpark::Impl::load(std::string & e) {
                                         : ggml_type_size(st);                                     // one bias value
             if (sl == 3 && ggml_blck_size(st) != 1) { e = s.second->name + ": quantized gate bias"; return false; }
             const auto & k = keep[(size_t) blk_of(s.second->name)];
+            if (cfg.ring && t->type == st) {
+                if (k.size() * unit != ggml_nbytes(t)) { e = s.second->name + ": size mismatch"; return false; }
+                for (size_t i = 0; i < k.size(); ++i)
+                    rsegs.push_back({ (int) rtens.size(), i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit });
+                rtens.push_back(t);
+                wbytes += ggml_nbytes(t);
+                continue;
+            }
             kept.resize(k.size() * unit);
             for (size_t i = 0; i < k.size(); ++i) std::memcpy(kept.data() + i * unit, (const uint8_t *) data + (size_t) k[i] * unit, unit);
             data = kept.data();
         }
-        if (t->type == (ggml_type) s.second->type) {
+        if (cfg.ring && t->type == (ggml_type) s.second->type) {
+            rsegs.push_back({ (int) rtens.size(), 0, (const uint8_t *) data, ggml_nbytes(t) });
+            rtens.push_back(t);
+        } else if (t->type == (ggml_type) s.second->type) {
             ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
         } else {   // dequantize + requantize in row chunks over the CPU threads
             const ggml_type st = (ggml_type) s.second->type;
@@ -253,6 +290,14 @@ bool Ds41DSpark::Impl::load(std::string & e) {
         }
         wbytes += ggml_nbytes(t);
     }
+    if (cfg.ring && !rtens.empty()) {
+        const auto tr = std::chrono::steady_clock::now();
+        const ds41_upload_ring::Stats st = cfg.ring->p_->upload(rsegs, rtens);   // returns when every copy is done
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr).count();
+        std::fprintf(stderr, "\nDSpark: %.2f GB uploaded through the pinned ring in %.2f s (%.1f GB/s; waited %.2f s for the RAM copies "
+                             "on %d threads, %.2f s for the card)", st.bytes / 1e9, s, st.bytes / 1e9 / std::max(s, 1e-9),
+                     st.fill_wait_ms / 1000.0, st.workers, st.device_wait_ms / 1000.0);
+    }
     if (cfg.shared_head) {
         const ggml_tensor * h = cfg.shared_head;
         if (h->ne[0] != (int64_t) out->shape[0] || h->ne[1] != (int64_t) out->shape[1]) { e = "shared_head: shape differs from output.weight"; return false; }
@@ -278,8 +323,11 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     im.cfg = cfg;
     im.be = cfg.backend;
     if (!im.be) { err = "Ds41DSpark: a backend is required"; return false; }
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
     try {
-        im.side = std::make_unique<GgufModel>(GgufModel::open(cfg.sidecar));
+        // STRATA_DSPARK_BG: preload() already mapped (and paged in) this sidecar - the same file, the same bytes
+        if (!im.side || im.side_path != cfg.sidecar) im.side = std::make_unique<GgufModel>(GgufModel::open(cfg.sidecar));
         im.main = std::make_unique<GgufModel>(GgufModel::open(cfg.main_gguf));
     } catch (const std::exception & e) {
         err = e.what();
@@ -290,7 +338,9 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     im.D = G.n_embd; im.HC = G.hc; im.DH = G.d_head; im.NH = G.n_head; im.OG = G.o_groups; im.OL = G.o_lora;
     im.OGD = G.n_head * G.d_head / G.o_groups; im.NFF = G.n_ff; im.V = G.vocab; im.BS = cfg.block; im.KM = cfg.max_append;
     im.NU = cfg.n_used;
+    const auto t1 = clk::now();
     if (!im.load(err)) return false;
+    const auto t2 = clk::now();
     im.NE = im.BW(0, "ffn.experts.w1.weight")->ne[2];
     if (im.BW(0, "main_proj.weight")->ne[0] != 3 * im.D) { err = "mtp.0.main_proj is not [3*n_embd, n_embd]"; return false; }
     // state + inputs
@@ -307,6 +357,8 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     im.i_pre = ggml_new_tensor_2d(im.sctx, GGML_TYPE_F32, im.HC, im.BS);
     im.i_u = ggml_new_tensor_1d(im.sctx, GGML_TYPE_F32, im.BS);
     im.i_invt = ggml_new_tensor_1d(im.sctx, GGML_TYPE_F32, 1);
+    if (std::getenv("STRATA_DSPARK_PEN") && std::getenv("STRATA_DSPARK_PEN")[0] == '1' && im.BS <= ds41_penalty::kDraft)
+        im.i_pen = ds41_draft_pen::inputs(im.sctx, im.V);   // ~1 MB on the card
     im.sbuf = ggml_backend_alloc_ctx_tensors_from_buft(im.sctx, ggml_backend_get_default_buffer_type(im.be));
     if (!im.sbuf) { err = "cannot allocate the DSpark state"; return false; }
     ggml_backend_buffer_clear(im.sbuf, 0);
@@ -327,6 +379,13 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
             im.o_bonus = take(4);
             im.o_u = take((size_t) im.BS * 4);
             im.o_invt = take(4);
+            if (im.i_pen.cnt) {
+                im.o_pcnt = take((size_t) im.V * 4);
+                im.o_padd = take((size_t) im.V * 4);
+                im.o_plv = take(ds41_draft_pen::kChanges * 4);
+                im.o_plvs = take(ds41_draft_pen::kChanges * 4);
+                im.o_prt = take(4 * 4);
+            }
             im.o_ids = take((size_t) im.BS * 4);
             im.o_conf = take((size_t) im.BS * 4);
             im.cdf_staged = !(ds41_env("STRATA_PINNED_STAGE", "STRATA_P3_HOST_STAGE") && ds41_env("STRATA_PINNED_STAGE", "STRATA_P3_HOST_STAGE")[0] == '0');
@@ -339,11 +398,128 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     }
     im.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.be));
     reset();
+    // STRATA_DSPARK_TRIM=1 (off by default): the weights are on the card, but the file's view stays open and the pages the
+    // upload (or STRATA_DSPARK_BG's read-ahead: the same bytes) touched stay in this process's working set - about 2.7 GiB
+    // that count as used RAM until Windows is short.  Hand them to the standby list; nothing reads them until the next load,
+    // which opens the file again anyway.  Exact: the same bytes are on the card.
+    static const bool trim = std::getenv("STRATA_DSPARK_TRIM") && std::getenv("STRATA_DSPARK_TRIM")[0] == '1';
+    ggml_backend_dev_t trim_dev = trim ? ggml_backend_get_device(im.be) : nullptr;
+    if (trim_dev && ggml_backend_dev_type(trim_dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        const ds41_ram::Now r0 = ds41_ram::now();
+        for (size_t s = 0; s < im.side->size(); ++s) ds41_ram::trim_mapped(im.side->shard(s).mapping(), im.side->shard(s).file_size());
+        const ds41_ram::Now r1 = ds41_ram::now();
+        std::fprintf(stderr, "\nDSpark: the file's pages given back (STRATA_DSPARK_TRIM): working set %.1f -> %.1f GiB, free RAM %.1f -> %.1f\n",
+                     r0.wset, r1.wset, r0.avail, r1.avail);
+    }
+    {
+        const auto t3 = clk::now();
+        auto sec = [](clk::duration d) { return std::chrono::duration<double>(d).count(); };
+        char b[96];
+        std::snprintf(b, sizeof b, "open %.2f s, weights %.2f s, state %.2f s", sec(t1 - t0), sec(t2 - t1), sec(t3 - t2));
+        im.prof = b;
+    }
+    return true;
+}
+
+// STRATA_DSPARK_BG (see the header).  Windows: PrefetchVirtualMemory (one large read a chunk, looked up at run time - the
+// build's _WIN32_WINNT may predate it), then one read per 4 KiB page so every page is resident when the chunk is counted
+// (a page still in flight blocks that read); elsewhere the page reads alone.  Reads only: the mapping is read-only and
+// nothing here writes the object's device state.
+bool Ds41DSpark::preload(const std::string & sidecar, const std::function<bool()> & may_read, size_t chunk, size_t * paged,
+                         double * io_ms, std::string & err) {
+    Impl & im = *p_;
+    if (paged) *paged = 0;
+    if (io_ms) *io_ms = 0;
+    if (im.wctx) { err = "DSpark preload: the stack is already loaded"; return false; }
+    try {
+        if (!im.side) {
+            im.side = std::make_unique<GgufModel>(GgufModel::open(sidecar));
+            im.side_path = sidecar;
+        }
+    } catch (const std::exception & e) {
+        err = e.what();
+        return false;
+    }
+    // the bytes load() reads: every mtp.* tensor, of the experts and their gate only STRATA_DSPARK_KEEP's (a bad value: all
+    // of them, load() reports it), in whole pages and groups of `chunk` bytes
+    constexpr uintptr_t PG = 4096;
+    ds41_dspark_keep::Keep keep;
+    std::string kerr;
+    if (!ds41_dspark_keep::read(std::getenv("STRATA_DSPARK_KEEP"), 1, keep, kerr)) keep.clear();
+    std::vector<ds41_dspark_keep::Span> r;
+    for (size_t s = 0; s < im.side->size(); ++s)
+        for (const auto & ti : im.side->shard(s).tensors()) {
+            if (ti.name.rfind("mtp.", 0) != 0 || !im.side->in_bounds(ti, s)) continue;
+            const int part = keep.empty() ? 0 : ds41_dspark_keep::part_of(ti.name), b = ds41_dspark_keep::block_of(ti.name);
+            const std::vector<int32_t> * k = part && b >= 0 && b < (int) keep.size() ? &keep[(size_t) b] : nullptr;
+            const size_t row = k ? ggml_row_size((ggml_type) ti.type, (int64_t) ti.shape[0]) : 0;
+            const uint64_t unit = !k ? 0 : part == 1 ? (ti.shape.size() > 1 ? row * (uint64_t) ti.shape[1] : 0)
+                                : part == 2 ? row : ggml_type_size((ggml_type) ti.type);
+            ds41_dspark_keep::add(r, (uintptr_t) im.side->shard(s).tensor_data(ti), tensor_payload_bytes(ti), k, unit);
+        }
+    const auto m = ds41_dspark_keep::groups(std::move(r), PG, chunk);
+#if defined(_WIN32)
+    struct RangeEntry { void * va; size_t n; };   // WIN32_MEMORY_RANGE_ENTRY's layout
+    using PrefetchFn = BOOL (WINAPI *)(HANDLE, ULONG_PTR, RangeEntry *, ULONG);
+    static const PrefetchFn prefetch = [] {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        return k ? reinterpret_cast<PrefetchFn>(GetProcAddress(k, "PrefetchVirtualMemory")) : (PrefetchFn) nullptr;
+    }();
+#endif
+    using clk = std::chrono::steady_clock;
+    double busy = 0;
+    size_t done = 0;
+    volatile uint8_t sink = 0;
+    uint8_t acc = 0;
+    for (const auto & g : m) {
+        if (!may_read()) { err = "cancelled"; if (paged) *paged = done; if (io_ms) *io_ms = busy; return false; }
+        const auto ts = clk::now();
+#if defined(_WIN32)
+        if (prefetch) {
+            std::vector<RangeEntry> e;
+            for (const auto & x : g) e.push_back({ (void *) x.a, (size_t) (x.b - x.a) });
+            (void) prefetch(GetCurrentProcess(), (ULONG_PTR) e.size(), e.data(), 0);
+        }
+#endif
+        for (const auto & x : g) {
+            for (uintptr_t a = x.a; a < x.b; a += PG) acc ^= *(const volatile uint8_t *) a;
+            done += (size_t) (x.b - x.a);
+        }
+        busy += std::chrono::duration<double, std::milli>(clk::now() - ts).count();
+    }
+    sink = acc;
+    (void) sink;
+    if (paged) *paged = done;
+    if (io_ms) *io_ms = busy;
     return true;
 }
 
 void Ds41DSpark::reset() {
     p_->filled.assign(WIN, -1);
+    if (ds41_tap::on()) ds41_tap::write(ds41_tap::RESET, {});
+}
+
+bool Ds41DSpark::get_window(Window & w) const {
+    const Impl & im = *p_;
+    if (im.is_parked || !im.sbuf || im.ring.empty()) return false;
+    const size_t n = (size_t) ggml_nelements(im.ring[0]);
+    ggml_backend_synchronize(im.be);   // the last step's writes
+    w.rows.resize(im.ring.size() * n);
+    for (size_t b = 0; b < im.ring.size(); ++b) ggml_backend_tensor_get(im.ring[b], w.rows.data() + b * n, 0, n * sizeof(float));
+    w.filled = im.filled;
+    return true;
+}
+
+bool Ds41DSpark::set_window(const Window & w) {
+    Impl & im = *p_;
+    if (im.is_parked || !im.sbuf || im.ring.empty()) return false;
+    const size_t n = (size_t) ggml_nelements(im.ring[0]);
+    if (w.rows.size() != im.ring.size() * n || w.filled.size() != (size_t) WIN) return false;
+    ggml_backend_synchronize(im.be);
+    for (size_t b = 0; b < im.ring.size(); ++b) ggml_backend_tensor_set(im.ring[b], w.rows.data() + b * n, 0, n * sizeof(float));
+    im.filled = w.filled;
+    if (ds41_tap::on()) ds41_tap::write(ds41_tap::WINDOW, {});
+    return true;
 }
 
 void Ds41DSpark::Impl::set_identity_pre() {
@@ -423,12 +599,30 @@ bool Ds41DSpark::park(bool pinned, size_t min_free_bytes, std::string & err) {
     im.last_key = { -1, 0 };
     ggml_backend_buffer_free(im.sbuf);
     im.sbuf = nullptr;
+    im.pen_add_id = 0;
     ds41_dspark_detach(im.sctx);
     ggml_backend_buffer_free(im.wbuf);
     im.wbuf = nullptr;
     ds41_dspark_detach(im.wctx);
     im.is_parked = true;
     return true;
+}
+
+void Ds41DSpark::release_graph() {
+    Impl & im = *p_;
+    if (im.ga) {
+        ggml_backend_synchronize(im.be);
+        ggml_gallocr_free(im.ga);
+        im.ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.be));
+        im.last_key = { -1, 0 };   // the next step plans its graph again
+    }
+    reset();
+}
+
+size_t Ds41DSpark::device_bytes() const {
+    const Impl & im = *p_;
+    return (im.wbuf ? ggml_backend_buffer_get_size(im.wbuf) : 0) + (im.sbuf ? ggml_backend_buffer_get_size(im.sbuf) : 0) +
+           (im.ga ? ggml_gallocr_get_buffer_size(im.ga, 0) : 0);
 }
 
 bool Ds41DSpark::unpark(std::string & err) {
@@ -475,7 +669,7 @@ static ggml_tensor * fake_quant_fp8(ggml_context * c, ggml_tensor * x) {
 }
 
 Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
-    const bool draft = mode > 0, sampled = mode == 2;
+    const bool draft = mode > 0, sampled = mode == 2 || mode == 4, pen = mode >= 3;
     G & gr = graphs[{ k, mode }];
     if (gr.gf) return gr;
     ggml_init_params ip = { 16384 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16384, false), nullptr, true };
@@ -562,7 +756,10 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
         ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
         ggml_tensor * sc = ggml_sqrt(c, ggml_softplus(c, rl));                                  // [NE, BS]
         ggml_tensor * ids = ggml_argsort_top_k(c, ggml_add(c, sc, BW(b, "ffn.gate.bias")), (int) NU);   // [NU, BS]
-        if (std::getenv("STRATA_DSPARK_COUNT")) { ggml_set_output(ids); gr.rids.push_back(ids); ggml_build_forward_expand(gf, ids); }
+        if (std::getenv("STRATA_DSPARK_COUNT")) {   // (a copy: ids is a view into the full order, its rows are not next to each other)
+            ggml_tensor * idc = ggml_cont(c, ids);
+            ggml_set_output(idc); gr.rids.push_back(idc); ggml_build_forward_expand(gf, idc);
+        }
         ggml_tensor * wts = ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_3d(c, sc, 1, sc->ne[0], BS), ids), NU, BS);
         if (Gm.norm_topk && NU > 1) wts = ggml_div(c, wts, ggml_scale_bias(c, ggml_sum_rows(c, wts), 1.0f, 1e-20f));
         wts = ggml_scale(c, wts, (float) Gm.weights_scale);
@@ -603,11 +800,13 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
     // STRATA_DSPARK_HEAD_ROWS (cfg.head_rows): only the slots a verify window can take; slot i reads only slot i - 1's
     // token, so the slots kept are the same ops on the same inputs as before
     const int64_t NHR = cfg.head_rows > 0 ? std::min<int64_t>(BS, cfg.head_rows) : BS;
+    ds41_draft_pen::Rows pen_rows(c, i_pen);
     for (int64_t i = 0; i < NHR; ++i) {
         ggml_tensor * e = ggml_get_rows(c, W("mtp.2.markov_head.embed.weight"), tok);            // [256, 1]
         ggml_tensor * bias = ggml_mul_mat(c, W("mtp.2.markov_head.head.weight"), e);             // [V, 1]
         ggml_mul_mat_set_prec(bias, GGML_PREC_F32);
         ggml_tensor * li = ggml_add(c, ggml_view_2d(c, lg, V, 1, lg->nb[1], (size_t) i * lg->nb[1]), bias);
+        if (pen) li = pen_rows.row(li);
         if (!sampled) tok = ggml_argmax(c, li);                                                   // I32 [1]
         else {
             // inverse CDF: q = softmax(li / T); tok = #{ x : cdf[x] < u_i } (clamped to V - 1) - exactly the token whose
@@ -639,19 +838,23 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
         static const bool id_guard = !(std::getenv("STRATA_DSPARK_ID_GUARD") && std::getenv("STRATA_DSPARK_ID_GUARD")[0] == '0');
         if (!sampled && id_guard && i + 1 < NHR)
             tok = ggml_cast(c, ggml_clamp(c, ggml_cast(c, tok, GGML_TYPE_F32), 0.0f, (float) (V - 1)), GGML_TYPE_I32);
+        if (pen && i + 1 < NHR) pen_rows.took(tok);   // (this slot's row is in the graph already: its token was expanded above)
     }
     return gr;
 }
 
-bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf) {
-    return p_->run(mh, pos, k, bonus, ids, conf, nullptr, 1.0f, nullptr);
+bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf,
+                      const ds41_penalty::DraftPlan * pen) {
+    return p_->run(mh, pos, k, bonus, ids, conf, nullptr, 1.0f, nullptr, pen);
 }
 
+bool Ds41DSpark::can_penalize() const { return p_->i_pen.cnt != nullptr; }
+
 bool Ds41DSpark::step_sampled(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf,
-                              const float * u, float inv_temp, float * cdf) {
+                              const float * u, float inv_temp, float * cdf, const ds41_penalty::DraftPlan * pen) {
     // cdf may be null when staged_cdf() is non-null: the rows are then read from the pinned staging in place
     if (bonus < 0 || !u || (!cdf && !p_->cdf_staged)) { p_->err = "DSpark step_sampled: needs a bonus token, uniforms and a cdf buffer"; return false; }
-    return p_->run(mh, pos, k, bonus, ids, conf, u, inv_temp, cdf);
+    return p_->run(mh, pos, k, bonus, ids, conf, u, inv_temp, cdf, pen);
 }
 
 int64_t Ds41DSpark::vocab() const { return p_->V; }
@@ -661,8 +864,9 @@ const float * Ds41DSpark::staged_cdf() const {
 }
 
 bool Ds41DSpark::Impl::run(const float * mh, const int * pos, int k, int bonus, int * ids, float * conf,
-                           const float * u, float inv_temp, float * cdf) {
+                           const float * u, float inv_temp, float * cdf, const ds41_penalty::DraftPlan * pen) {
     Impl & im = *this;
+    if (bonus < 0 || !im.i_pen.cnt) pen = nullptr;
     if (k < 1 || k > im.KM) { im.err = "DSpark step: k out of range"; return false; }
     if (im.is_parked) { im.err = "DSpark step: the stack is parked (unpark first)"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -708,8 +912,17 @@ bool Ds41DSpark::Impl::run(const float * mh, const int * pos, int k, int bonus, 
             put(im.i_u, im.o_u, u, (size_t) im.BS * 4);
             put(im.i_invt, im.o_invt, &inv_temp, 4);
         }
+        if (pen) {
+            const ds41_draft_pen::RatesRow rr = ds41_draft_pen::rates_row(pen->r);
+            put(im.i_pen.cnt, im.o_pcnt, pen->cnt, (size_t) im.V * 4);   // (every step: the last one's graph wrote into it)
+            if (im.pen_add_id != pen->add_id) put(im.i_pen.add, im.o_padd, pen->add, (size_t) im.V * 4);
+            im.pen_add_id = pen->add_id;
+            put(im.i_pen.leave, im.o_plv, pen->leave, sizeof pen->leave);
+            put(im.i_pen.leaves, im.o_plvs, pen->leaves, sizeof pen->leaves);
+            put(im.i_pen.rates, im.o_prt, rr.v, sizeof rr.v);
+        }
     }
-    const int mode = !draft ? 0 : u ? 2 : 1;
+    const int mode = !draft ? 0 : (u ? 2 : 1) + (pen ? 2 : 0);
     Impl::G & gr = im.graph(k, mode);
     // ONE gallocr serves every cached graph, and ggml_gallocr only places tensors whose data is NULL: a cached graph
     // kept the addresses of its FIRST allocation, which a later, bigger graph's reserve frees (the buffer is
@@ -790,5 +1003,15 @@ bool Ds41DSpark::Impl::run(const float * mh, const int * pos, int k, int bonus, 
         }
     }
     im.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ds41_tap::on()) {   // STRATA_DSPARK_TAP
+        ds41_tap::Rec r;
+        const float none[5] = { 0, 0, 0, 0, 0 };
+        r.i(k); r.i(bonus); r.i(mode); r.i((int32_t) (3 * im.D));
+        r.f(inv_temp); r.put(u ? u : none, 5);
+        r.put(pos, (size_t) k);
+        r.put(mh, (size_t) k * (size_t) (3 * im.D));
+        if (draft) { r.put(ids, 5); r.put(conf, 5); }
+        ds41_tap::write(ds41_tap::STEP, r);
+    }
     return true;
 }

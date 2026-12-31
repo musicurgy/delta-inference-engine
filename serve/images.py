@@ -268,7 +268,7 @@ class ImageGen:
                 tail = "\n".join(log.strip().splitlines()[-12:])
                 what = why or (f"sd-cli exited with code {proc.returncode}" if proc.returncode
                                else "sd-cli wrote no image")
-                self._say(f"image job failed: {what}\n{tail}")
+                self._say(f"image job failed: {what} (the client got the end of its log)")
                 raise ImageJobFailed(f"{what}; the end of its log:\n{tail}")
             images = [p.read_bytes() for p in outs]
         finally:

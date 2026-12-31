@@ -83,6 +83,22 @@ class Parsing(unittest.TestCase):
             input_messages({"input": [{"type": "reasoning", "encrypted_content": ENCRYPTED_PREFIX + "!!"}]})
         self.assertEqual(e.exception.param, "input[0].encrypted_content")
 
+    def test_an_answer_of_thinking_only_stays_a_turn(self):
+        """As on the chat route: without it the two user messages become one, and the kept conversation is read again."""
+        think = lambda text: {"type": "reasoning", "content": [{"type": "reasoning_text", "text": text}]}    # noqa: E731
+        user, call = {"role": "user", "content": "q"}, {"type": "function_call", "name": "f", "arguments": "{}", "call_id": "c"}
+        turn = {"role": "assistant", "content": "", "reasoning_content": "hm"}
+        self.assertEqual(input_messages({"input": [user, think("hm"), user]}), [user, turn, user])
+        self.assertEqual(input_messages({"input": [user, think("h"), think("m"), user, think("hm"), user]}), [user, turn, user, turn, user])
+        self.assertEqual(input_messages({"input": [user, think("hm"), {"role": "developer", "content": "d"}]})[:2], [user, turn])
+        self.assertEqual([m["role"] for m in input_messages({"input": [user, call, {
+            "type": "function_call_output", "call_id": "c", "output": "o"}, think("hm"), user]})],
+                         ["user", "assistant", "tool", "assistant", "user"])
+        self.assertEqual(input_messages({"input": [user, think(" "), user]}), [user, user])       # no thinking to keep
+        self.assertEqual(input_messages({"input": [user, think("hm")]}), [user])                  # not answered yet
+        self.assertEqual([m["role"] for m in input_messages({"input": [user, call, think("hm"), {
+            "type": "function_call_output", "call_id": "c", "output": "o"}]})], ["user", "assistant", "tool"])
+
     def test_bad_arguments_from_a_cut_off_call_do_not_refuse_the_conversation(self):
         # 0.95 (cut_arguments): a call cut inside its first key has no arguments; text that is not a cut object keeps
         # the old form

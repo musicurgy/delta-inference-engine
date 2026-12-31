@@ -33,7 +33,11 @@ this PC only. The details and every setting are in [docs/DETAILS.md](docs/DETAIL
 - **API key.** `"api_key"` in the run config (or `STRATA_API_KEY`) is required on `/v1/*` and on every endpoint
   that shows the model's state, requests or answers (`/status`, `/metrics`, `/settings`, `/mcp`, `/props`, `/slots`,
   `/api/requests`, `/config`) and on every `POST`. It is compared in constant time. Set one before you open the
-  server to your network or put a tunnel in front of it.
+  server to your network or put a tunnel in front of it. Every key has full control: it can change settings, choose,
+  unload and restart the model. Several keys keep the users' texts apart; they do not limit what a user may do.
+- **Slow clients (1.0).** A client has 30 s to send a request's headers, and its body may stop for at most 60 s; an upload
+  that keeps coming (4 KB/s or more) and a long answer are never cut. `STRATA_REQUEST_READ_TIMEOUT_S` changes the 60
+  (0 = no limit on either).
 - **Host check (DNS rebinding, 0.1.38).** Without an API key the server answers only requests whose `Host` is a name
   it knows (`localhost`, an IP address, the address it listens on and, when it listens beyond this PC, this PC's
   name). Others get 403. `"allowed_hosts"` adds names; with an API key the key decides.

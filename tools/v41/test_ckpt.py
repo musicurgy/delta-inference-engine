@@ -46,7 +46,7 @@ def index(path: Path, layout: dict) -> None:
 class Table(unittest.TestCase):
     def test_rows_have_what_the_entry_points_read(self):
         t = ckpt.load()
-        self.assertEqual(t["default"], "1017")
+        self.assertEqual(t["default"], "1214")   # 12-15: 1214 is the default; 1017 stays selectable
         self.assertEqual(set(t["order"]), set(t["checkpoints"]))
         for cid, r in t["checkpoints"].items():
             with self.subTest(cid):
@@ -72,11 +72,82 @@ class Table(unittest.TestCase):
         self.assertEqual(v["CK_IMATRIX"], "tools\\v41\\serve\\drafter-imatrix.bin")
         for role in ("rank", "keep", "drafter_imatrix"):
             self.assertTrue((ROOT / ckpt.derived(role, "1017")).exists(), role)
+        self.assertEqual(v["CK_ENGRAM_HOT"], "engram-hot-2g.bin")
+
+    def test_the_running_model_picks_the_checkpoint(self):
+        """12-15: 1214 is the default, but the launcher follows the model that runs - a 1017 install keeps 1017's files"""
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            root, models = Path(d) / "repo", Path(d) / "models"
+            root.mkdir(); models.mkdir()
+            env = {"DS41_MODELS": str(models)}
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1214")          # nothing installed: the default
+            (root / "model-choice.txt").write_text("unsloth/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf\n")
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1017")
+            (root / "model-choice.txt").write_text("unsloth/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf\n")
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1214")
+            self.assertEqual(ckpt.active_id(env={**env, "DS41_GGUF": "X:/m/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf"},
+                                            root=str(root)), "1017")                  # DS41_GGUF wins over the menu
+            self.assertEqual(ckpt.active_id(env={**env, "DS41_CHECKPOINT": "1017"}, root=str(root)), "1017")
+            (root / "model-choice.txt").unlink()
+            (models / "DeepSeek-V4.1-Flash-1017-Q2.gguf").write_bytes(b"")           # a 1017 ds4 Q2 install
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1017")
+            self.assertEqual(ckpt.active_id(env={**env, "DS41_CHECKPOINT": "1214"}, root=str(root)), "1214")
+            # 12-21: a custom-named model (its name claims no checkpoint) on that 1017 install stays on 1017
+            (root / "model-choice.txt").write_text("custom/my-own-q3.gguf\n")
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1017")
+            # a generic name the 0910 base's ("reference") row matches says nothing: the folder's 1017 Q2 decides
+            (root / "model-choice.txt").write_text("custom/DeepSeek-V4.1-Flash-Q3_K_M.gguf\n")
+            self.assertEqual(ckpt.which("DeepSeek-V4.1-Flash-Q3_K_M.gguf")[0], "v41")
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1017")
+            (models / "DeepSeek-V4.1-Flash-1017-Q2.gguf").unlink()
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1214")         # nothing says otherwise: the default
+
+    def test_a_custom_files_metadata_names_its_checkpoint(self):
+        """12-21: a custom-named GGUF: its general.* metadata, before the folder scan; the reference base's generic name
+        does not make the launcher run the 0910 base's files"""
+        import struct, tempfile
+        def gguf(path, kv):
+            body = b"".join(struct.pack("<Q", len(k)) + k.encode() + struct.pack("<I", 8) + struct.pack("<Q", len(v)) + v.encode()
+                            for k, v in kv.items())
+            path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + body)
+        with tempfile.TemporaryDirectory() as d:
+            root, models = Path(d) / "repo", Path(d) / "models"
+            (models / "custom").mkdir(parents=True); root.mkdir()
+            env = {"DS41_MODELS": str(models)}
+            (root / "model-choice.txt").write_text("custom/mine.gguf\n")
+            (models / "DeepSeek-V4.1-Flash-1017-Q2.gguf").write_bytes(b"")
+            gguf(models / "custom" / "mine.gguf", {"general.name": "DeepSeek-V4.1-Flash-1214 my quant"})
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1214")
+            gguf(models / "custom" / "mine.gguf", {"general.name": "DeepSeek-V4.1-Flash"})
+            self.assertEqual(ckpt.active_id(env=env, root=str(root)), "1017")         # generic: the folder's 1017 Q2
+
+    def test_1214_unsloth_is_pinned(self):
+        """12-21: the commit 1.0's numbers were measured on (checked by the downloaded files' SHA-256s)"""
+        self.assertEqual(ckpt.row("1214")["models"]["unsloth"]["revision"], "d84dcdef7b153330554f89c54070152486b12b8f")
+
+    def test_1214_row(self):
+        """1214 (2026-12-14): its own drafter, hot-set, rank and KEEP files, Unsloth's GGUF, no drafter imatrix yet"""
+        v = ckpt.bat_vars("1214")
+        self.assertEqual(v["CK_DS"], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(v["CK_FP"], "01d826e0c876224a")
+        self.assertEqual(v["CK_DRAFT_UNI"], "V41-1214-MTP-iq2xxs.gguf")
+        self.assertEqual(v["CK_ENGRAM_HOT"], "engram-hot-2g-1214.bin")
+        self.assertEqual((v["CK_Q2"], v["CK_IMATRIX"]), ("", ""))
+        self.assertEqual(v["CK_KEEP"], "tools/v41/serve/dspark_expert_counts_1214.txt")
+        self.assertEqual(v["CK_VISION_REPO"], "nazeshinjite/DeepSeek-V4.1-Flash-1214-ds4-GGUF")
+        self.assertEqual(v["CK_VISION_REV"], "6b1a570acfdd71991806c86901cfa8cc8b516bf6")   # the measured commit
+        self.assertEqual(ckpt.bat_vars("1017")["CK_VISION_REV"], "")   # unpinned: the repository's main
+        self.assertEqual(ckpt.derived("rank", "1214"), "data/ds41/rank-1214-alloc.bin")
+        for role in ("rank", "keep"):
+            self.assertTrue((ROOT / ckpt.derived(role, "1214")).exists(), role)
+            self.assertEqual(ckpt.which(str(ROOT / ckpt.derived(role, "1214")))[0], "1214", role)
+        self.assertEqual(ckpt.row("1214")["models"]["unsloth"]["repo"], "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
 
     def test_the_batch_files_defaults_are_the_default_row(self):
-        """Start DeepSeek.bat / setup-ds41-models.bat / first-start.bat keep 1017's names for when the table cannot be
+        """Start DeepSeek.bat / setup-ds41-models.bat / first-start.bat keep the default row's names for when the table cannot be
         read: they must be the table's default row, value for value"""
-        v = ckpt.bat_vars()
+        v = ckpt.bat_vars(ckpt.load()["default"])   # the table's default (not this folder's model-choice.txt)
         for bat in ("Start DeepSeek.bat", "setup-ds41-models.bat", "tools/v41/serve/first-start.bat"):
             text = (ROOT / bat).read_text(encoding="utf-8")
             sets = re.findall(r'^set "(CK_[A-Z_0-9]+)=([^"]*)"\s*$', text, re.M)
@@ -126,7 +197,8 @@ class Table(unittest.TestCase):
         self.assertIn("ckpt.py imatrix-ok", text)
 
     def test_active_row_and_a_bad_name(self):
-        self.assertEqual(ckpt.active_id(env={}), "1017")
+        with tempfile.TemporaryDirectory() as empty:   # no model-choice.txt, no models: the table's default
+            self.assertEqual(ckpt.active_id(env={}, root=empty), ckpt.load()["default"])
         self.assertEqual(ckpt.active_id(env={"DS41_CHECKPOINT": "v41"}), "v41")
         with self.assertRaises(ckpt.TableError):
             ckpt.active_id(env={"DS41_CHECKPOINT": "1125"})
@@ -385,7 +457,11 @@ class Launcher(unittest.TestCase):
 
     def run_report(self, cfg, env):
         out = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(out):
+        # the launcher's checkpoint follows the model that runs (DS41_GGUF): set it, so the worktree's own
+        # model-choice.txt (whatever the developer last picked) cannot leak into the test
+        env = {"DS41_GGUF": cfg["args"][1], **env}
+        ck = ckpt.row(ckpt.active_id(env=env))   # what the launcher's import-time CK would be for this run
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(self.L, "CK", ck), redirect_stdout(out):
             for k in ("STRATA_SERVE_DSPARK", "STRATA_DSPARK_KEEP", "STRATA_ENGRAM_HOT"):
                 if k not in env:
                     os.environ.pop(k, None)

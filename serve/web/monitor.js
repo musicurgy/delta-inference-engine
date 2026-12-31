@@ -48,7 +48,7 @@ function list() {
 }
 function content() {
   if (!detail) return;
-  let value = detail[pane] || (pane === "response" && detail.stream ? "Streaming response: see Output and the request error, if any." : "No content.");
+  let value = detail[pane] || (detail.other_key ? "Sent with another API key: only that key sees its text." : pane === "response" && detail.stream ? "Streaming response: see Output and the request error, if any." : "No content.");
   if (pane === "output") { try { value = JSON.stringify(JSON.parse(value), null, 2); } catch (_) {} }
   text("content", value);
   const note = pane === "output" && detail.error ? "Raw model output retained for diagnosis. The API returned an error." : pane === "input" ? "Original request body." : pane === "output" ? "Model answer. JSON is formatted here for readability." : pane === "reasoning" ? "Separate reasoning content, when enabled." : "API response body.";

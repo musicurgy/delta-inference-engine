@@ -175,6 +175,16 @@ inline float hsum8(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
+// The same eight lanes in the order of ggml-cpu's hsum_float_8 (arch/x86/quants.c).  The rows here do ggml's integer
+// sums and one fmadd per block in ggml's block order, and the format's constant is a power of two, so with this sum a
+// row is ggml's vec_dot bit for bit (native_expert.cpp, STRATA_IQ_DOWN_MT; iq_avx2_parity checks the bits).
+inline float hsum8_ggml(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
 // E-2 (iq_avx512.cpp) on the AVX-2 path: the pool streams the expert rows from DRAM at ~25 GB/s (4 KB pages
 // when large pages are refused), so ask for the bytes a few blocks before the decode needs them - 2048 B is
 // two gate/up rows ahead, a row is ~1 KB.  Same switch as the AVX-512 kernels: STRATA_IQ_PREFETCH is the
@@ -367,6 +377,35 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     }
 };
 
+// IQ2_XXS: the four grid entries of a half by one gather (its index bytes need no arithmetic), the signs from scalar loads.
+// kIq256Gather2 only: with the signs gathered as well it is slower on a P-core.
+template <> struct Fmt32<116> {
+    static constexpr int bytes = 66;
+    static constexpr float K = 0.125f;
+    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const uint8_t* q = b + 2 + 16 * j + 8 * half;
+        const uint32_t w = u32(q + 4);
+        g = _mm256_i32gather_epi64((const long long*) iq2xxs_grid, _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int) u32(q))), 8);
+        sgn = _mm256_set_epi64x((long long) even_signs.v[(w >> 21) & 127], (long long) even_signs.v[(w >> 14) & 127],
+                                (long long) even_signs.v[(w >> 7) & 127], (long long) even_signs.v[w & 127]);
+        sc = sc32(2 * (int) (w >> 28) + 1);
+    }
+};
+
+// IQ2_S, kIq256Gather2: Fmt32<22> with its grid indices kept in a register for one gather.  Raptor Cove P-core, down rows at
+// one / two tokens: 0.49 / 0.60 ms, scalar 0.58 / 0.71, Fmt32<122> 0.77 / 0.89.
+template <> struct Fmt32<222> {
+    static constexpr int bytes = 82;
+    static constexpr float K = 0.125f;
+    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const __m128i ix = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int) u32(b + 2 + 8 * j + 4 * half)),
+                                             _mm_loadl_epi64((const __m128i*) &hi_spread.iq2s[b[66 + 2 * j + half]]));
+        g = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm_cvtepu16_epi32(ix), 8);
+        sgn = sgn_vec_at(b + 2 + 32 + 8 * j + 4 * half);
+        sc = scale_vec(scale_vecs.s16[b[74 + 2 * j + half]]);
+    }
+};
+
 // ---- the row kernels, twice: the AVX2 forms and the AVX-VNNI ones (iq_avx2_rows.inl)
 namespace plain {
 #define STRATA_ROWS_VNNI 0
@@ -458,37 +497,67 @@ int iq256_variant() noexcept {
     // STRATA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.
     const int s = iq256_gather_setting();
+    if (s != 0 && iq_fast_on() && cpu_perf_core_here()) return kIq256Gather2 | (vnni_on() ? kIq256Vnni : 0);   // STRATA_IQ_FAST
     return ((s >= 0 ? s == 1 : cpu_gather_fast_here()) ? kIq256Gather : 0) | (vnni_on() ? kIq256Vnni : 0);
 }
 
-int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 0); }
+int iq256_variants() noexcept { return kIq256Gather | kIq256Gather2 | (vnni_on() ? kIq256Vnni : 0); }
 
 void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                      const void* const* act, int nt, float* const* ff, int r0, int r1, float lim) {
-    const bool g = (variant & kIq256Gather) != 0;
+    const int g = (variant & kIq256Gather2) != 0 ? 2 : (variant & kIq256Gather) != 0 ? 1 : 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
-        else vnni::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+        if (g == 2) vnni::gu_type<2>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+        else if (g == 1) vnni::gu_type<1>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+        else vnni::gu_type<0>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
         return;
     }
 #endif
-    if (g) plain::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
-    else plain::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+    if (g == 2) plain::gu_type<2>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+    else if (g == 1) plain::gu_type<1>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
+    else plain::gu_type<0>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, lim);
 }
 
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
-    const bool g = (variant & kIq256Gather) != 0;
+    const int g = (variant & kIq256Gather2) != 0 ? 2 : (variant & kIq256Gather) != 0 ? 1 : 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-        else vnni::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        if (g == 2) vnni::dot_type<2>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        else if (g == 1) vnni::dot_type<1>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        else vnni::dot_type<0>(type, nt, w, row_bytes, n, act, out, r0, r1);
         return;
     }
 #endif
-    if (g) plain::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-    else plain::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    if (g == 2) plain::dot_type<2>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    else if (g == 1) plain::dot_type<1>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    else plain::dot_type<0>(type, nt, w, row_bytes, n, act, out, r0, r1);
+}
+
+bool iq256_exact_supported(int type) noexcept {
+    return type == 16 || type == 17 || type == 18 || type == 19 || type == 22;
+}
+
+void iq256_exact_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+                        int nt, float* const* out, int r0, int r1) {
+    const int g = (variant & kIq256Gather2) != 0 ? 2 : (variant & kIq256Gather) != 0 ? 1 : 0;
+#if STRATA_AVXVNNI
+    if (variant & kIq256Vnni) {
+        if (g == 2) vnni::exact_type<2>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        else if (g == 1) vnni::exact_type<1>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        else vnni::exact_type<0>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        return;
+    }
+#endif
+    if (g == 2) plain::exact_type<2>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    else if (g == 1) plain::exact_type<1>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    else plain::exact_type<0>(type, nt, w, row_bytes, n, act, out, r0, r1);
+}
+
+void iq256_exact_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                      float* const* out, int r0, int r1) {
+    iq256_exact_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,

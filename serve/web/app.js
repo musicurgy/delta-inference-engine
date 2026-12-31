@@ -26,6 +26,8 @@ const ext = {
   save: null,           // () the chat changed: keep it (history.js), instead of the one-chat localStorage copy
   newChat: null,        // () -> true when it started the new chat itself
   keepChanged: null,    // (on) "Keep chats" was switched in Sampling
+  afterMcp: [],         // () GET /mcp's answer is in mcpInfo
+  afterChat: [],        // () the chat was drawn: maybe another chat than before
   afterSetup: [],       // (GET /setup's answer) the Setup card was drawn
 };
 
@@ -421,7 +423,8 @@ function renderAbout(eng, hw, st) {
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
     ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
     ["Speculation", eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
-    ["Images", eng.images ? "on" : "off (Enable Pictures.bat turns them on)"],
+    ["Images", eng.images ? "on" : eng.images_missing ? `not set up: ${eng.images_missing} missing (Enable Pictures.bat installs it)`
+      : "off (Enable Pictures.bat turns them on)"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
@@ -445,6 +448,7 @@ $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (las
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config: the chat offers them to the model (opt-in per request,
 // "strata_mcp": true, which only this page sends); the Monitor lists the servers and what they offer.
+// "web_search": the service that would get this page's searches (the web search switch, everyday.js), or null.
 let mcpInfo = {servers: [], tools: 0}, mcpRetry = null;
 async function loadMcp() {
   try {
@@ -459,6 +463,7 @@ async function loadMcp() {
 const MCP_STATE = {ready: ["st-badge--generating", "Connected"], starting: ["st-badge--reading", "Starting"],
                    failed: ["st-badge--error", "Failed"], stopped: ["st-badge--queued", "Stopped"], idle: ["", "Waiting"]};
 function renderMcp() {
+  for (const f of ext.afterMcp) f();
   const servers = mcpInfo.servers || [];
   $("mcp-card").hidden = !servers.length;
   $("mcp-row").hidden = !servers.length;
@@ -535,18 +540,43 @@ $("cfg-save").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ Setup (GET / POST /setup)
 // The launcher's choices in plain words: the model, speed or quality, the second card.  Apply restarts the server.
-const MODE_NOTE = {fast: "The fastest. A little less close to DeepSeek's own model.",
-  balanced: "Closer to DeepSeek's own model, a little slower.", exact: "The closest, the slowest."};
-let setupState = null, setupMode = "fast", setupModeSet = false, setupGpu = false;
+const MODE_NOTE = {fast: "The fastest: leans towards experts that are already loaded. A little less close to DeepSeek's own model.",
+  balanced: "Leans less towards loaded experts: closer to DeepSeek's own model, a little slower.",
+  exact: "No leaning and nothing skipped: the closest, the slowest."};
+// a model with one setting (its rows have "auto"): what it does, in plain words, and a Quality saved earlier
+const modeNote = (r, mode) => !r || !r.modes || !("auto" in r.modes) || mode === "exact" ? MODE_NOTE[mode]
+  : mode === "balanced" ? (r.leans || r.leans_ram ? "Your saved Quality choice: leans less than Standard, and nothing is skipped." : "Your saved Quality choice: as Standard, but no light experts are skipped.")
+    + " A little slower. Choose Standard to go back."
+  : r.leans_ram ? "Leans towards experts that are already loaded, with 64 GB of RAM a little more than on bigger PCs. Nothing is skipped."
+  : r.leans ? "Leans towards experts that are already loaded, more than with the smaller files" + (r.skips ? ", and skips light ones that are not on the card." : ".")
+    + " This file has accuracy to spare: it stays closer to the full model than the 2-bit one."
+  : "Leans a little towards experts that are already loaded" + (r.skips ? ", and skips a few light ones that are not on the card (2-3% of the expert calls)." : ".");
+let setupState = null, setupMode = "fast", setupModeSet = false, setupGpu = false, setupRepeat = "auto";
+// "Many questions about the same text" (delta-settings.json's repeat_text): what it does, what it costs here, what Automatic means here
+function repeatNote(t, choice, twoCards) {
+  if (t.override) return `${t.override} is set on this PC and wins over this.`;
+  return "Faster answers to many separate questions about the same text (programs that use the API, coding tools). Normal chats don't get faster."
+    + (t.costs ? " When on, it keeps slightly fewer experts in RAM, so writing is up to about 3% slower." : "")
+    + (choice === "auto" ? ` Automatic means ${t.auto_on && !twoCards ? "on" : "off"} for this PC.` : "")
+    + (choice === "on" && (!t.measured || twoCards) ? " Not measured on a PC like this one." : "");
+}
 function setupPaint() {
   const r = setupState && setupState.models.find((m) => m.id === $("setup-model").value);
-  if (!setupModeSet && r && r.default_mode) setupMode = r.default_mode;   // not chosen yet: this PC's default for the model
-  for (const b of $("setup-mode").querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.v === setupMode));
-  const measured = r && r.modes && r.modes[setupMode] ? ` On this PC: ${r.modes[setupMode]} (measured).` : "";
-  const rec = r && r.default_mode === setupMode ? " Recommended for this PC." : "";
+  const has = (v) => r && r.modes ? v in r.modes : v !== "auto";     // 1214 has Standard instead of Fast and Quality
+  // not chosen yet, or a choice this model does not have: this PC's default for the model.  The choice itself is kept
+  const mode = r && r.default_mode && (!setupModeSet || !has(setupMode)) ? r.default_mode : setupMode;
+  for (const b of $("setup-mode").querySelectorAll("button")) {
+    b.hidden = !has(b.dataset.v);
+    b.setAttribute("aria-checked", String(b.dataset.v === mode));
+    if (b.dataset.v === "balanced") b.textContent = has("auto") ? "Standard, without skipping" : "Quality";
+  }
+  const measured = r && r.modes && r.modes[mode] ? ` Measured with an RTX 3090 and this much RAM: ${r.modes[mode]}.` : "";
+  const rec = r && r.default_mode === mode && mode !== "auto" ? " Recommended for this PC." : "";
   $("setup-mode-note").textContent = setupState && setupState.bias_override ?
-    "DS41_ROUTE_BIAS in ds41-paths.bat is set and wins over this." : MODE_NOTE[setupMode] + measured + rec;
+    "DS41_ROUTE_BIAS in ds41-paths.bat is set and wins over this." : modeNote(r, mode) + measured + rec;
   $("setup-gpu").setAttribute("aria-checked", String(setupGpu));
+  for (const b of $("setup-repeat").querySelectorAll("button")) b.setAttribute("aria-checked", String(b.dataset.v === setupRepeat));
+  $("setup-repeat-note").textContent = setupState ? repeatNote(setupState.repeat_text, setupRepeat, setupGpu) : "";
   $("setup-model-note").textContent = !r ? "" : !r.installed ? "Not installed: Choose Model.bat downloads it." : r.blocked || "";
   $("setup-apply").disabled = !r || !r.installed || !!r.blocked;
 }
@@ -560,12 +590,12 @@ async function loadSetup() {
   const group = (name, rows) => rows.length ? `<optgroup label="${name}">` + rows.map((m) =>
     `<option value="${esc(m.id)}"${m.current ? " selected" : ""}${m.installed ? "" : " disabled"}>${esc(label(m))}</option>`).join("") + "</optgroup>" : "";
   $("setup-model").innerHTML = group("On this PC", c.models.filter((m) => m.installed)) + group("Can be downloaded with Choose Model.bat", c.models.filter((m) => !m.installed));
-  $("setup-pc").textContent = c.ram_gb ? `${c.ram_gb} GB of RAM` : "";
+  $("setup-pc").textContent = (c.ram_gb ? `${c.ram_gb} GB of RAM` : "") + (c.card_note ? ` · ${c.card_note}` : "");
   $("setup-folder").textContent = c.custom_folder;
   $("setup-refused").innerHTML = c.refused.map((x) => `<li>${esc(x.name)}: ${esc(x.why)}</li>`).join("");
-  setupModeSet = !!c.mode; setupMode = c.mode || "fast"; setupGpu = c.multi_gpu;
+  setupModeSet = !!c.mode; setupMode = c.mode || "fast"; setupGpu = c.multi_gpu; setupRepeat = c.repeat_text.choice;
   $("setup-gpu-row").hidden = !c.helper_gpu;
-  if (c.helper_gpu) $("setup-gpu-note").textContent = `${c.helper_gpu.name} holds part of the model, for more speed`;
+  if (c.helper_gpu) $("setup-gpu-note").textContent = `${c.helper_gpu.name} holds part of the model, for more speed.` + (c.multi_gpu_note ? ` ${c.multi_gpu_note}` : "");
   $("setup-card").hidden = false;
   setupPaint();
   for (const f of ext.afterSetup) f(c);
@@ -573,9 +603,10 @@ async function loadSetup() {
 $("setup-model").addEventListener("change", setupPaint);
 $("setup-refresh").addEventListener("click", loadSetup);
 $("setup-mode").addEventListener("click", (e) => { if (e.target.dataset.v) { setupMode = e.target.dataset.v; setupModeSet = true; setupPaint(); } });
+$("setup-repeat").addEventListener("click", (e) => { if (e.target.dataset.v) { setupRepeat = e.target.dataset.v; setupPaint(); } });
 $("setup-gpu").addEventListener("click", () => { setupGpu = !setupGpu; setupPaint(); });
 $("setup-apply").addEventListener("click", async () => {
-  const body = {model: $("setup-model").value, multi_gpu: setupGpu};
+  const body = {model: $("setup-model").value, multi_gpu: setupGpu, repeat_text: setupRepeat};
   if (setupModeSet) body.mode = setupMode;     // untouched: the launcher keeps choosing this PC's default
   try {
     const r = await fetch("setup", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
@@ -729,6 +760,7 @@ function msgEl(m, i) {
       `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking"></div></details>` +
       `<div class="st-bubble"></div><div class="st-msg__meta"><span class="meta-text"></span>` +
       `<button class="st-btn st-btn--icon" data-msg-copy aria-label="Copy the answer" title="Copy">${icon("copy")}</button>` +
+      `<button class="st-btn st-btn--icon" data-msg-again aria-label="Write this answer again" title="Regenerate" hidden>${icon("refresh")}</button>` +
       `<button class="st-btn st-btn--icon" data-msg-speak aria-label="Read the answer aloud" title="Read aloud" hidden></button></div>`;
     updateAssistant(el, m, false);
   }
@@ -776,7 +808,7 @@ function onTool(m, x) {
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
-    Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+    Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, unknown: x.unknown, state: "running"});
   } else if (x.event === "result") {
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
@@ -808,6 +840,7 @@ function updateAssistant(el, m, streaming) {
   }
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? "Stopped" : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
+  el.querySelector("[data-msg-again]").hidden = streaming;            // app.css shows it on the last answer only
   if (window.media) media.speakButton(el.querySelector("[data-msg-speak]"), m, streaming);   // media.js: read aloud
 }
 function renderChat() {
@@ -816,6 +849,7 @@ function renderChat() {
   $("chat-empty").hidden = messages.length > 0;
   messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
   scrollDown(true);
+  for (const f of ext.afterChat) f();
 }
 function nearBottom() { const s = $("chat-scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
 function scrollDown(force) { const s = $("chat-scroll"); if (force || nearBottom()) s.scrollTop = s.scrollHeight; }
@@ -825,6 +859,7 @@ $("chat").addEventListener("click", (e) => {
   if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
   const mc = e.target.closest("[data-msg-copy]");
   if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
+  if (e.target.closest("[data-msg-again]")) { regenerate(); return; }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
   const sum = e.target.closest(".tool-call > summary");
   if (sum) {
@@ -901,6 +936,32 @@ async function send() {
   renderAttachments();
   $("input").value = "";
   autosize();
+  await ask();
+}
+
+// The last answer once more, from the same question: the old one is kept until the new one is there, and Undo brings it back.
+async function regenerate() {
+  const old = messages[messages.length - 1], q = messages[messages.length - 2];
+  if (busy || !old || old.role !== "assistant" || !q || q.role !== "user") return;
+  // a saved chat keeps only the names of its pictures and files: without them this would be another question
+  if ((q.images || []).some((i) => !i.url) || (q.files || []).some((f) => f.text == null)) {
+    toast("warn", "The attachment is gone", "A saved chat keeps only its name. Attach it again and ask once more.", 6000);
+    return;
+  }
+  const chat = messages, at = messages.length - 1;
+  messages.pop();
+  const m = await ask();
+  if (messages !== chat || messages[at] !== m) return;                // another chat was opened meanwhile
+  const back = () => {
+    if (busy || messages !== chat || messages.length !== at + 1 || messages[at] !== m) return;
+    messages[at] = old; saveChat(); renderChat();
+  };
+  if (!m.text && !(m.tools && m.tools.length)) { back(); return; }     // failed or stopped before a word: the old answer stays
+  toast("info", "New answer", "The old one was replaced.", 10000, {label: "Undo", run: back});
+}
+
+// asks for the answer to the chat's last question; returns its message when it is finished, stopped or failed
+async function ask() {
   const m = {role: "assistant", text: "", reasoning: "", time: Date.now()};
   messages.push(m);
   renderChat();
@@ -953,6 +1014,7 @@ async function send() {
         if (j.usage) usage = j.usage;
         if (j.strata_mcp) onTool(m, j.strata_mcp);
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+        if (j.choices && j.choices[0] && j.choices[0].finish_reason) m.cut = j.choices[0].finish_reason === "length";
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
@@ -986,7 +1048,8 @@ async function send() {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${ran} tool call${ran > 1 ? "s" : ""}`;
-  if (m.limit) m.meta = `${m.meta || ""} · stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`;
+  if (m.limit) m.meta = `${m.meta || ""} · stopped at the limit of ${m.limit} tool rounds${body.strata_web ? "" : " (mcp.max_rounds)"}`;
+  if (m.cut && !m.stopped) m.meta = `${m.meta ? `${m.meta} · ` : ""}cut off at the length limit`;
   busy = null;
   setBusy(false);
   if (frame) cancelAnimationFrame(frame);
@@ -994,6 +1057,7 @@ async function send() {
   saveChat();
   scrollDown();
   for (const f of ext.afterAnswer) f(m, {sentAt, answerAt, tokens: n});
+  return m;
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
@@ -1038,7 +1102,11 @@ function isTextFile(f) {
 function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!health.images) { toast("warn", "Pictures are off", "Run Enable Pictures.bat in the DeepSeek folder, then start DeepSeek again."); continue; }
+      if (!health.images) {
+        toast("warn", health.images_missing ? "Pictures are not set up" : "Pictures are off",
+              `${health.images_missing ? `Missing: ${health.images_missing}. ` : ""}Run Enable Pictures.bat in the DeepSeek folder, then start DeepSeek again.`);
+        continue;
+      }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
       const r = new FileReader();
       r.onload = () => { attachments.push({kind: "image", name: f.name || "pasted image", url: r.result}); renderAttachments(); };
@@ -1309,10 +1377,11 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("drawe
 // ------------------------------------------------------------------ start
 setBusy(false);
 renderChat();
-const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
+const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... fills the box; never sends (any page can link here)
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
-loadHealth().then(loadMcp).then(() => { if (startQuestion) { $("input").value = startQuestion; send(); } });
+loadHealth().then(loadMcp);
 showTab(location.hash.slice(1) || "chat");
+if (startQuestion) { $("input").value = startQuestion; autosize(); $("input").focus(); }
 poll();
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)

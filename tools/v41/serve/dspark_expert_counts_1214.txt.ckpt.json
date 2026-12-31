@@ -1,0 +1,8 @@
+{
+ "checkpoint": "1214",
+ "fingerprint": "01d826e0c876224a",
+ "role": "keep",
+ "file": "dspark_expert_counts_1214.txt",
+ "stamped": "2026-12-27T08:05:17Z",
+ "from": "in git: the 1214 drafter's expert counts (32 prompts of chat, code, maths, German and agent work, all five drafts counted, 12-27)"
+}

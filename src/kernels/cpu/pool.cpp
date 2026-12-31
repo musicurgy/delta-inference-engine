@@ -493,6 +493,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
+    dep_on_ = [] { const char* v = std::getenv("STRATA_POOL_DEP"); return v != nullptr && v[0] == '1'; }();   // default off
+    if (dep_on_) std::fprintf(stderr, "strata: STRATA_POOL_DEP: a layer's CPU experts run as one batch, each down half after its own gate/up half\n");
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
@@ -681,6 +684,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 7) {
+            dep_task((int) i);   // STRATA_POOL_DEP: the one-batch native layer call
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows.
             // Fork (DS4.1 mixed tiers): the job's own `fmt`, when set, selects its kernels and activation layout -
@@ -697,35 +702,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             for (int64_t r = g0; r < g1;) {
                 const int e = (int) (r / per), r0 = (int) (r % per);
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
-                SplitBufMulti& sb = split_multi_[(size_t) e];
-                const NativeFmt& nf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-                if (mode_ == 5 && q2_native_kernels(nf.gu_type)) {
-                    // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
-                    thread_local float gbuf[MAXT][kNativeFFMax], ubuf[MAXT][kNativeFFMax];
-                    float* gp[MAXT];
-                    float* up[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
-                    const int nbk = (int) (nf.n_embd / 64);
-                    q2_rows_any(mjobs_[e].blob, nf.gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-                    q2_rows_any(mjobs_[e].blob + nf.up_off, nf.gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-                    for (int t = 0; t < mjobs_[e].nt; ++t)
-                        for (int r = r0; r < r1; ++r)
-                            sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
-                } else if (mode_ == 5) {
-                    float* ff[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                    native_gu_rows(nf, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-                } else if (q2_native_kernels(nf.d_type)) {
-                    // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-                    const ActQ* a2[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-                    q2_rows_any(mjobs_[e].blob + nf.down_off, nf.d_row, (int) (nf.n_ff / 64), a2,
-                                mjobs_[e].nt, mjobs_[e].out, r0, r1);
-                } else {
-                    const void* hq[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-                    native_down_rows(nf, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-                }
+                native_rows(mode_ == 5, e, r0, r1);
                 r += r1 - r0;
             }
         } else {
@@ -752,6 +729,104 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
 }
 
+// rows [r0, r1) of expert e of the current native batch (mjobs_ / nfmt_): gate/up rows into its SwiGLU buffer, or down
+// rows into its outputs.  The mode-5 / 6 body of drain, moved here unchanged so the mode-7 batch runs the same code.
+void ExpertPool::native_rows(bool gu, int e, int r0, int r1) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt& nf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    if (gu && q2_native_kernels(nf.gu_type)) {
+        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
+        thread_local float gbuf[MAXT][kNativeFFMax], ubuf[MAXT][kNativeFFMax];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        const int nbk = (int) (nf.n_embd / 64);
+        q2_rows_any(mjobs_[e].blob, nf.gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+        q2_rows_any(mjobs_[e].blob + nf.up_off, nf.gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            for (int r = r0; r < r1; ++r)
+                sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+    } else if (gu) {
+        float* ff[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        native_gu_rows(nf, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+    } else if (q2_native_kernels(nf.d_type)) {
+        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(mjobs_[e].blob + nf.down_off, nf.d_row, (int) (nf.n_ff / 64), a2,
+                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    } else {
+        const void* hq[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        native_down_rows(nf, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    }
+}
+
+// STRATA_POOL_DEP: the batch at mjobs_ (nb experts, format f) can run as one mode-7 batch
+bool ExpertPool::dep_ok(const NativeFmt& f, int nb) const {
+    if (!dep_on_ || nb <= 0 || nb > kMaxSplitMulti || f.row_align > 1) return false;
+    for (int e = 0; e < nb; ++e) {
+        if (mjobs_[e].lora_a) return false;                       // the LoRA's a.h needs the float row before the quant
+        if (mjobs_[e].fmt && mjobs_[e].fmt->row_align > 1) return false;   // banded (EXL3) ranges: the two-phase path
+    }
+    return true;
+}
+
+// the mode-7 batch's split (as many tasks per half as the two phases would cut, spread over the experts) and counters
+int ExpertPool::dep_setup(const NativeFmt& f, int nb) {
+    dep_nb_ = nb;
+    dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (phase_tasks((int64_t) nb * f.n_ff) + nb - 1) / nb));
+    dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
+    for (int e = 0; e < nb; ++e) {
+        dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
+        dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
+    }
+    ++dep_batches;
+    return nb * (dep_k_gu_ + dep_k_dn_);
+}
+
+// expert e's intermediate, quantized for its down rows - the per-expert step of split_multi_native_tail (no LoRA here)
+void ExpertPool::dep_quant(int e) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const NativeFmt& fd = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    for (int t = 0; t < mjobs_[e].nt; ++t) {
+        if (q2_native_kernels(fd.d_type)) act_quant_any(sb.ff[t], (int) fd.n_ff, sb.a2[t]);
+        else native_quant_h(fd, sb.ff[t], sb.hq[t]);
+    }
+}
+
+// task i of a mode-7 batch: i < nb * k_gu = gate/up rows (expert-major), then the down rows
+void ExpertPool::dep_task(int i) {
+    const NativeFmt& f = *nfmt_;
+    const int ngu = dep_nb_ * dep_k_gu_;
+    if (i < ngu) {
+        const int e = i / dep_k_gu_, p = i % dep_k_gu_;
+        const int64_t h = f.n_ff;
+        native_rows(true, e, (int) (h * p / dep_k_gu_), (int) (h * (p + 1) / dep_k_gu_));
+        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // its rows are visible to whoever sees 0
+        return;
+    }
+    const int j = i - ngu;
+    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
+    DepExpert& d = dep_[(size_t) e];
+    while (d.gu_left.load(std::memory_order_acquire) > 0) _mm_pause();   // claimed earlier: a running task
+    int expect = 0;
+    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) {
+        dep_quant(e);
+        d.quant.store(2, std::memory_order_release);
+    } else {
+        while (d.quant.load(std::memory_order_acquire) != 2) _mm_pause();
+    }
+    const int64_t h = f.n_embd;
+    native_rows(false, e, (int) (h * p / dep_k_dn_), (int) (h * (p + 1) / dep_k_dn_));
+    if (stamp_) {   // STRATA_LATE's times; before the task counts as done
+        const int64_t t = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t o = last_end_us_.load(std::memory_order_relaxed);
+        while (o < t && !last_end_us_.compare_exchange_weak(o, t, std::memory_order_acq_rel)) {}
+    }
+}
+
 void ExpertPool::run_phase(int mode, int n_tasks) {
     wait_parked("before a phase");
     mode_ = mode;
@@ -766,6 +841,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
     if (n <= 0) return;
+    if (pend_n_ > 0) finish_split_multi_native();   // a started batch (STRATA_LATE) is still out
     if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
     const auto t0 = std::chrono::steady_clock::now();
     jobs_ = jobs;
@@ -786,6 +862,7 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
+    if (pend_n_ > 0) finish_split_multi_native();   // a started batch (STRATA_LATE) is still out
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
         // one token at a time through the single-token path (the oracle contract has no multi kernel)
         std::vector<ExpertJob> single;
@@ -827,6 +904,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
+    if (pend_n_ > 0) finish_split_multi_native();   // a started batch (STRATA_LATE) is still out
     // Fork (DS4.1 mixed tiers): one batch may carry several format classes as long as they share the model's
     // geometry (n_embd/n_ff) - the row partition below is per batch, the kernels are per job.  A batch that does
     // not share it is run one expert at a time, so the partition never spans two widths.
@@ -842,6 +920,13 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
+        if (dep_ok(f, nb)) {   // STRATA_POOL_DEP: the whole call as one batch, no barrier between the halves
+            const int nt = dep_setup(f, nb);
+            const auto a = std::chrono::steady_clock::now();
+            run_phase(7, nt);
+            ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+            continue;
+        }
         mper_ = f.n_ff;
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = phase_tasks(mrows_);
@@ -893,6 +978,7 @@ void ExpertPool::split_multi_native_tail(const NativeFmt& f, int nb, std::chrono
 }
 
 void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    if (pend_n_ > 0) finish_split_multi_native();   // a started batch (STRATA_LATE) is still out
     pend_n_ = 0;
     if (n <= 0) return;
     bool whole = n > kMaxSplitMulti;   // run_split_multi_native's batches / per-job fallback: no split start
@@ -906,11 +992,18 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     // run_split_multi_native's first batch and the first half of its run_phase(5): the same state, then the publish
     mjobs_ = jobs;
     nfmt_ = &f;
+    pend_dep_ = dep_ok(f, n);   // STRATA_POOL_DEP: the whole call published as one batch (finish only joins it)
+    if (pend_dep_) {
+        mtasks_ = dep_setup(f, n);
+        wait_parked("before a phase");
+        mode_ = 7;
+    } else {
     mper_ = f.n_ff;
     mrows_ = (int64_t) n * f.n_ff;
     mtasks_ = phase_tasks(mrows_);
     wait_parked("before a phase");
     mode_ = 5;
+    }
     njobs_ = mtasks_;
     pend_epoch_ = begin_batch(mtasks_);
     hstate_.store(kIdle, std::memory_order_relaxed);   // the caller is away (launching) until finish
@@ -931,6 +1024,10 @@ void ExpertPool::finish_split_multi_native() {
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     const auto b = std::chrono::steady_clock::now();
+    if (pend_dep_) {   // STRATA_POOL_DEP: the down rows ran in the same batch
+        pend_dep_ = false;
+        ms_multi_gu += std::chrono::duration<double, std::milli>(b - pend_t0_).count();
+    } else
     split_multi_native_tail(f, nb, pend_t0_, b);   // gate/up ms here include the caller's launches (it overlapped them)
     multi_bytes += (int64_t) nb * (int64_t) f.bytes;
     mode_ = 0;
@@ -939,6 +1036,7 @@ void ExpertPool::finish_split_multi_native() {
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
+    if (pend_n_ > 0) finish_split_multi_native();   // a started batch (STRATA_LATE) is still out
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
         for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
         return;

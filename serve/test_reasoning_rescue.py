@@ -86,7 +86,44 @@ class Gates(unittest.TestCase):
         self.check(CALL, 1)
         self.check("Hmm.\n  " + CALL + "\n", 1)                    # indented opener and trailing blank lines
         self.check("Two steps.\n" + CALL + "\n\n" + CALL, 2)
-        self.check("Two steps.\n" + CALL + "\n</think>\n\ndone", 1)
+        self.check("Two steps.\n" + CALL + "\n</think>\n\n", 1)
+        self.check("The tool is not in my list, but it can run it.\n\n" + CALL, 1)
+
+    def test_a_call_the_reply_goes_on_after_is_not_run(self):
+        """Thinking that discusses a call ends like thinking that makes one: with any answer after it the call is
+        reasoning text, sent before the answer's first text, and the answer's own call is the only one."""
+        thought = "The user asks what a call looks like.\n\n" + RM + "\n"
+        other = CALL.replace("file.txt", "other.txt")
+        for answer, want, text in (("I have not run it.", [], "I have not run it."), ("\n\n  ok", [], "  ok"), (".", [], "."),
+                                   ("\n\n" + other, ["write"], "")):
+            for width in WIDTHS:
+                with self.subTest(answer=answer[:20], width=width):
+                    evs = parse(thought + "</think>" + answer, width, finish="stop")
+                    self.assertEqual(reasoning(evs), thought)
+                    self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{"path": "other.txt"}] if want else [])
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content"), text)
+                    kinds = [e.kind for e in evs]
+                    self.assertNotIn("reasoning", kinds[kinds.index("content" if text else "tool_start"):])
+        p = OutputParser(thinking=True, tools=SCHEMA)
+        p.feed(thought + "</think>\n\n")
+        self.assertEqual([e.kind for e in p.feed("I")], ["reasoning", "content"])      # the first text does not wait
+        for finish in ("length", "cancel", "error"):
+            evs = parse(thought + "</think>\n", 3, finish=finish)
+            self.assertEqual((calls(evs), reasoning(evs)), ([], thought))
+        self.assertEqual(calls(parse(thought + "</think>\n", 3, finish="stop")), ["write"])
+
+    def test_a_call_that_is_only_shown_is_not_run_by_an_empty_reply(self):
+        """No answer follows, so only the thinking's words tell: when it says so right before the call, it is not run."""
+        for before in ("I must not run it, only explain. The format is:", "A bad idea would be:", "Example:",
+                       "I won't call this:", "We should never run the following", "The call would look like this:"):
+            for end in ("", "\n</think>", "\n</think>\n\n"):
+                for sep in ("\n", "\n\n"):
+                    self.assertEqual(calls(parse(before + sep + RM + end, 3, finish="stop")), [], before)
+                    self.assertEqual(calls(parse(before + sep + RM + "\n" + CALL + end, 3, finish="stop")), [], before)
+        for before in ("I must not run the build here.\n\nFirst the file:", "It is not there. I will write it:",
+                       "That doesn't make sense; write it again.", "The user wants an example file. Let me write it."):
+            for end in ("", "\n</think>"):
+                self.assertEqual(calls(parse(before + "\n\n" + CALL + end, 3, finish="stop")), ["write"], before)
 
     def test_recovered_call_keeps_the_text_before_it(self):
         evs = parse("Let me think.\n\n" + CALL, 3)

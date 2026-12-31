@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, MockEngine, Service, body_limit, serve
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, body_limit, serve
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,6 +51,54 @@ class Hardening(unittest.TestCase):
                 code, out = self.post(path, body)
             self.assertEqual(code, 400, (path, body, out))
             self.assertIn("error", out)
+
+    RUN = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4},
+           "/v1/messages": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4},
+           "/v1/responses": {"input": "x", "max_output_tokens": 4},
+           "/v1/completions": {"prompt": "x", "max_tokens": 4},
+           "/api/chat": {"messages": [{"role": "user", "content": "x"}], "stream": False},
+           "/api/generate": {"prompt": "x", "stream": False}}
+
+    def test_json_nested_too_deeply_is_400(self):
+        for path in (*self.RUN, "/v1/messages/count_tokens", "/v1/responses/input_tokens", "/v1/decide", "/tokenize",
+                     "/apply-template", "/v1/tools/tts", "/v1/extract", "/settings", "/config", "/v1/embeddings"):
+            for body in (b'{"messages":' + b"[" * 100000 + b"]" * 100000 + b"}", b'{"text":' + b'{"a":' * 100000 +
+                         b"1" + b"}" * 100000 + b"}"):
+                with mock.patch("builtins.print"), mock.patch.object(self.svc, "config_path", __file__):
+                    code, out = self.post(path, body)
+                self.assertEqual(code, 400, (path, out))
+                self.assertIn("nested too deeply", json.dumps(out))
+        deep = [1]
+        for _ in range(900):                    # read by the JSON parser, too deep for the code after it
+            deep = [deep]
+        with mock.patch("builtins.print"):
+            code, out = self.post("/v1/responses", {**self.RUN["/v1/responses"], "metadata": {"a": deep}})
+        self.assertEqual(code, 400, out)
+
+    def test_numbers_out_of_range_are_400(self):
+        huge = 10 ** 400
+        for path, body in self.RUN.items():
+            for key in ("temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
+                        "top_k", "seed"):
+                for value in (huge, -huge, float("inf"), float("nan")):
+                    sent = {**body, "options": {key: value}} if path.startswith("/api/") else {**body, key: value}
+                    if path.startswith("/api/") and key == "repetition_penalty":
+                        sent = {**body, "options": {"repeat_penalty": value}}
+                    with self.subTest(path=path, key=key, value=str(value)[:5]), mock.patch("builtins.print"):
+                        code, out = self.post(path, sent)
+                        self.assertEqual(code, 400, out)
+        with mock.patch("builtins.print"):
+            code, out = self.post("/v1/messages", {**self.RUN["/v1/messages"], "thinking":
+                                                   {"type": "enabled", "budget_tokens": float("inf")}})
+            self.assertEqual(code, 400, out)
+            code, out = self.post("/v1/responses", {**self.RUN["/v1/responses"], "logit_bias": {"x": 1}})
+            self.assertEqual((code, out["error"]["param"]), (400, "logit_bias"))
+        code, _ = self.post("/v1/chat/completions", {**self.RUN["/v1/chat/completions"], "seed": 2 ** 64 - 1, "top_k": 0})
+        self.assertEqual(code, 200)
+
+    def test_engine_settings_with_a_huge_number_are_left_out(self):
+        tune = {k: 10 ** 400 for k in ("pcie_frac", "spec_min_p", "aux_cpus", "route_bias", "route_pool", "pf_p", "d3_pf")}
+        self.assertEqual(StrataEngine.sampling_keys({"strata_tune": tune}), "")
 
     def test_not_json_is_400(self):
         with mock.patch("builtins.print"):
