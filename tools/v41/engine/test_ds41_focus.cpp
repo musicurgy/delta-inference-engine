@@ -32,6 +32,31 @@ int main(int argc, char ** argv) {
         std::ofstream(dir / name, std::ios::binary).write(s.data(), (std::streamsize) s.size());
         return (dir / name).string();
     };
+    {
+        // A synthetic rank-four basis. Each column picks a different coordinate.
+        std::string raw = "ABL2";
+        const int32_t dims[] = {5120, 4, 40};
+        raw.append(reinterpret_cast<const char *>(dims), sizeof(dims));
+        std::vector<float> rows(5120 * 4 + 81, 0.0f);
+        for (int i = 0; i < 4; ++i) rows[4*i+i] = 1;
+        std::fill(rows.end() - 81, rows.end(), 1.3f);
+        raw.append(reinterpret_cast<const char *>(rows.data()), rows.size() * sizeof(float));
+        std::vector<float> q;
+        float scale = 0;
+        auto read = [&](const std::string & bytes, const char * model = "model-1214.gguf") {
+            return load_projection(put("basis-1214.abl", bytes), model, q, scale);
+        };
+        CHECK(read(raw));
+        CHECK(q.size() == 5120 * 4 && q[5121] == 1 && q[5120] == 0 && scale == 1.3f);
+        CHECK(!read(raw, "model-1017.gguf"));
+        CHECK(!read(raw.substr(0, raw.size() - 1)));
+        CHECK(!read(raw + "x"));
+        raw[16 + 3] = 0;
+        CHECK(!read(raw));
+        ds41_hold::Settings off, on;
+        on.focus.abl1214 = true;
+        CHECK(!(on == off));
+    }
     File f;
     std::string err;
     auto no = [&](const std::string & p, const char * why, const char * ck = "1214") {

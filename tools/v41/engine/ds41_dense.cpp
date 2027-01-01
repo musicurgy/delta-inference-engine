@@ -249,6 +249,9 @@ struct Ds41Dense::Impl {
 
     // ---- persistent state (sctx / sbuf)
     ggml_context * sctx = nullptr;
+    bool abl1214 = false;
+    bool audit_projection = false;
+    ggml_tensor * abl_q[4] = {};
     ggml_backend_buffer_t sbuf = nullptr;
     // STRATA_KV_START: every comp / idxk in one range of card addresses, backed for kv_pos positions (0 = off: in sbuf)
     int64_t kv_pos = 0;
@@ -1093,6 +1096,18 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool wait) {
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { err = "graph compute failed"; return false; }
         if (g_async_be == backend) g_async_be = nullptr;   // the wait above covered the pending launch too
     }
+    if (audit_projection) {
+        int hits = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            auto * t = ggml_graph_node(gf, i);
+            if (t->op == GGML_OP_SUB && std::string(t->name) == "abl1214.project") ++hits;
+        }
+        if (hits) {
+            ggml_backend_synchronize(backend);
+            std::fprintf(stderr, "ABL2/1214 synchronized projection nodes=%d\n", hits);
+            audit_projection = false;
+        }
+    }
 #if defined(GGML_DSV41_KV_GATHER)
     // STRATA_KV_GATHER: said once, when a graph that has the op has been launched (build_attn leaves it out without a word
     // where a type does not fit)
@@ -1432,6 +1447,20 @@ static ggml_tensor * pred_top16(Ds41Dense::Impl & im, ggml_context * gc, int il,
     return ggml_dsv4_route(gc, rl, bias, im.ly[(size_t) il].rbias, nullptr, 16, false, 1.0f);
 }
 
+// Q has four columns. Derive all four coefficients from the same, unmodified row.
+static ggml_tensor * project1214(Ds41Dense::Impl & im, ggml_context * c, ggml_tensor * x) {
+    if (!im.abl1214) return x;
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == 5120);
+    ggml_tensor * acc = nullptr;
+    for (auto * q : im.abl_q) {
+        auto * v = ggml_repeat(c, q, x);
+        auto * dot = ggml_sum_rows(c, ggml_mul(c, x, v));
+        auto * p = ggml_mul(c, v, dot);
+        acc = acc ? ggml_add(c, acc, p) : p;
+    }
+    return ggml_set_name(ggml_sub(c, x, ggml_scale(c, acc, im.cfg.projection_scale)), "abl1214.project");
+}
+
 // rmode: route_mode() of an attn_router pass; the batch spans (attn_router_span) keep 0
 static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
                                 bool no_shexp = false, ggml_cgraph * into = nullptr, int rmode = 0) {
@@ -1468,7 +1497,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
             gate = ggml_mul(gc, gate, ggml_scale_bias(gc, m, -1.0f, 1.0f));   // gate * (1 - image)
         }
         ggml_tensor * gv = ggml_mul(gc, ggml_repeat(gc, ggml_cont(gc, val), x), gate);
-        x = ggml_add(gc, x, gv);
+        x = project1214(im, gc, ggml_add(gc, x, gv));
         outs.push_back(ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));   // the block input (residual) = state + Engram
     }
 
@@ -1784,7 +1813,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     if (im.i_gate) attn = ggml_mul(gc, attn, ggml_view_1d(gc, im.i_gate, 1, (size_t) il * 2 * 4));   // STRATA_LAYER_SCAN (set_layer_gate)
 
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
-    ggml_tensor * h = ggml_dsv4_hc_post(gc, attn, x, a_post, a_comb);                       // [D, HC, n]
+    ggml_tensor * h = ggml_dsv4_hc_post(gc, project1214(im, gc, attn), x, a_post, a_comb);                       // [D, HC, n]
     ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
     b.hc_mixes(h, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"), im.BL(il, "hc_ffn_base.weight"),
                &f_pre, &f_post, &f_comb);
@@ -1972,7 +2001,7 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
             ggml_tensor * m = ggml_reshape_3d(gc, b.v1(im.i_img, n, (size_t) col0 * 4), 1, 1, n);
             gate = ggml_mul(gc, gate, ggml_scale_bias(gc, m, -1.0f, 1.0f));
         }
-        x = ggml_add(gc, x, ggml_mul(gc, ggml_repeat(gc, ggml_cont(gc, val), x), gate));
+        x = project1214(im, gc, ggml_add(gc, x, ggml_mul(gc, ggml_repeat(gc, ggml_cont(gc, val), x), gate)));
         outs.push_back(ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));
     }
     ggml_tensor * xin = ggml_dsv4_hc_pre(gc, x, b.cols2(im.pre_state, HC, n, col0));
@@ -2072,7 +2101,7 @@ static ggml_cgraph * build_predict2(Ds41Dense::Impl & im, ggml_context * gc, int
 // STRATA_FOLDS=1 (default off; ds41_ops.hpp ds41_folds_on): finish's shexp + routed add inside the hc_post kernel
 // (ds41_hc_post_add: the same F32 add, then hc_post's same steps) - one kernel fewer per finish.  CUDA only.
 static bool folds_on(const Ds41Dense::Impl & im) {
-    return ds41_folds_on() && !im.cpu;
+    return !im.abl1214 && ds41_folds_on() && !im.cpu;
 }
 
 // the routed experts' sum as the finish graphs read it.  STRATA_LAYER_SCAN: times layer il's factor
@@ -2098,7 +2127,7 @@ static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int i
                              b.cols3(im.comb_f, HC, HC, n, col0));
     } else {
         ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, n, col0), routed_in(im, gc, il, n, col0));
-        x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
+        x = ggml_dsv4_hc_post(gc, project1214(im, gc, out), b.cols3(im.hap, D, HC, n, col0), b.cols2(im.post_f, HC, n, col0),
                               b.cols3(im.comb_f, HC, HC, n, col0));
     }
     ggml_build_forward_expand(gf, ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, col0)));
@@ -2137,7 +2166,7 @@ static ggml_cgraph * build_finish_predict(Ds41Dense::Impl & im, ggml_context * g
                              b.cols3(im.comb_f, HC, HC, 1, 0));
     } else {
         ggml_tensor * out = ggml_add(gc, b.cols2(im.shexp, D, 1, 0), routed_in(im, gc, next_il - 1, 1, 0));
-        x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, 1, 0), b.cols2(im.post_f, HC, 1, 0),
+        x = ggml_dsv4_hc_post(gc, project1214(im, gc, out), b.cols3(im.hap, D, HC, 1, 0), b.cols2(im.post_f, HC, 1, 0),
                               b.cols3(im.comb_f, HC, HC, 1, 0));
     }
     ggml_tensor * st = ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, 1, 0));
@@ -2187,7 +2216,7 @@ static ggml_cgraph * build_init(Ds41Dense::Impl & im, ggml_context * gc, int64_t
     ggml_cgraph * gf = into ? into : ggml_new_graph_custom(gc, 64, false);
     const int64_t D = im.D, HC = im.HC;
     ggml_tensor * e = ggml_reshape_3d(gc, b.cols2(im.i_emb, D, n, col0), D, 1, n);
-    ggml_build_forward_expand(gf, ggml_cpy(gc, ggml_repeat_4d(gc, e, D, HC, n, 1), b.cols3(im.x_state, D, HC, n, col0)));
+    ggml_build_forward_expand(gf, ggml_cpy(gc, ggml_repeat_4d(gc, project1214(im, gc, e), D, HC, n, 1), b.cols3(im.x_state, D, HC, n, col0)));
     ggml_tensor * one = ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, 1, n), 1.0f);
     ggml_tensor * oh = ggml_pad(gc, one, (int) (HC - 1), 0, 0, 0);                            // [1, 0, 0, 0] per token
     ggml_build_forward_expand(gf, ggml_cpy(gc, oh, b.cols2(im.pre_state, HC, n, col0)));
@@ -2600,6 +2629,48 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
     return true;
 }
 
+static void rebuild1214(Ds41Dense::Impl & im, int64_t want) {
+    im.graphs.clear();
+    dsync();   // STRATA_DENSE_ASYNC: nothing may still run in the buffers freed below
+    im.free_mgraphs();
+    im.logits_out.clear();
+    im.predict_out.clear();
+    im.predict_out_n.clear();
+    im.fpredict_out.clear();
+    im.fpredict_ahead.clear();
+    for (Allo * al : { &im.allo_dec, &im.allo_pass }) {
+        if (al->a) ggml_gallocr_free(al->a);
+        al->a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
+        al->graph_epoch.clear();
+        al->compute_bufs.clear();
+        al->failed = false;
+        ++al->epoch;
+    }
+    if (want == im.S) allo_reserve(im.allo_dec);   // the decode width (a prompt batch's graphs need no head room)
+    if (im.gctx) ggml_free(im.gctx);
+    ggml_init_params gp = { ggml_tensor_overhead() * 200000 + ggml_graph_overhead_custom(8192, false) * 400, nullptr, true };
+    im.gctx = ggml_init(gp);
+}
+
+void Ds41Dense::set_abl1214(bool on) {
+    Impl & im = *p_;
+    if (on == im.abl1214) return;
+    GGML_ASSERT(!on || im.abl_q[0]);
+    x3_flush_pending();
+    dsync_be(im.backend);
+    dsync();
+    if (im.parked_dec.valid) im.free_world(im.parked_dec);
+    im.abl1214 = on;
+    im.audit_projection = on;
+    rebuild1214(im, im.NC);
+    drop_park();
+    im.snap_pos = -1;
+    im.snap_floor = im.win_floor = -1;
+    im.snap_tail.reset();
+    std::fill(im.ttag.begin(), im.ttag.end(), (int64_t) -1);
+    arm_prefix_capture(-1);
+}
+
 bool Ds41Dense::set_columns(int nc, bool hap_in_state) {
     x3_flush_pending();   // STRATA_X3: a pending begin / finish graph launches first (order kept)
     Impl & im = *p_;
@@ -2624,26 +2695,7 @@ bool Ds41Dense::set_columns(int nc, bool hap_in_state) {
     }
     // every cached graph holds views of the old columns (their addresses are fixed at the first allocation), and the
     // allocators remember graphs by address - all of it goes, and is rebuilt lazily for the new tensors
-    im.graphs.clear();
-    dsync();   // STRATA_DENSE_ASYNC: nothing may still run in the buffers freed below
-    im.free_mgraphs();
-    im.logits_out.clear();
-    im.predict_out.clear();
-    im.predict_out_n.clear();
-    im.fpredict_out.clear();
-    im.fpredict_ahead.clear();
-    for (Allo * al : { &im.allo_dec, &im.allo_pass }) {
-        if (al->a) ggml_gallocr_free(al->a);
-        al->a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(im.backend));
-        al->graph_epoch.clear();
-        al->compute_bufs.clear();
-        al->failed = false;
-        ++al->epoch;
-    }
-    if (want == im.S) allo_reserve(im.allo_dec);   // the decode width (a prompt batch's graphs need no head room)
-    if (im.gctx) ggml_free(im.gctx);
-    ggml_init_params gp = { ggml_tensor_overhead() * 200000 + ggml_graph_overhead_custom(8192, false) * 400, nullptr, true };
-    im.gctx = ggml_init(gp);
+    rebuild1214(im, want);
     im.hap_alias = hap_in_state;
     // a failed allocation leaves no columns (NC 0), so the caller's retry at a narrower width (or the same width with
     // the other hap layout) reallocates instead of taking the unbacked tensors as current
@@ -2764,7 +2816,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         return false;
     }
     const ggml_type kvt = cfg.kv_type >= 0 ? (ggml_type) cfg.kv_type : cfg.act_quant ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    ggml_init_params sp = { ggml_tensor_overhead() * (size_t) (514 + (im.TR > 0 ? im.nl : 0) + (ds41_sink::prompt_on() ? im.nl : 0) + (cfg.focus.empty() && cfg.focus2.empty() ? 0 : im.nl) + (cfg.capture.empty() ? 0 : 1) + im.nl + 2), nullptr, true };
+    ggml_init_params sp = { ggml_tensor_overhead() * (size_t) (514 + (cfg.projection.empty() ? 0 : 4) + (im.TR > 0 ? im.nl : 0) + (ds41_sink::prompt_on() ? im.nl : 0) + (cfg.focus.empty() && cfg.focus2.empty() ? 0 : im.nl) + (cfg.capture.empty() ? 0 : 1) + im.nl + 2), nullptr, true };
     im.sctx = ggml_init(sp);
     auto T = [&](ggml_type t, std::initializer_list<int64_t> ne) {
         const int64_t * d = ne.begin();
@@ -2774,6 +2826,10 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             default: return ggml_new_tensor_3d(im.sctx, t, d[0], d[1], d[2]);
         }
     };
+    if (!cfg.projection.empty()) {
+        if (im.D != 5120 || im.nl != 40 || cfg.projection.size() != 4 * 5120) { err = "invalid 1214 projection shape"; return false; }
+        for (auto & q : im.abl_q) q = T(GGML_TYPE_F32, { im.D, 1 });
+    }
     const int64_t D = im.D, NCM = im.NCmax;
     bool by_row = ds41_rowbias::parse(std::getenv("STRATA_ROUTE_BIAS_ROWS")).on;
     if (by_row) {
@@ -2829,6 +2885,8 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
     im.sbuf = ggml_backend_alloc_ctx_tensors(im.sctx, im.backend);
     if (!im.sbuf) { err = "cannot allocate the decode state"; return false; }
     dclear(im.sbuf, 0);
+    if (!cfg.projection.empty()) for (int k = 0; k < 4; ++k)
+        dset(im.abl_q[k], cfg.projection.data() + k * im.D, 0, im.D * sizeof(float));
     // the ratio-2 state scores start at -1e30 (an unwritten state gets softmax weight 0); sel = 0 (a valid row)
     for (auto & L : im.ly)
         if (L.st_sc) { std::vector<float> v((size_t) (im.DH * im.SR), -1.0e30f); dset(L.st_sc, v.data(), 0, v.size() * 4); }

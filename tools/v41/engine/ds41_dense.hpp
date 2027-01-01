@@ -72,6 +72,8 @@ struct Ds41DenseConfig {
     std::vector<std::vector<float>> focus;
     /// STRATA_FOCUS2: the vector subtracted there (its own strength); empty (the default) = none.
     std::vector<std::vector<float>> focus2;
+    std::vector<float> projection;
+    float projection_scale = 0.0f;
     /// --focus-capture (ds41_focus_capture.hpp): the layers whose attention output a batch hands to set_capture's function;
     /// empty (the default) = nothing is allocated and every graph is built as without it.
     std::vector<int> capture;
@@ -214,6 +216,7 @@ public:
     void route_bias_end();
     /// STRATA_FOCUS (added), STRATA_FOCUS2 (subtracted): the strengths of the loaded vectors from the next pass on (0 = none; without vectors: nothing happens).
     /// The rows already in the state keep the strength they were computed with: the caller keeps such states apart.
+    void set_abl1214(bool on);
     void set_focus(float strength, float strength2 = 0.0f);
     /// Ds41DenseConfig::layer_gate: from the next pass on layer il counts with its attention / its routed experts, or without
     /// (all start with).  Its keys and values are written, and its shared expert added, either way.  False: not built in.
