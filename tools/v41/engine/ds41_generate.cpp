@@ -1063,6 +1063,19 @@ int main(int argc, char ** argv) {
     // --kv-fp4 / STRATA_KV_FP4=1: the compressed KV + indexer keys packed to their exact FP4 grids (Ds41DenseConfig::kv_fp4)
     dc.kv_fp4 = a.kv_fp4 || (std::getenv("STRATA_KV_FP4") && std::getenv("STRATA_KV_FP4")[0] == '1');
     if (dc.kv_fp4) std::fprintf(stderr, "kv: compressed KV NVFP4 + indexer keys MXFP4 (--kv-fp4, exact)\n");
+    const char * projection = std::getenv("STRATA_PROJECTION");
+    const bool projectable = projection && *projection;
+    if (projectable) {
+        if (!a.serve || a.slots > 0 || !a.gpus.empty() || cap_on ||
+            !ds41_focus::load_projection(projection, a.model, dc.projection, dc.projection_scale)) {
+            std::fprintf(stderr, "invalid 1214 projection or unsupported mode\n"); return 2;
+        }
+        for (auto k : {"STRATA_PROMPT_DISK", "STRATA_FOCUS", "STRATA_FOCUS2", "STRATA_READ_TOGETHER"}) {
+            if (auto * value = std::getenv(k); value && *value) {
+                std::fprintf(stderr, "projection: incompatible %s\n", k); return 2;
+            }
+        }
+    }
     ds41_focus::Strength cfg_focus;   // STRATA_FOCUS, STRATA_FOCUS2: the strengths a request gets that names none
     if (const char * fp = std::getenv("STRATA_FOCUS"); fp && *fp && !cap_on) cfg_focus.a = load_focus("STRATA_FOCUS", fp, a.model, dc.focus);
     if (const char * fp = std::getenv("STRATA_FOCUS2"); fp && *fp && !cap_on) cfg_focus.b = load_focus("STRATA_FOCUS2", fp, a.model, dc.focus2);
@@ -4290,6 +4303,7 @@ int main(int argc, char ** argv) {
         // STRATA_SERVE_PASS_BIAS=0: those passes route exactly (the decode biases only while decoding)
         const bool pass_bias = !(std::getenv("STRATA_SERVE_PASS_BIAS") && std::getenv("STRATA_SERVE_PASS_BIAS")[0] == '0');
         // json_grammar=1: this engine takes GEN's grammar= (the server sends none without it); penalties=1: rep_pen= and the rest
+        if (projectable) std::printf("INFO abl1214=1\n");
         std::printf("INFO ctx=%d experts_vram=%lld arena_experts=%lld hold=%d json_grammar=1 penalties=1 together=%d\n", ctxv, (long long) resident_all(),
                     (long long) tier.arena_experts(), cache_slots > 0 ? 1 : 0, tg_max);
         ds41_grammar::Vocab gr_vocab;
@@ -4462,6 +4476,7 @@ int main(int argc, char ** argv) {
             bool named_vram = false, named_file = false;   // the request set its own route_bias / route_bias_file (the answer phase leaves that part)
             int req_rprot = cfg_rprot, req_rpool = cfg_rpool;
             ds41_focus::Strength req_focus = cfg_focus;
+            bool seen_projection = false, invalid_projection = false;
             float req_drive = -1.0f;   // experts_skip_drive= (below 0: not given)
             double req_len = -1.0, req_len_ans = -1.0;   // accept_lenient=, accept_lenient_answer= (below 0: not given)
             int req_sys_end = 0;   // STRATA_SHARED_PREFIX: where the prompt's system + tools block ends (the server's sys_end=)
@@ -4470,6 +4485,12 @@ int main(int argc, char ** argv) {
                 const size_t eq = w.find('=');
                 if (eq == std::string::npos) {   // the two positionals: GENI's embeddings file then the csv (GEN: just the csv)
                     if (geni && emb_file.empty()) emb_file = w; else csv = w;
+                    continue;
+                }
+                if (w.rfind("abl1214=", 0) == 0) {
+                    invalid_projection = seen_projection || (w != "abl1214=0" && w != "abl1214=1");
+                    seen_projection = true;
+                    req_focus.abl1214 = w == "abl1214=1";
                     continue;
                 }
                 if (w.rfind("with=", 0) == 0) { with = w.substr(5); continue; }
@@ -4504,6 +4525,9 @@ int main(int argc, char ** argv) {
                 else if (k == "pf_p") knobs.pf_pmin = fin ? std::min(1.0f, std::max(0.0f, fv)) : 0.0f;
                 else if (k == "bias_refresh") knobs.bias_refresh = std::min(64, std::max(0, std::atoi(v.c_str())));
                 else if (k == "bias_top") { const int nb = std::min(64, std::max(0, std::atoi(v.c_str()))); bias_top_changed = nb != knobs.bias_top; knobs.bias_top = nb; }
+            }
+            if (invalid_projection || (req_focus.abl1214 && (!projectable || !with.empty() || geni))) {
+                std::printf("ERR invalid or unsupported 1214 projection\n"); std::fflush(stdout); continue;
             }
             static bool drive_told = false;
             if (req_drive > 0.0f && !sk_on && !drive_told) {
@@ -4649,10 +4673,12 @@ int main(int argc, char ** argv) {
 #if defined(DS41_HAVE_DSPARK)
                 dsp_next = -1;   // the drafter's window holds the other strength's states
 #endif
+                dense.set_abl1214(req_focus.abl1214);
                 dense.set_focus(req_focus.a, req_focus.b);
                 cur_focus = req_focus;
                 std::fprintf(stderr, "serve: focus strength %g, focus2 %g\n", req_focus.a, req_focus.b);
             }
+            if (projectable) std::fprintf(stderr,"ABL2/1214 rank=4 width=5120 layers=40 mode=%d\n",int(cur_focus.abl1214));
             // hold=<id>: a paused answer goes on.  hz = its state, once hz_on; its tokens that the request lacks go out again.
             if (req_hold > 0 && (geni || gr.on || cache_slots <= 0)) {   // (the grammar's place in the reply is not kept)
                 std::fprintf(stderr, "serve: hold %lld: not kept (%s)\n", req_hold, geni ? "a request with pictures" :

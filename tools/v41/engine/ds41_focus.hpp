@@ -31,10 +31,11 @@ constexpr float kMax = 2.0f;
 // the strengths a state was computed with: a x (first file) is added, b x (second file) is subtracted.  Both must match for a reuse
 struct Strength {
     float a = 0.0f, b = 0.0f;
+    bool abl1214 = false; // independent cache namespace, never a steering strength
     Strength() = default;
     Strength(float a_, float b_ = 0.0f) : a(a_), b(b_) {}
 };
-inline bool operator==(const Strength & x, const Strength & y) { return x.a == y.a && x.b == y.b; }
+inline bool operator==(const Strength & x, const Strength & y) { return x.a == y.a && x.b == y.b && x.abl1214 == y.abl1214; }
 inline bool operator!=(const Strength & x, const Strength & y) { return !(x == y); }
 
 // what one layer adds at strength s; plus / minus: the two files' vectors there, empty = none.  Without a second vector exactly a x plus
@@ -60,6 +61,33 @@ inline std::string checkpoint_in(const std::string & s) {
         }
     }
     return found;
+}
+
+// Optional 1214 ABL2 file. Little-endian, four orthonormal columns in row-major
+// order followed by 81 identical scales. Reject other layouts before model allocation.
+inline bool load_projection(const std::string & path, const std::string & model, std::vector<float> & q, float & scale) {
+    if (checkpoint_in(std::filesystem::path(model).filename().string()) != "1214" ||
+        checkpoint_in(std::filesystem::path(path).filename().string()) != "1214") return false;
+    std::ifstream in(path, std::ios::binary);
+    char magic[4];
+    int32_t shape[3];
+    if (!in.read(magic, 4) || std::memcmp(magic, "ABL2", 4) ||
+        !in.read(reinterpret_cast<char *>(shape), sizeof(shape)) ||
+        shape[0] != 5120 || shape[1] != 4 || shape[2] != 40) return false;
+    std::vector<float> rows(5120 * 4);
+    float scales[81];
+    if (!in.read(reinterpret_cast<char *>(rows.data()), rows.size() * sizeof(float)) ||
+        !in.read(reinterpret_cast<char *>(scales), sizeof(scales)) || in.peek() != EOF) return false;
+    for (float x : scales) if (!std::isfinite(x) || x != scales[0] || x <= 0 || x > 2) return false;
+    for (int i = 0; i < 4; ++i) for (int j = 0; j <= i; ++j) {
+        double dot = 0;
+        for (int k = 0; k < 5120; ++k) dot += double(rows[4*k+i]) * rows[4*k+j];
+        if (!std::isfinite(dot) || std::abs(dot - (i == j ? 1.0 : 0.0)) > 1e-5) return false;
+    }
+    q.resize(rows.size());
+    for (int k = 0; k < 5120; ++k) for (int i = 0; i < 4; ++i) q[i*5120+k] = rows[4*k+i];
+    scale = scales[0];
+    return true;
 }
 
 // the model's checkpoint: what the launcher says, else the name inside the file, else the file's name
